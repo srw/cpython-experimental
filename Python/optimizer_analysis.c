@@ -651,6 +651,7 @@ optimize_uops(
         int nlocals = co->co_nlocals < 64 ? co->co_nlocals : 64;
         int writes[64] = {0};
         int const_init[64];
+        PyTypeObject *type_init[64] = {NULL};
         for (int v = 0; v < 64; v++) {
             const_init[v] = -1;
         }
@@ -658,6 +659,7 @@ optimize_uops(
         Py_ssize_t code_len = Py_SIZE(co);
         bool in_entry_bb = true;
         int prev_const = -1;
+        PyTypeObject *prev_type = NULL;
         for (Py_ssize_t pc = 0; pc < code_len; ) {
             uint8_t raw_op = code[pc].op.code;
             uint8_t op = _PyOpcode_Deopt[raw_op];
@@ -669,25 +671,50 @@ optimize_uops(
             }
             if (op == LOAD_CONST) {
                 prev_const = in_entry_bb ? arg : -1;
+                prev_type = NULL;
+            }
+            else if (op == LOAD_SMALL_INT) {
+                prev_type = in_entry_bb ? &PyLong_Type : NULL;
+                prev_const = -1;
+            }
+            else if (op == BUILD_LIST && arg == 0) {
+                prev_type = in_entry_bb ? &PyList_Type : NULL;
+                prev_const = -1;
+            }
+            else if (op == BUILD_MAP && arg == 0) {
+                prev_type = in_entry_bb ? &PyDict_Type : NULL;
+                prev_const = -1;
             }
             else if (op == STORE_FAST) {
                 if (arg < 64) {
                     writes[arg]++;
-                    if (in_entry_bb && prev_const >= 0 && writes[arg] == 1) {
-                        const_init[arg] = prev_const;
+                    if (in_entry_bb && writes[arg] == 1) {
+                        if (prev_const >= 0) {
+                            const_init[arg] = prev_const;
+                        }
+                        else if (prev_type != NULL) {
+                            type_init[arg] = prev_type;
+                        }
                     }
                 }
                 prev_const = -1;
+                prev_type = NULL;
             }
             else if (op == STORE_FAST_LOAD_FAST) {
                 int st_arg = arg >> 4;
                 if (st_arg < 64) {
                     writes[st_arg]++;
-                    if (in_entry_bb && prev_const >= 0 && writes[st_arg] == 1) {
-                        const_init[st_arg] = prev_const;
+                    if (in_entry_bb && writes[st_arg] == 1) {
+                        if (prev_const >= 0) {
+                            const_init[st_arg] = prev_const;
+                        }
+                        else if (prev_type != NULL) {
+                            type_init[st_arg] = prev_type;
+                        }
                     }
                 }
                 prev_const = -1;
+                prev_type = NULL;
             }
             else if (op == STORE_FAST_STORE_FAST) {
                 int st1 = arg >> 4;
@@ -699,12 +726,14 @@ optimize_uops(
                     writes[st2]++;
                 }
                 prev_const = -1;
+                prev_type = NULL;
             }
             else if (op == DELETE_FAST) {
                 if (arg < 64) {
                     writes[arg] += 2;
                 }
                 prev_const = -1;
+                prev_type = NULL;
             }
             else {
                 if (op == FOR_ITER ||
@@ -717,20 +746,27 @@ optimize_uops(
                     in_entry_bb = false;
                 }
                 prev_const = -1;
+                prev_type = NULL;
             }
             pc += 1 + caches;
         }
         PyObject *consts = co->co_consts;
         for (int v = co->co_argcount; v < nlocals; v++) {
-            if (writes[v] == 1 && const_init[v] >= 0 &&
-                const_init[v] < PyTuple_GET_SIZE(consts))
-            {
-                PyObject *cval = PyTuple_GET_ITEM(consts, const_init[v]);
-                if (PyFloat_CheckExact(cval)) {
-                    frame->locals[v] = _Py_uop_sym_new_type(ctx, &PyFloat_Type);
+            if (writes[v] == 1) {
+                if (const_init[v] >= 0 && const_init[v] < PyTuple_GET_SIZE(consts)) {
+                    PyObject *cval = PyTuple_GET_ITEM(consts, const_init[v]);
+                    if (PyFloat_CheckExact(cval)) {
+                        frame->locals[v] = _Py_uop_sym_new_type(ctx, &PyFloat_Type);
+                    }
+                    else if (_PyLong_CheckExactAndCompact(cval)) {
+                        frame->locals[v] = _Py_uop_sym_new_compact_int(ctx);
+                    }
                 }
-                else if (_PyLong_CheckExactAndCompact(cval)) {
+                else if (type_init[v] == &PyLong_Type) {
                     frame->locals[v] = _Py_uop_sym_new_compact_int(ctx);
+                }
+                else if (type_init[v] != NULL) {
+                    frame->locals[v] = _Py_uop_sym_new_type(ctx, type_init[v]);
                 }
             }
         }
@@ -1906,7 +1942,7 @@ hoist_loop_preheader_guards(_PyUOpInstruction *output, int length, int curr_stac
      * loop-invariant or inductive local guards can be hoisted to Iteration 1. */
     if (can_peel_body &&
         (has_arith_binop || has_comp_append) &&
-        type_guard_count > 0 &&
+        (type_guard_count > 0 || has_iter_check) &&
         pop_top_count <= 8 &&
         non_nop_count <= 256 &&
         !(has_iter_check && has_compare_op) &&
@@ -2732,7 +2768,7 @@ hoist_loop_preheader_guards(_PyUOpInstruction *output, int length, int curr_stac
             }
         }
 
-        if (body_valid && (hoist_type_guard_count > 0 || (has_iter_check && pop_top_count > 0))) {
+        if (body_valid && (hoist_type_guard_count > 0 || has_iter_check)) {
             _PyUOpInstruction make_warm_inst = output[1];
             _PyUOpInstruction jump_inst = output[length - 1];
             int out_idx = 1;
@@ -2812,6 +2848,258 @@ hoist_loop_preheader_guards(_PyUOpInstruction *output, int length, int curr_stac
                        _idx++; \
                    } \
                    _idx; })
+            /* Reassociate integer accumulator updates of the form
+             *   v = v + (x ± y)  -->  v = (v + x) ± y
+             * in @strict range loops so v is mutated in-place across both ops. */
+            if (has_strict_range_iter) {
+                #define SBODY_INT_OP_CODE(inst_ptr) \
+                    ({ const _PyUOpInstruction *_in = (inst_ptr); \
+                       int _code = -1; \
+                       uint16_t _op = _in->opcode; \
+                       if (_op == _BINARY_OP_ADD_INT || _op == _BINARY_OP_ADD_INT_INPLACE || _op == _BINARY_OP_ADD_INT_INPLACE_RIGHT) _code = 0; \
+                       else if (_op == _BINARY_OP_SUBTRACT_INT || _op == _BINARY_OP_SUBTRACT_INT_INPLACE || _op == _BINARY_OP_SUBTRACT_INT_INPLACE_RIGHT) _code = 1; \
+                       else if (_op == _BINARY_OP_MULTIPLY_INT || _op == _BINARY_OP_MULTIPLY_INT_INPLACE || _op == _BINARY_OP_MULTIPLY_INT_INPLACE_RIGHT) _code = 2; \
+                       else if (_op == _BINARY_OP_BITWISE_INT && _in->oparg < 0x100) { \
+                           uint16_t _oa = _in->oparg; \
+                           if (_oa == NB_AND || _oa == NB_INPLACE_AND) _code = 3; \
+                           else if (_oa == NB_OR || _oa == NB_INPLACE_OR) _code = 4; \
+                           else if (_oa == NB_XOR || _oa == NB_INPLACE_XOR) _code = 5; \
+                           else if (_oa == NB_RSHIFT || _oa == NB_INPLACE_RSHIFT) _code = 6; \
+                       } \
+                       _code; })
+                #define SBODY_CONST_INT32(idx_c, out_val) \
+                    ({ int _ic = (idx_c); \
+                       bool _ok = false; \
+                       if (_ic < s_len) { \
+                           if (sbody[_ic].opcode == _LOAD_CONST_INLINE_BORROW || \
+                               sbody[_ic].opcode == _LOAD_CONST_INLINE) { \
+                               PyObject *_co = (PyObject *)sbody[_ic].operand0; \
+                               if (_co != NULL && _PyLong_CheckExactAndCompact(_co)) { \
+                                   stwodigits _cv = _PyLong_CompactValue((PyLongObject *)_co); \
+                                   if (_cv >= INT32_MIN && _cv <= INT32_MAX) { \
+                                       *(out_val) = _cv; \
+                                       _ok = true; \
+                                   } \
+                               } \
+                           } \
+                           else if (sbody[_ic].opcode == _LOAD_SMALL_INT) { \
+                               *(out_val) = (stwodigits)sbody[_ic].oparg; \
+                               _ok = true; \
+                           } \
+                       } \
+                       _ok; })
+                /* Pattern B2: Fuse `left <op3> ((right <op1> c1) <op2> c2)` in @strict range loops */
+                for (int idx = 1; idx < s_len; idx++) {
+                    uint16_t rop = sbody[idx].opcode;
+                    int rv = (rop == _LOAD_FAST_BORROW) ? (int)sbody[idx].oparg :
+                             (rop >= _LOAD_FAST_BORROW_0 && rop <= _LOAD_FAST_BORROW_7) ?
+                             (int)(rop - _LOAD_FAST_BORROW_0) : -1;
+                    if (rv < 0) {
+                        continue;
+                    }
+                    int prev = idx - 1;
+                    while (prev >= 0 &&
+                           (sbody[prev].opcode == _NOP ||
+                            sbody[prev].opcode == _SET_IP ||
+                            sbody[prev].opcode == _CHECK_VALIDITY)) {
+                        prev--;
+                    }
+                    if (prev < 0) {
+                        continue;
+                    }
+                    uint16_t pop_prev = sbody[prev].opcode;
+                    bool prev_has_lhs =
+                        (pop_prev == _LOAD_FAST_BORROW ||
+                         (pop_prev >= _LOAD_FAST_BORROW_0 && pop_prev <= _LOAD_FAST_BORROW_7) ||
+                         pop_prev == _POP_TOP_NOP);
+                    if (!prev_has_lhs) {
+                        continue;
+                    }
+                    int i_c1 = NEXT_SBODY_IDX(idx + 1);
+                    int i_op1 = NEXT_SBODY_IDX(i_c1 + 1);
+                    int i_p1 = NEXT_SBODY_IDX(i_op1 + 1);
+                    int i_p2 = NEXT_SBODY_IDX(i_p1 + 1);
+                    int i_c2 = NEXT_SBODY_IDX(i_p2 + 1);
+                    int i_op2 = NEXT_SBODY_IDX(i_c2 + 1);
+                    int i_p3 = NEXT_SBODY_IDX(i_op2 + 1);
+                    int i_p4 = NEXT_SBODY_IDX(i_p3 + 1);
+                    int i_op3 = NEXT_SBODY_IDX(i_p4 + 1);
+                    int i_p5 = NEXT_SBODY_IDX(i_op3 + 1);
+                    int i_p6 = NEXT_SBODY_IDX(i_p5 + 1);
+                    if (i_p6 >= s_len) {
+                        continue;
+                    }
+                    stwodigits c1_val = 0, c2_val = 0;
+                    bool c1_ok = SBODY_CONST_INT32(i_c1, &c1_val);
+                    bool c2_ok = SBODY_CONST_INT32(i_c2, &c2_val);
+                    int op1_code = SBODY_INT_OP_CODE(&sbody[i_op1]);
+                    int op2_code = SBODY_INT_OP_CODE(&sbody[i_op2]);
+                    int op3_code = SBODY_INT_OP_CODE(&sbody[i_op3]);
+                    if (c1_ok && c2_ok && op1_code >= 0 && op2_code >= 0 &&
+                        (op1_code != 6 || (c1_val >= 0 && c1_val < PyLong_SHIFT)) &&
+                        (op2_code != 6 || (c2_val >= 0 && c2_val < PyLong_SHIFT)) &&
+                        (op3_code == 0 || op3_code == 1 || op3_code == 3 || op3_code == 4 || op3_code == 5) &&
+                        sbody[i_p1].opcode == _POP_TOP_NOP &&
+                        sbody[i_p2].opcode == _POP_TOP_NOP &&
+                        (sbody[i_p3].opcode == _POP_TOP_INT || sbody[i_p3].opcode == _POP_TOP_NOP) &&
+                        (sbody[i_p4].opcode == _POP_TOP_NOP || sbody[i_p4].opcode == _POP_TOP_INT) &&
+                        (sbody[i_p5].opcode == _POP_TOP_INT || sbody[i_p5].opcode == _POP_TOP_NOP) &&
+                        (sbody[i_p6].opcode == _POP_TOP_NOP || sbody[i_p6].opcode == _POP_TOP_INT))
+                    {
+                        sbody[i_c1].opcode = _NOP;
+                        sbody[i_op1].opcode = _NOP;
+                        sbody[i_p1].opcode = _NOP;
+                        sbody[i_p2].opcode = _NOP;
+                        sbody[i_c2].opcode = _NOP;
+                        sbody[i_op2].opcode = _NOP;
+                        sbody[i_p3].opcode = _NOP;
+                        sbody[i_p4].opcode = _NOP;
+                        sbody[i_op3].opcode = _BINARY_OP_BITWISE_INT;
+                        sbody[i_op3].oparg = (uint16_t)(0x400 | (op3_code << 6) | (op2_code << 3) | op1_code);
+                        sbody[i_op3].operand0 = ((uint64_t)(uint32_t)(int32_t)c2_val << 32) |
+                                                (uint64_t)(uint32_t)(int32_t)c1_val;
+                        sbody[i_p5].opcode = _POP_TOP_NOP;
+                    }
+                }
+                /* Pattern B: Fuse `left <op2> (right <op1> const_c)` in @strict range loops */
+                for (int idx = 1; idx < s_len; idx++) {
+                    uint16_t rop = sbody[idx].opcode;
+                    int rv = (rop == _LOAD_FAST_BORROW) ? (int)sbody[idx].oparg :
+                             (rop >= _LOAD_FAST_BORROW_0 && rop <= _LOAD_FAST_BORROW_7) ?
+                             (int)(rop - _LOAD_FAST_BORROW_0) : -1;
+                    if (rv < 0) {
+                        continue;
+                    }
+                    int prev = idx - 1;
+                    while (prev >= 0 &&
+                           (sbody[prev].opcode == _NOP ||
+                            sbody[prev].opcode == _SET_IP ||
+                            sbody[prev].opcode == _CHECK_VALIDITY)) {
+                        prev--;
+                    }
+                    if (prev < 0) {
+                        continue;
+                    }
+                    uint16_t pop_prev = sbody[prev].opcode;
+                    bool prev_has_lhs =
+                        (pop_prev == _LOAD_FAST_BORROW ||
+                         (pop_prev >= _LOAD_FAST_BORROW_0 && pop_prev <= _LOAD_FAST_BORROW_7) ||
+                         pop_prev == _POP_TOP_NOP);
+                    if (!prev_has_lhs) {
+                        continue;
+                    }
+                    int i_c = NEXT_SBODY_IDX(idx + 1);
+                    int i_op1 = NEXT_SBODY_IDX(i_c + 1);
+                    int i_p1 = NEXT_SBODY_IDX(i_op1 + 1);
+                    int i_p2 = NEXT_SBODY_IDX(i_p1 + 1);
+                    int i_op2 = NEXT_SBODY_IDX(i_p2 + 1);
+                    int i_p3 = NEXT_SBODY_IDX(i_op2 + 1);
+                    int i_p4 = NEXT_SBODY_IDX(i_p3 + 1);
+                    if (i_p4 >= s_len) {
+                        continue;
+                    }
+                    stwodigits c_val = 0;
+                    bool c_ok = SBODY_CONST_INT32(i_c, &c_val);
+                    int op1_code = SBODY_INT_OP_CODE(&sbody[i_op1]);
+                    int op2_code = SBODY_INT_OP_CODE(&sbody[i_op2]);
+                    if (c_ok && op1_code >= 0 &&
+                        (op1_code != 6 || (c_val >= 0 && c_val < PyLong_SHIFT)) &&
+                        (op2_code == 0 || op2_code == 1 || op2_code == 3 || op2_code == 4 || op2_code == 5) &&
+                        sbody[i_p1].opcode == _POP_TOP_NOP &&
+                        sbody[i_p2].opcode == _POP_TOP_NOP &&
+                        (sbody[i_p3].opcode == _POP_TOP_INT || sbody[i_p3].opcode == _POP_TOP_NOP) &&
+                        (sbody[i_p4].opcode == _POP_TOP_NOP || sbody[i_p4].opcode == _POP_TOP_INT))
+                    {
+                        sbody[i_c].opcode = _NOP;
+                        sbody[i_op1].opcode = _NOP;
+                        sbody[i_p1].opcode = _NOP;
+                        sbody[i_p2].opcode = _NOP;
+                        sbody[i_op2].opcode = _BINARY_OP_BITWISE_INT;
+                        sbody[i_op2].oparg = (uint16_t)(0x100 | (op2_code << 3) | op1_code);
+                        sbody[i_op2].operand0 = (uint64_t)(int64_t)c_val;
+                        sbody[i_p3].opcode = _POP_TOP_NOP;
+                    }
+                }
+                /* Pattern AB: Fuse `(left <op1> c1) <op3> (right <op2> c2)` where `(right <op2> c2)` was fused into 0x100 */
+                for (int i_c1 = 1; i_c1 < s_len; i_c1++) {
+                    stwodigits c1_val = 0;
+                    if (!SBODY_CONST_INT32(i_c1, &c1_val)) {
+                        continue;
+                    }
+                    int i_op1 = NEXT_SBODY_IDX(i_c1 + 1);
+                    int i_p1 = NEXT_SBODY_IDX(i_op1 + 1);
+                    int i_p2 = NEXT_SBODY_IDX(i_p1 + 1);
+                    int i_rhs = NEXT_SBODY_IDX(i_p2 + 1);
+                    int i_op23 = NEXT_SBODY_IDX(i_rhs + 1);
+                    int i_p3 = NEXT_SBODY_IDX(i_op23 + 1);
+                    int i_p4 = NEXT_SBODY_IDX(i_p3 + 1);
+                    if (i_p4 >= s_len) {
+                        continue;
+                    }
+                    int op1_code = SBODY_INT_OP_CODE(&sbody[i_op1]);
+                    uint16_t rop = sbody[i_rhs].opcode;
+                    int rv = (rop == _LOAD_FAST_BORROW) ? (int)sbody[i_rhs].oparg :
+                             (rop >= _LOAD_FAST_BORROW_0 && rop <= _LOAD_FAST_BORROW_7) ?
+                             (int)(rop - _LOAD_FAST_BORROW_0) : -1;
+                    if (op1_code >= 0 && rv >= 0 &&
+                        (op1_code != 6 || (c1_val >= 0 && c1_val < PyLong_SHIFT)) &&
+                        sbody[i_p1].opcode == _POP_TOP_NOP &&
+                        sbody[i_p2].opcode == _POP_TOP_NOP &&
+                        sbody[i_op23].opcode == _BINARY_OP_BITWISE_INT &&
+                        (sbody[i_op23].oparg & 0xF00) == 0x100 &&
+                        sbody[i_p3].opcode == _POP_TOP_NOP &&
+                        (sbody[i_p4].opcode == _POP_TOP_INT || sbody[i_p4].opcode == _POP_TOP_NOP))
+                    {
+                        int op2_code = sbody[i_op23].oparg & 0x7;
+                        int op3_code = (sbody[i_op23].oparg >> 3) & 0x7;
+                        int32_t c2_val = (int32_t)(int64_t)sbody[i_op23].operand0;
+                        sbody[i_c1].opcode = _NOP;
+                        sbody[i_op1].opcode = _NOP;
+                        sbody[i_p1].opcode = _NOP;
+                        sbody[i_p2].opcode = _NOP;
+                        sbody[i_op23].oparg = (uint16_t)(0x800 | (op3_code << 6) | (op2_code << 3) | op1_code);
+                        sbody[i_op23].operand0 = ((uint64_t)(uint32_t)c2_val << 32) |
+                                                 (uint64_t)(uint32_t)(int32_t)c1_val;
+                        sbody[i_p4].opcode = _POP_TOP_NOP;
+                    }
+                }
+                /* Pattern A: Fuse `(left <op1> right) <op2> const_c` in @strict range loops */
+                for (int i_op1 = 0; i_op1 < s_len; i_op1++) {
+                    int op1_code = SBODY_INT_OP_CODE(&sbody[i_op1]);
+                    if (op1_code < 0 || op1_code == 2) {
+                        continue;
+                    }
+                    int i_p1 = NEXT_SBODY_IDX(i_op1 + 1);
+                    int i_p2 = NEXT_SBODY_IDX(i_p1 + 1);
+                    int i_c = NEXT_SBODY_IDX(i_p2 + 1);
+                    int i_op2 = NEXT_SBODY_IDX(i_c + 1);
+                    int i_p3 = NEXT_SBODY_IDX(i_op2 + 1);
+                    int i_p4 = NEXT_SBODY_IDX(i_p3 + 1);
+                    if (i_p4 >= s_len) {
+                        continue;
+                    }
+                    stwodigits c_val = 0;
+                    bool c_ok = SBODY_CONST_INT32(i_c, &c_val);
+                    int op2_code = SBODY_INT_OP_CODE(&sbody[i_op2]);
+                    if (c_ok && op2_code >= 0 && op2_code != 2 &&
+                        (op2_code != 6 || (c_val >= 0 && c_val < PyLong_SHIFT)) &&
+                        (sbody[i_p1].opcode == _POP_TOP_NOP || sbody[i_p1].opcode == _POP_TOP_INT) &&
+                        (sbody[i_p2].opcode == _POP_TOP_NOP || sbody[i_p2].opcode == _POP_TOP_INT) &&
+                        sbody[i_p3].opcode == _POP_TOP_NOP &&
+                        (sbody[i_p4].opcode == _POP_TOP_INT || sbody[i_p4].opcode == _POP_TOP_NOP))
+                    {
+                        sbody[i_op1].opcode = _BINARY_OP_BITWISE_INT;
+                        sbody[i_op1].oparg = (uint16_t)(0x200 | (op2_code << 3) | op1_code);
+                        sbody[i_op1].operand0 = (uint64_t)(int64_t)c_val;
+                        sbody[i_c].opcode = _NOP;
+                        sbody[i_op2].opcode = _NOP;
+                        sbody[i_p3].opcode = _NOP;
+                        sbody[i_p4].opcode = _NOP;
+                    }
+                }
+                #undef SBODY_CONST_INT32
+                #undef SBODY_INT_OP_CODE
+            }
             for (int i = 0; i < s_len; i++) {
                 uint16_t lop = sbody[i].opcode;
                 int v = -1;
@@ -2825,7 +3113,8 @@ hoist_loop_preheader_guards(_PyUOpInstruction *output, int length, int curr_stac
                     !written[v] ||
                     var_copied[v] ||
                     load_count[v] < 1 ||
-                    store_count[v] != 1)
+                    store_count[v] < 1 ||
+                    (!all_stores_int[v] && store_count[v] != 1))
                 {
                     continue;
                 }
@@ -2999,6 +3288,9 @@ hoist_loop_preheader_guards(_PyUOpInstruction *output, int length, int curr_stac
                     else if (binop == _BINARY_OP_MULTIPLY_INT || binop == _BINARY_OP_MULTIPLY_INT_INPLACE) {
                         inplace_binop = _BINARY_OP_MULTIPLY_INT_INPLACE;
                     }
+                    else if (binop == _BINARY_OP_BITWISE_INT) {
+                        inplace_binop = _BINARY_OP_BITWISE_INT;
+                    }
                     bool pops_ok =
                         (sbody[i_pop1].opcode == _POP_TOP_NOP ||
                          sbody[i_pop1].opcode == _POP_TOP_INT) &&
@@ -3030,7 +3322,8 @@ hoist_loop_preheader_guards(_PyUOpInstruction *output, int length, int curr_stac
                              sbody[k_binop].opcode == _BINARY_OP_SUBTRACT_INT ||
                              sbody[k_binop].opcode == _BINARY_OP_SUBTRACT_INT_INPLACE ||
                              sbody[k_binop].opcode == _BINARY_OP_MULTIPLY_INT ||
-                             sbody[k_binop].opcode == _BINARY_OP_MULTIPLY_INT_INPLACE) &&
+                             sbody[k_binop].opcode == _BINARY_OP_MULTIPLY_INT_INPLACE ||
+                             sbody[k_binop].opcode == _BINARY_OP_BITWISE_INT) &&
                             (sbody[k_pop1].opcode == _POP_TOP_NOP ||
                              sbody[k_pop1].opcode == _POP_TOP_INT) &&
                             (sbody[k_pop2].opcode == _POP_TOP_NOP ||
@@ -3384,6 +3677,63 @@ hoist_loop_preheader_guards(_PyUOpInstruction *output, int length, int curr_stac
                     }
                 }
             }
+            for (int idx = 0; idx < s_len; idx++) {
+                uint16_t op = sbody[idx].opcode;
+                if (op == _BINARY_OP_ADD_INT || op == _BINARY_OP_SUBTRACT_INT || op == _BINARY_OP_MULTIPLY_INT) {
+                    int i_p1 = NEXT_SBODY_IDX(idx + 1);
+                    int i_p2 = NEXT_SBODY_IDX(i_p1 + 1);
+                    int i_sw = NEXT_SBODY_IDX(i_p2 + 1);
+                    int i_p3 = NEXT_SBODY_IDX(i_sw + 1);
+                    if (i_p3 < s_len &&
+                        (sbody[i_p1].opcode == _POP_TOP_INT || sbody[i_p1].opcode == _POP_TOP_NOP) &&
+                        (sbody[i_p2].opcode == _POP_TOP_INT || sbody[i_p2].opcode == _POP_TOP_NOP) &&
+                        sbody[i_p3].opcode == _POP_TOP_INT)
+                    {
+                        uint16_t sop = sbody[i_sw].opcode;
+                        int sv = (sop == _SWAP_FAST) ? (int)sbody[i_sw].oparg :
+                                 (sop >= _SWAP_FAST_0 && sop <= _SWAP_FAST_7) ? (int)(sop - _SWAP_FAST_0) : -1;
+                        if (sv >= 0 && sv < 64 && !var_copied[sv]) {
+                            sbody[idx].oparg = (uint16_t)(0x4000 | sv);
+                        }
+                    }
+                }
+                else if (op == _BINARY_OP_SUBSCR_LIST_INT) {
+                    int i_gt = NEXT_SBODY_IDX(idx + 1);
+                    int i_n2 = NEXT_SBODY_IDX(i_gt + 1);
+                    if (i_n2 < s_len && sbody[i_gt].opcode == _GUARD_TOS_INT) {
+                        uint16_t op2 = sbody[i_n2].opcode;
+                        if (op2 == _BINARY_OP_ADD_INT || op2 == _BINARY_OP_SUBTRACT_INT || op2 == _BINARY_OP_MULTIPLY_INT) {
+                            int i_p1 = NEXT_SBODY_IDX(i_n2 + 1);
+                            if (i_p1 < s_len && sbody[i_p1].opcode == _POP_TOP_INT) {
+                                sbody[idx].oparg = 254;
+                            }
+                        }
+                        else if (op2 == _LOAD_CONST_INLINE_BORROW ||
+                                 op2 == _LOAD_SMALL_INT ||
+                                 op2 == _LOAD_FAST_BORROW ||
+                                 (op2 >= _LOAD_FAST_BORROW_0 && op2 <= _LOAD_FAST_BORROW_7)) {
+                            int i_bop = NEXT_SBODY_IDX(i_n2 + 1);
+                            int i_p1 = NEXT_SBODY_IDX(i_bop + 1);
+                            int i_p2 = NEXT_SBODY_IDX(i_p1 + 1);
+                            int i_lf1 = NEXT_SBODY_IDX(i_p2 + 1);
+                            int i_lf2 = NEXT_SBODY_IDX(i_lf1 + 1);
+                            int i_st = NEXT_SBODY_IDX(i_lf2 + 1);
+                            if (i_st < s_len &&
+                                (sbody[i_bop].opcode == _BINARY_OP_ADD_INT ||
+                                 sbody[i_bop].opcode == _BINARY_OP_SUBTRACT_INT ||
+                                 sbody[i_bop].opcode == _BINARY_OP_MULTIPLY_INT) &&
+                                (sbody[i_p1].opcode == _POP_TOP_INT || sbody[i_p1].opcode == _POP_TOP_NOP) &&
+                                sbody[i_p2].opcode == _POP_TOP_INT &&
+                                sbody[i_st].opcode == _STORE_SUBSCR_LIST_INT)
+                            {
+                                sbody[idx].oparg = 254;
+                                sbody[i_bop].oparg = 254;
+                                sbody[i_st].oparg = 254;
+                            }
+                        }
+                    }
+                }
+            }
             #undef NEXT_SBODY_IDX
             for (int i = 0; i < s_len; i++) {
                 if (sbody[i].opcode != _NOP) {
@@ -3504,7 +3854,7 @@ hoist_loop_preheader_guards(_PyUOpInstruction *output, int length, int curr_stac
              * initial _POP_TOP right after _ITER_NEXT_RANGE can be specialized to
              * _POP_TOP_INT by guarding localsplus[idx_var] in the preheader. */
             if (output[iter_check_idx].opcode == _ITER_CHECK_RANGE &&
-                output[iter_check_idx].oparg == 0)
+                (output[iter_check_idx].oparg == 0 || output[iter_check_idx].oparg == 1))
             {
                 int scan = iter_check_idx + 1;
                 int gne_idx = -1;
@@ -3532,7 +3882,10 @@ hoist_loop_preheader_guards(_PyUOpInstruction *output, int length, int curr_stac
                     while (pop_idx < length - 1 && output[pop_idx].opcode == _NOP) {
                         pop_idx++;
                     }
-                    if (pop_idx < length - 1 && output[pop_idx].opcode == _POP_TOP) {
+                    if (pop_idx < length - 1 &&
+                        (output[pop_idx].opcode == _POP_TOP ||
+                         output[pop_idx].opcode == _POP_TOP_INT))
+                    {
                         int sv = -1;
                         uint16_t sop = output[sw_idx].opcode;
                         if (sop == _SWAP_FAST) {
@@ -3590,8 +3943,8 @@ hoist_loop_preheader_guards(_PyUOpInstruction *output, int length, int curr_stac
                             }
                             if (!other_writes) {
                                 output[iter_check_idx].oparg = (uint16_t)(0x8000 | sv);
-                                bool can_elide = (!sv_loaded && !has_branch_guard);
-                                if (gne_idx >= 0 && (can_elide || !has_container_store)) {
+                                bool can_elide = (!sv_loaded && !has_branch_guard && !has_container_store);
+                                if (gne_idx >= 0) {
                                     output[gne_idx].oparg = (uint16_t)((can_elide ? 0x8000 : 0x4000) | sv);
                                     for (int c = gne_idx + 1; c <= pop_idx; c++) {
                                         output[c].opcode = _NOP;
@@ -3926,11 +4279,18 @@ eliminate_non_escaping_struct_allocs(_PyUOpInstruction *buffer, int length)
             continue;
         }
         int init_idx = i + 1;
+        int post_alloc_stk_idx = -1;
         while (init_idx < length &&
                (buffer[init_idx].opcode == _NOP ||
                 buffer[init_idx].opcode == _SET_IP ||
-                buffer[init_idx].opcode == _CHECK_VALIDITY))
+                buffer[init_idx].opcode == _CHECK_VALIDITY ||
+                buffer[init_idx].opcode == _CHECK_PEP_523 ||
+                buffer[init_idx].opcode == _CHECK_STACK_SPACE_OPERAND ||
+                buffer[init_idx].opcode == _CHECK_FUNCTION_VERSION_INLINE))
         {
+            if (buffer[init_idx].opcode == _CHECK_STACK_SPACE_OPERAND) {
+                post_alloc_stk_idx = init_idx;
+            }
             init_idx++;
         }
         if (init_idx >= length || buffer[init_idx].opcode != _CREATE_INIT_FRAME) {
@@ -3944,7 +4304,9 @@ eliminate_non_escaping_struct_allocs(_PyUOpInstruction *buffer, int length)
         while (p_idx < length &&
                (buffer[p_idx].opcode == _NOP ||
                 buffer[p_idx].opcode == _SET_IP ||
-                buffer[p_idx].opcode == _CHECK_VALIDITY))
+                buffer[p_idx].opcode == _CHECK_VALIDITY ||
+                buffer[p_idx].opcode == _CHECK_PEP_523 ||
+                buffer[p_idx].opcode == _CHECK_STACK_SPACE_OPERAND))
         {
             p_idx++;
         }
@@ -4049,22 +4411,29 @@ eliminate_non_escaping_struct_allocs(_PyUOpInstruction *buffer, int length)
                 {
                     k3++;
                 }
-                int k4 = k3 + 1;
-                while (k4 < length &&
-                       (buffer[k4].opcode == _NOP ||
-                        buffer[k4].opcode == _SET_IP ||
-                        buffer[k4].opcode == _CHECK_VALIDITY))
-                {
-                    k4++;
-                }
-                if (k4 < length &&
+                if (k3 < length &&
                     buffer[k1].opcode == _RETURN_VALUE &&
-                    buffer[k2].opcode == _POP_TOP_NOP &&
-                    buffer[k3].opcode == _MAKE_HEAP_SAFE &&
-                    buffer[k4].opcode == _RETURN_VALUE)
+                    buffer[k2].opcode == _POP_TOP_NOP)
                 {
-                    ret_idx = k4;
-                    break;
+                    if (buffer[k3].opcode == _RETURN_VALUE) {
+                        ret_idx = k3;
+                        break;
+                    }
+                    int k4 = k3 + 1;
+                    while (k4 < length &&
+                           (buffer[k4].opcode == _NOP ||
+                            buffer[k4].opcode == _SET_IP ||
+                            buffer[k4].opcode == _CHECK_VALIDITY))
+                    {
+                        k4++;
+                    }
+                    if (k4 < length &&
+                        buffer[k3].opcode == _MAKE_HEAP_SAFE &&
+                        buffer[k4].opcode == _RETURN_VALUE)
+                    {
+                        ret_idx = k4;
+                        break;
+                    }
                 }
             }
             init_ok = false;
@@ -4218,7 +4587,7 @@ eliminate_non_escaping_struct_allocs(_PyUOpInstruction *buffer, int length)
         /* Ensure arg nargs leaves an owned reference on the stack (ends with a binary op) */
         bool last_arg_owned = false;
         int check_rec_idx = -1;
-        int check_stk_idx = -1;
+        int check_stk_idx = post_alloc_stk_idx;
         for (int m = cur; m < i; m++) {
             uint16_t mop = buffer[m].opcode;
             if (mop == _BINARY_OP_ADD_INT || mop == _BINARY_OP_ADD_INT_INPLACE ||
@@ -4326,7 +4695,24 @@ eliminate_non_escaping_struct_allocs(_PyUOpInstruction *buffer, int length)
                 (mop >= _LOAD_FAST_BORROW_0 && mop <= _LOAD_FAST_BORROW_7) ||
                 mop == _LOAD_CONST_INLINE_BORROW || mop == _LOAD_CONST_INLINE ||
                 mop == _LOAD_SMALL_INT ||
-                mop == _LOAD_ATTR_SLOT || mop == _POP_TOP_NOP)
+                mop == _LOAD_ATTR_SLOT || mop == _LOAD_ATTR_SLOT_NO_POP ||
+                mop == _BINARY_OP_ARITH_FLOAT_INT ||
+                mop == _BINARY_OP_ADD_FLOAT || mop == _BINARY_OP_ADD_FLOAT_INPLACE ||
+                mop == _BINARY_OP_ADD_FLOAT_INPLACE_RIGHT ||
+                mop == _BINARY_OP_SUBTRACT_FLOAT || mop == _BINARY_OP_SUBTRACT_FLOAT_INPLACE ||
+                mop == _BINARY_OP_SUBTRACT_FLOAT_INPLACE_RIGHT ||
+                mop == _BINARY_OP_MULTIPLY_FLOAT || mop == _BINARY_OP_MULTIPLY_FLOAT_INPLACE ||
+                mop == _BINARY_OP_MULTIPLY_FLOAT_INPLACE_RIGHT ||
+                mop == _BINARY_OP_ADD_INT || mop == _BINARY_OP_ADD_INT_INPLACE ||
+                mop == _BINARY_OP_ADD_INT_INPLACE_RIGHT ||
+                mop == _BINARY_OP_SUBTRACT_INT || mop == _BINARY_OP_SUBTRACT_INT_INPLACE ||
+                mop == _BINARY_OP_SUBTRACT_INT_INPLACE_RIGHT ||
+                mop == _BINARY_OP_MULTIPLY_INT || mop == _BINARY_OP_MULTIPLY_INT_INPLACE ||
+                mop == _BINARY_OP_MULTIPLY_INT_INPLACE_RIGHT ||
+                mop == _BINARY_OP_BITWISE_INT ||
+                mop == _POP_TOP_NOP || mop == _POP_TOP_FLOAT || mop == _POP_TOP_INT ||
+                mop == _GUARD_TOS_FLOAT || mop == _GUARD_NOS_FLOAT ||
+                mop == _GUARD_TOS_INT || mop == _GUARD_NOS_INT)
             {
                 continue;
             }

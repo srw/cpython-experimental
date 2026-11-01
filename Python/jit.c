@@ -542,6 +542,12 @@ void patch_got_symbol(jit_state *state, int ordinal);
 void patch_aarch64_trampoline(unsigned char *location, int ordinal, jit_state *state);
 void patch_x86_64_trampoline(unsigned char *location, int ordinal, jit_state *state);
 
+#ifdef __SIZEOF_INT128__
+extern double __floattidf(__int128);
+extern __int128 __divti3(__int128, __int128);
+extern __int128 __modti3(__int128, __int128);
+#endif
+
 #include "jit_stencils.h"
 
 #if defined(__aarch64__) || defined(_M_ARM64)

@@ -3246,6 +3246,7 @@ JIT_DEPS = \
 		$(srcdir)/Tools/jit/*.h \
 		$(srcdir)/Tools/jit/*.py \
 		$(srcdir)/Python/executor_cases.c.h \
+		$(srcdir)/Python/ceval_macros.h \
 		pyconfig.h
 
 $(JIT_GENERATED_STAMP): $(JIT_DEPS)

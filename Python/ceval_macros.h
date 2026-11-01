@@ -865,6 +865,29 @@ _PyLong_AsSTwoDigits_Fast(const PyLongObject *op)
            : -(stwodigits)mag;
 }
 
+#if PYLONG_BITS_IN_DIGIT == 30 && defined(__SIZEOF_INT128__)
+static inline Py_ALWAYS_INLINE __int128
+_PyLong_AsInt128_Fast(const PyLongObject *op)
+{
+    assert(op->long_value.lv_tag < (5 << _PyLong_NON_SIZE_BITS));
+    if (__builtin_expect(_PyLong_IsCompact(op), 1)) {
+        return _PyLong_CompactValue(op);
+    }
+    Py_ssize_t ndigits = _PyLong_DigitCount(op);
+    unsigned __int128 mag = op->long_value.ob_digit[0] |
+                            ((unsigned __int128)op->long_value.ob_digit[1] << PyLong_SHIFT);
+    if (ndigits >= 3) {
+        mag |= ((unsigned __int128)op->long_value.ob_digit[2] << (2 * PyLong_SHIFT));
+        if (ndigits == 4) {
+            mag |= ((unsigned __int128)op->long_value.ob_digit[3] << (3 * PyLong_SHIFT));
+        }
+    }
+    return (op->long_value.lv_tag & _PyLong_SIGN_MASK) == 0
+           ? (__int128)mag
+           : -(__int128)mag;
+}
+#endif
+
 static inline Py_ALWAYS_INLINE _PyStackRef
 _PyLong_FromNonNegativeSsize_t_StackRef(Py_ssize_t x)
 {
@@ -901,7 +924,8 @@ _PyLong_FromSTwoDigitsInPlace2(
     int sign = x < 0 ? -1 : 1;
     Py_ssize_t ndigits = (abs_x >> PyLong_SHIFT) == 0 ? 1 : 2;
     if (PyStackRef_RefcountOnObject(*pleft) &&
-        _PyObject_IsUniquelyReferenced((PyObject *)a))
+        _PyObject_IsUniquelyReferenced((PyObject *)a) &&
+        a->long_value.lv_tag < (3 << _PyLong_NON_SIZE_BITS))
     {
         _PyLong_SetSignAndDigitCount(a, sign, ndigits);
         a->long_value.ob_digit[0] = (digit)(abs_x & PyLong_MASK);
@@ -913,7 +937,8 @@ _PyLong_FromSTwoDigitsInPlace2(
         return res;
     }
     if (PyStackRef_RefcountOnObject(*pright) &&
-        _PyObject_IsUniquelyReferenced((PyObject *)b))
+        _PyObject_IsUniquelyReferenced((PyObject *)b) &&
+        b->long_value.lv_tag < (3 << _PyLong_NON_SIZE_BITS))
     {
         _PyLong_SetSignAndDigitCount(b, sign, ndigits);
         b->long_value.ob_digit[0] = (digit)(abs_x & PyLong_MASK);
@@ -940,6 +965,66 @@ _PyLong_FromSTwoDigitsInPlace2(
     return PyStackRef_FromPyObjectSteal(res_o);
 }
 
+#if PYLONG_BITS_IN_DIGIT == 30 && defined(__SIZEOF_INT128__)
+static inline Py_ALWAYS_INLINE _PyStackRef
+_PyLong_FromInt128InPlace(
+    _PyStackRef *pleft, _PyStackRef *pright,
+    PyLongObject *a, PyLongObject *b, __int128 x)
+{
+    const __int128 max_2digit = ((__int128)1 << (2 * PyLong_SHIFT)) - 1;
+    if (__builtin_expect(x >= -max_2digit && x <= max_2digit, 1)) {
+        return _PyLong_FromSTwoDigitsInPlace2(pleft, pright, a, b, (stwodigits)x);
+    }
+    unsigned __int128 abs_x = x < 0 ? (unsigned __int128)0 - (unsigned __int128)x
+                                    : (unsigned __int128)x;
+    int sign = x < 0 ? -1 : 1;
+    Py_ssize_t ndigits = (abs_x >> (3 * PyLong_SHIFT)) == 0 ? 3 : 4;
+    if (PyStackRef_RefcountOnObject(*pleft) &&
+        _PyObject_IsUniquelyReferenced((PyObject *)a) &&
+        _PyLong_DigitCount(a) == ndigits)
+    {
+        _PyLong_SetSignAndDigitCount(a, sign, ndigits);
+        a->long_value.ob_digit[0] = (digit)(abs_x & PyLong_MASK);
+        a->long_value.ob_digit[1] = (digit)((abs_x >> PyLong_SHIFT) & PyLong_MASK);
+        a->long_value.ob_digit[2] = (digit)((abs_x >> (2 * PyLong_SHIFT)) & PyLong_MASK);
+        if (ndigits == 4) {
+            a->long_value.ob_digit[3] = (digit)(abs_x >> (3 * PyLong_SHIFT));
+        }
+        _PyStackRef res = *pleft;
+        *pleft = PyStackRef_FromPyObjectBorrow((PyObject *)a);
+        return res;
+    }
+    if (PyStackRef_RefcountOnObject(*pright) &&
+        _PyObject_IsUniquelyReferenced((PyObject *)b) &&
+        _PyLong_DigitCount(b) == ndigits)
+    {
+        _PyLong_SetSignAndDigitCount(b, sign, ndigits);
+        b->long_value.ob_digit[0] = (digit)(abs_x & PyLong_MASK);
+        b->long_value.ob_digit[1] = (digit)((abs_x >> PyLong_SHIFT) & PyLong_MASK);
+        b->long_value.ob_digit[2] = (digit)((abs_x >> (2 * PyLong_SHIFT)) & PyLong_MASK);
+        if (ndigits == 4) {
+            b->long_value.ob_digit[3] = (digit)(abs_x >> (3 * PyLong_SHIFT));
+        }
+        _PyStackRef res = *pright;
+        *pright = PyStackRef_FromPyObjectBorrow((PyObject *)b);
+        return res;
+    }
+    PyLongObject *v = _PyLong_New(ndigits);
+    if (__builtin_expect(v == NULL, 0)) {
+        PyErr_Clear();
+        return PyStackRef_NULL;
+    }
+    _PyLong_SetSignAndDigitCount(v, sign, ndigits);
+    v->long_value.ob_digit[0] = (digit)(abs_x & PyLong_MASK);
+    v->long_value.ob_digit[1] = (digit)((abs_x >> PyLong_SHIFT) & PyLong_MASK);
+    v->long_value.ob_digit[2] = (digit)((abs_x >> (2 * PyLong_SHIFT)) & PyLong_MASK);
+    if (ndigits == 4) {
+        v->long_value.ob_digit[3] = (digit)(abs_x >> (3 * PyLong_SHIFT));
+    }
+    return PyStackRef_FromPyObjectSteal((PyObject *)v);
+}
+#endif
+
 static inline Py_ALWAYS_INLINE _PyStackRef
 _PyCompactLong_FromSTwoDigitsInPlace(
     _PyStackRef *pleft, _PyStackRef *pright,
@@ -952,7 +1037,8 @@ _PyCompactLong_FromSTwoDigitsInPlace(
     }
     if (__builtin_expect(((twodigits)x + PyLong_MASK) < ((twodigits)PyLong_MASK + PyLong_BASE), 1)) {
         if (PyStackRef_RefcountOnObject(*pleft) &&
-            _PyObject_IsUniquelyReferenced((PyObject *)a))
+            _PyObject_IsUniquelyReferenced((PyObject *)a) &&
+            a->long_value.lv_tag < (3 << _PyLong_NON_SIZE_BITS))
         {
             _PyLong_SetSignAndDigitCount(a, x < 0 ? -1 : 1, 1);
             a->long_value.ob_digit[0] = (digit)(x < 0 ? -(twodigits)x : (twodigits)x);
@@ -961,7 +1047,8 @@ _PyCompactLong_FromSTwoDigitsInPlace(
             return res;
         }
         if (PyStackRef_RefcountOnObject(*pright) &&
-            _PyObject_IsUniquelyReferenced((PyObject *)b))
+            _PyObject_IsUniquelyReferenced((PyObject *)b) &&
+            b->long_value.lv_tag < (3 << _PyLong_NON_SIZE_BITS))
         {
             _PyLong_SetSignAndDigitCount(b, x < 0 ? -1 : 1, 1);
             b->long_value.ob_digit[0] = (digit)(x < 0 ? -(twodigits)x : (twodigits)x);
@@ -994,13 +1081,21 @@ _PyCompactLong_AddInPlace(
             pleft, pright, a, b, x, _PyCompactLong_Add);
     }
 #if PYLONG_BITS_IN_DIGIT == 30 && defined(__SIZEOF_INT128__)
-    if (__builtin_expect((a->long_value.lv_tag < (3 << _PyLong_NON_SIZE_BITS)) &&
-                         (b->long_value.lv_tag < (3 << _PyLong_NON_SIZE_BITS)), 1))
-    {
+    if (__builtin_expect((a->long_value.lv_tag | b->long_value.lv_tag) < (3 << _PyLong_NON_SIZE_BITS), 1)) {
         stwodigits x = _PyLong_AsSTwoDigits_Fast(a) + _PyLong_AsSTwoDigits_Fast(b);
         const stwodigits max_2digit = ((stwodigits)1 << (2 * PyLong_SHIFT)) - 1;
         if (__builtin_expect(x >= -max_2digit && x <= max_2digit, 1)) {
             return _PyLong_FromSTwoDigitsInPlace2(pleft, pright, a, b, x);
+        }
+        return _PyLong_FromInt128InPlace(pleft, pright, a, b, (__int128)x);
+    }
+    if (__builtin_expect((a->long_value.lv_tag < (5 << _PyLong_NON_SIZE_BITS)) &&
+                         (b->long_value.lv_tag < (5 << _PyLong_NON_SIZE_BITS)), 1))
+    {
+        __int128 x = _PyLong_AsInt128_Fast(a) + _PyLong_AsInt128_Fast(b);
+        const __int128 max_4digit = ((__int128)1 << (4 * PyLong_SHIFT)) - 1;
+        if (__builtin_expect(x >= -max_4digit && x <= max_4digit, 1)) {
+            return _PyLong_FromInt128InPlace(pleft, pright, a, b, x);
         }
     }
 #endif
@@ -1018,13 +1113,21 @@ _PyCompactLong_SubtractInPlace(
             pleft, pright, a, b, x, _PyCompactLong_Subtract);
     }
 #if PYLONG_BITS_IN_DIGIT == 30 && defined(__SIZEOF_INT128__)
-    if (__builtin_expect((a->long_value.lv_tag < (3 << _PyLong_NON_SIZE_BITS)) &&
-                         (b->long_value.lv_tag < (3 << _PyLong_NON_SIZE_BITS)), 1))
-    {
+    if (__builtin_expect((a->long_value.lv_tag | b->long_value.lv_tag) < (3 << _PyLong_NON_SIZE_BITS), 1)) {
         stwodigits x = _PyLong_AsSTwoDigits_Fast(a) - _PyLong_AsSTwoDigits_Fast(b);
         const stwodigits max_2digit = ((stwodigits)1 << (2 * PyLong_SHIFT)) - 1;
         if (__builtin_expect(x >= -max_2digit && x <= max_2digit, 1)) {
             return _PyLong_FromSTwoDigitsInPlace2(pleft, pright, a, b, x);
+        }
+        return _PyLong_FromInt128InPlace(pleft, pright, a, b, (__int128)x);
+    }
+    if (__builtin_expect((a->long_value.lv_tag < (5 << _PyLong_NON_SIZE_BITS)) &&
+                         (b->long_value.lv_tag < (5 << _PyLong_NON_SIZE_BITS)), 1))
+    {
+        __int128 x = _PyLong_AsInt128_Fast(a) - _PyLong_AsInt128_Fast(b);
+        const __int128 max_4digit = ((__int128)1 << (4 * PyLong_SHIFT)) - 1;
+        if (__builtin_expect(x >= -max_4digit && x <= max_4digit, 1)) {
+            return _PyLong_FromInt128InPlace(pleft, pright, a, b, x);
         }
     }
 #endif
@@ -1042,15 +1145,19 @@ _PyCompactLong_MultiplyInPlace(
             pleft, pright, a, b, x, _PyCompactLong_Multiply);
     }
 #if PYLONG_BITS_IN_DIGIT == 30 && defined(__SIZEOF_INT128__)
-    if (__builtin_expect((a->long_value.lv_tag < (3 << _PyLong_NON_SIZE_BITS)) &&
-                         (b->long_value.lv_tag < (3 << _PyLong_NON_SIZE_BITS)), 1))
-    {
+    if (__builtin_expect((a->long_value.lv_tag | b->long_value.lv_tag) < (3 << _PyLong_NON_SIZE_BITS), 1)) {
         __int128 prod = (__int128)_PyLong_AsSTwoDigits_Fast(a) *
                         (__int128)_PyLong_AsSTwoDigits_Fast(b);
-        const stwodigits max_2digit = ((stwodigits)1 << (2 * PyLong_SHIFT)) - 1;
-        if (__builtin_expect(prod >= -max_2digit && prod <= max_2digit, 1)) {
-            return _PyLong_FromSTwoDigitsInPlace2(pleft, pright, a, b, (stwodigits)prod);
+        const __int128 max_4digit = ((__int128)1 << (4 * PyLong_SHIFT)) - 1;
+        if (__builtin_expect(prod >= -max_4digit && prod <= max_4digit, 1)) {
+            return _PyLong_FromInt128InPlace(pleft, pright, a, b, prod);
         }
+    }
+    else if (__builtin_expect(((a->long_value.lv_tag >> _PyLong_NON_SIZE_BITS) +
+                               (b->long_value.lv_tag >> _PyLong_NON_SIZE_BITS)) <= 4, 1))
+    {
+        __int128 prod = _PyLong_AsInt128_Fast(a) * _PyLong_AsInt128_Fast(b);
+        return _PyLong_FromInt128InPlace(pleft, pright, a, b, prod);
     }
 #endif
     return PyStackRef_NULL;
@@ -1107,10 +1214,135 @@ _PyEval_LoadAttrSlotFast(PyObject *owner_o, uint16_t index, int oparg, _PyStackR
 
 #include "opcode.h"
 
-static inline Py_ALWAYS_INLINE _PyStackRef
-_PyCompactLong_BitwiseInPlace(_PyStackRef *pleft, _PyStackRef *pright,
-                              PyLongObject *a, PyLongObject *b, int oparg)
+static inline Py_ALWAYS_INLINE stwodigits
+_PyLong_EvalFusedIntOp(stwodigits a, stwodigits b, int op_code)
 {
+    switch (op_code) {
+        case 0: return a + b;
+        case 1: return a - b;
+        case 2: return a * b;
+        case 3: return a & b;
+        case 4: return a | b;
+        case 5: return a ^ b;
+        case 6: return a >> b;
+        default: Py_UNREACHABLE();
+    }
+}
+
+#if PYLONG_BITS_IN_DIGIT == 30 && defined(__SIZEOF_INT128__)
+static inline Py_ALWAYS_INLINE __int128
+_PyLong_EvalFusedIntOp128(__int128 a, __int128 b, int op_code)
+{
+    switch (op_code) {
+        case 0: return a + b;
+        case 1: return a - b;
+        case 2: return a * b;
+        case 3: return a & b;
+        case 4: return a | b;
+        case 5: return a ^ b;
+        case 6: return a >> b;
+        default: Py_UNREACHABLE();
+    }
+}
+#endif
+
+static inline Py_ALWAYS_INLINE _PyStackRef
+_PyCompactLong_BitwiseInPlace_Impl(_PyStackRef *pleft, _PyStackRef *pright,
+                                   PyLongObject *a, PyLongObject *b, int oparg,
+                                   uint64_t operand0)
+{
+    if (oparg >= 0x100) {
+#if PYLONG_BITS_IN_DIGIT == 30 && defined(__SIZEOF_INT128__)
+        if (__builtin_expect((a->long_value.lv_tag | b->long_value.lv_tag) < (3 << _PyLong_NON_SIZE_BITS), 1)) {
+            stwodigits lv = _PyLong_AsSTwoDigits_Fast(a);
+            stwodigits rv = _PyLong_AsSTwoDigits_Fast(b);
+            int op1 = oparg & 0x7;
+            int op2 = (oparg >> 3) & 0x7;
+            stwodigits res;
+            if ((oparg & 0xF00) == 0x100) {
+                stwodigits cv = (stwodigits)(int64_t)operand0;
+                stwodigits rhs_val = _PyLong_EvalFusedIntOp(rv, cv, op1);
+                res = _PyLong_EvalFusedIntOp(lv, rhs_val, op2);
+            }
+            else if ((oparg & 0xF00) == 0x200) {
+                stwodigits cv = (stwodigits)(int64_t)operand0;
+                stwodigits lhs_val = _PyLong_EvalFusedIntOp(lv, rv, op1);
+                res = _PyLong_EvalFusedIntOp(lhs_val, cv, op2);
+            }
+            else if ((oparg & 0xF00) == 0x400) {
+                int op3 = (oparg >> 6) & 0x7;
+                stwodigits c1 = (stwodigits)(int32_t)(uint32_t)operand0;
+                stwodigits c2 = (stwodigits)(int32_t)(uint32_t)(operand0 >> 32);
+                stwodigits t1 = _PyLong_EvalFusedIntOp(rv, c1, op1);
+                stwodigits t2 = _PyLong_EvalFusedIntOp(t1, c2, op2);
+                res = _PyLong_EvalFusedIntOp(lv, t2, op3);
+            }
+            else {
+                int op3 = (oparg >> 6) & 0x7;
+                stwodigits c1 = (stwodigits)(int32_t)(uint32_t)operand0;
+                stwodigits c2 = (stwodigits)(int32_t)(uint32_t)(operand0 >> 32);
+                stwodigits t1 = _PyLong_EvalFusedIntOp(lv, c1, op1);
+                stwodigits t2 = _PyLong_EvalFusedIntOp(rv, c2, op2);
+                res = _PyLong_EvalFusedIntOp(t1, t2, op3);
+            }
+            const stwodigits max_2digit = ((stwodigits)1 << (2 * PyLong_SHIFT)) - 1;
+            if (__builtin_expect(res >= -max_2digit && res <= max_2digit, 1)) {
+                return _PyLong_FromSTwoDigitsInPlace2(pleft, pright, a, b, res);
+            }
+            return _PyLong_FromInt128InPlace(pleft, pright, a, b, (__int128)res);
+        }
+        else {
+            __int128 lv = _PyLong_AsInt128_Fast(a);
+            __int128 rv = _PyLong_AsInt128_Fast(b);
+            int op1 = oparg & 0x7;
+            int op2 = (oparg >> 3) & 0x7;
+            __int128 res;
+            if ((oparg & 0xF00) == 0x100) {
+                __int128 cv = (__int128)(int64_t)operand0;
+                __int128 rhs_val = _PyLong_EvalFusedIntOp128(rv, cv, op1);
+                res = _PyLong_EvalFusedIntOp128(lv, rhs_val, op2);
+            }
+            else if ((oparg & 0xF00) == 0x200) {
+                __int128 cv = (__int128)(int64_t)operand0;
+                __int128 lhs_val = _PyLong_EvalFusedIntOp128(lv, rv, op1);
+                res = _PyLong_EvalFusedIntOp128(lhs_val, cv, op2);
+            }
+            else if ((oparg & 0xF00) == 0x400) {
+                int op3 = (oparg >> 6) & 0x7;
+                __int128 c1 = (__int128)(int32_t)(uint32_t)operand0;
+                __int128 c2 = (__int128)(int32_t)(uint32_t)(operand0 >> 32);
+                __int128 t1 = _PyLong_EvalFusedIntOp128(rv, c1, op1);
+                __int128 t2 = _PyLong_EvalFusedIntOp128(t1, c2, op2);
+                res = _PyLong_EvalFusedIntOp128(lv, t2, op3);
+            }
+            else {
+                int op3 = (oparg >> 6) & 0x7;
+                __int128 c1 = (__int128)(int32_t)(uint32_t)operand0;
+                __int128 c2 = (__int128)(int32_t)(uint32_t)(operand0 >> 32);
+                __int128 t1 = _PyLong_EvalFusedIntOp128(lv, c1, op1);
+                __int128 t2 = _PyLong_EvalFusedIntOp128(rv, c2, op2);
+                res = _PyLong_EvalFusedIntOp128(t1, t2, op3);
+            }
+            return _PyLong_FromInt128InPlace(pleft, pright, a, b, res);
+        }
+#else
+        stwodigits lv = _PyLong_AsSTwoDigits_Fast(a);
+        stwodigits rv = _PyLong_AsSTwoDigits_Fast(b);
+        stwodigits cv = (stwodigits)(int64_t)operand0;
+        int op1 = oparg & 0x7;
+        int op2 = (oparg >> 3) & 0x7;
+        stwodigits res;
+        if (oparg & 0x100) {
+            stwodigits rhs_val = _PyLong_EvalFusedIntOp(rv, cv, op1);
+            res = _PyLong_EvalFusedIntOp(lv, rhs_val, op2);
+        }
+        else {
+            stwodigits lhs_val = _PyLong_EvalFusedIntOp(lv, rv, op1);
+            res = _PyLong_EvalFusedIntOp(lhs_val, cv, op2);
+        }
+        return _PyLong_FromSTwoDigitsInPlace2(pleft, pright, a, b, res);
+#endif
+    }
     if (_PyLong_BothAreCompact(a, b)) {
         if (oparg == NB_AND || oparg == NB_INPLACE_AND) {
             return _PyLong_FromSTwoDigitsInPlace2(
@@ -1158,36 +1390,72 @@ _PyCompactLong_BitwiseInPlace(_PyStackRef *pleft, _PyStackRef *pright,
             return _PyLong_FromSTwoDigitsInPlace2(pleft, pright, a, b, rval);
         }
     }
-    stwodigits lhs_val = _PyLong_AsSTwoDigits_Fast(a);
-    stwodigits rhs_val = _PyLong_AsSTwoDigits_Fast(b);
+    if (__builtin_expect((a->long_value.lv_tag | b->long_value.lv_tag) < (3 << _PyLong_NON_SIZE_BITS), 1)) {
+        stwodigits lhs_val = _PyLong_AsSTwoDigits_Fast(a);
+        stwodigits rhs_val = _PyLong_AsSTwoDigits_Fast(b);
+        if (oparg == NB_AND || oparg == NB_INPLACE_AND) {
+            return _PyLong_FromSTwoDigitsInPlace2(pleft, pright, a, b, lhs_val & rhs_val);
+        }
+        if (oparg == NB_OR || oparg == NB_INPLACE_OR) {
+            return _PyLong_FromSTwoDigitsInPlace2(pleft, pright, a, b, lhs_val | rhs_val);
+        }
+        if (oparg == NB_XOR || oparg == NB_INPLACE_XOR) {
+            return _PyLong_FromSTwoDigitsInPlace2(pleft, pright, a, b, lhs_val ^ rhs_val);
+        }
+        if (oparg == NB_RSHIFT || oparg == NB_INPLACE_RSHIFT) {
+            if (__builtin_expect((uint64_t)rhs_val < 2 * PyLong_SHIFT, 1)) {
+                return _PyLong_FromSTwoDigitsInPlace2(pleft, pright, a, b, lhs_val >> rhs_val);
+            }
+            return _PyLong_FromSTwoDigitsInPlace2(pleft, pright, a, b, lhs_val < 0 ? -1 : 0);
+        }
+        if (oparg == NB_FLOOR_DIVIDE || oparg == NB_INPLACE_FLOOR_DIVIDE) {
+            stwodigits q = lhs_val / rhs_val;
+            stwodigits r = lhs_val % rhs_val;
+            if (r != 0 && ((lhs_val ^ rhs_val) < 0)) {
+                q--;
+            }
+            return _PyLong_FromSTwoDigitsInPlace2(pleft, pright, a, b, q);
+        }
+        stwodigits rval = lhs_val % rhs_val;
+        if (rval != 0 && ((lhs_val ^ rhs_val) < 0)) {
+            rval += rhs_val;
+        }
+        return _PyLong_FromSTwoDigitsInPlace2(pleft, pright, a, b, rval);
+    }
+#if PYLONG_BITS_IN_DIGIT == 30 && defined(__SIZEOF_INT128__)
+    __int128 lhs_val = _PyLong_AsInt128_Fast(a);
+    __int128 rhs_val = _PyLong_AsInt128_Fast(b);
     if (oparg == NB_AND || oparg == NB_INPLACE_AND) {
-        return _PyLong_FromSTwoDigitsInPlace2(pleft, pright, a, b, lhs_val & rhs_val);
+        return _PyLong_FromInt128InPlace(pleft, pright, a, b, lhs_val & rhs_val);
     }
     if (oparg == NB_OR || oparg == NB_INPLACE_OR) {
-        return _PyLong_FromSTwoDigitsInPlace2(pleft, pright, a, b, lhs_val | rhs_val);
+        return _PyLong_FromInt128InPlace(pleft, pright, a, b, lhs_val | rhs_val);
     }
     if (oparg == NB_XOR || oparg == NB_INPLACE_XOR) {
-        return _PyLong_FromSTwoDigitsInPlace2(pleft, pright, a, b, lhs_val ^ rhs_val);
+        return _PyLong_FromInt128InPlace(pleft, pright, a, b, lhs_val ^ rhs_val);
     }
     if (oparg == NB_RSHIFT || oparg == NB_INPLACE_RSHIFT) {
-        if (__builtin_expect((uint64_t)rhs_val < 2 * PyLong_SHIFT, 1)) {
-            return _PyLong_FromSTwoDigitsInPlace2(pleft, pright, a, b, lhs_val >> rhs_val);
+        if (__builtin_expect(rhs_val >= 0 && rhs_val < 4 * PyLong_SHIFT, 1)) {
+            return _PyLong_FromInt128InPlace(pleft, pright, a, b, lhs_val >> rhs_val);
         }
         return _PyLong_FromSTwoDigitsInPlace2(pleft, pright, a, b, lhs_val < 0 ? -1 : 0);
     }
     if (oparg == NB_FLOOR_DIVIDE || oparg == NB_INPLACE_FLOOR_DIVIDE) {
-        stwodigits q = lhs_val / rhs_val;
-        stwodigits r = lhs_val % rhs_val;
+        __int128 q = lhs_val / rhs_val;
+        __int128 r = lhs_val % rhs_val;
         if (r != 0 && ((lhs_val ^ rhs_val) < 0)) {
             q--;
         }
-        return _PyLong_FromSTwoDigitsInPlace2(pleft, pright, a, b, q);
+        return _PyLong_FromInt128InPlace(pleft, pright, a, b, q);
     }
-    stwodigits rval = lhs_val % rhs_val;
+    __int128 rval = lhs_val % rhs_val;
     if (rval != 0 && ((lhs_val ^ rhs_val) < 0)) {
         rval += rhs_val;
     }
-    return _PyLong_FromSTwoDigitsInPlace2(pleft, pright, a, b, rval);
+    return _PyLong_FromInt128InPlace(pleft, pright, a, b, rval);
+#else
+    Py_UNREACHABLE();
+#endif
 }
 
 static inline Py_ALWAYS_INLINE _PyStackRef
@@ -1196,7 +1464,13 @@ _PyFloat_MixedArithInPlace(_PyStackRef *pleft, _PyStackRef *pright,
 {
     if (PyFloat_CheckExact(left_o)) {
         double lval = ((PyFloatObject *)left_o)->ob_fval;
+#if PYLONG_BITS_IN_DIGIT == 30 && defined(__SIZEOF_INT128__)
+        double rval = (((PyLongObject *)right_o)->long_value.lv_tag < (3 << _PyLong_NON_SIZE_BITS))
+                      ? (double)_PyLong_AsSTwoDigits_Fast((PyLongObject *)right_o)
+                      : (double)_PyLong_AsInt128_Fast((PyLongObject *)right_o);
+#else
         double rval = (double)_PyLong_AsSTwoDigits_Fast((PyLongObject *)right_o);
+#endif
         double dres = (oparg == NB_MULTIPLY || oparg == NB_INPLACE_MULTIPLY) ? (lval * rval) :
                       (oparg == NB_ADD || oparg == NB_INPLACE_ADD) ? (lval + rval) : (lval - rval);
         if (PyStackRef_RefcountOnObject(*pleft) &&
@@ -1211,7 +1485,13 @@ _PyFloat_MixedArithInPlace(_PyStackRef *pleft, _PyStackRef *pright,
         return PyStackRef_FromPyObjectSteal(f);
     }
     else {
+#if PYLONG_BITS_IN_DIGIT == 30 && defined(__SIZEOF_INT128__)
+        double lval = (((PyLongObject *)left_o)->long_value.lv_tag < (3 << _PyLong_NON_SIZE_BITS))
+                      ? (double)_PyLong_AsSTwoDigits_Fast((PyLongObject *)left_o)
+                      : (double)_PyLong_AsInt128_Fast((PyLongObject *)left_o);
+#else
         double lval = (double)_PyLong_AsSTwoDigits_Fast((PyLongObject *)left_o);
+#endif
         double rval = ((PyFloatObject *)right_o)->ob_fval;
         double dres = (oparg == NB_MULTIPLY || oparg == NB_INPLACE_MULTIPLY) ? (lval * rval) :
                       (oparg == NB_ADD || oparg == NB_INPLACE_ADD) ? (lval + rval) : (lval - rval);
@@ -1243,18 +1523,18 @@ _PyEval_BinaryOpExtendFast(_PyBinaryOpSpecializationDescr *d,
             oparg == NB_OR || oparg == NB_INPLACE_OR ||
             oparg == NB_XOR || oparg == NB_INPLACE_XOR)
         {
-            return _PyCompactLong_BitwiseInPlace(pleft, pright, a, b, oparg);
+            return _PyCompactLong_BitwiseInPlace_Impl(pleft, pright, a, b, oparg, 0);
         }
         if (oparg == NB_RSHIFT || oparg == NB_INPLACE_RSHIFT) {
             stwodigits rval = _PyLong_AsSTwoDigits_Fast(b);
             if (__builtin_expect(rval >= 0 && rval < 2 * PyLong_SHIFT, 1)) {
-                return _PyCompactLong_BitwiseInPlace(pleft, pright, a, b, oparg);
+                return _PyCompactLong_BitwiseInPlace_Impl(pleft, pright, a, b, oparg, 0);
             }
         }
         if ((oparg == NB_REMAINDER || oparg == NB_INPLACE_REMAINDER) &&
             !_PyLong_IsZero(b))
         {
-            return _PyCompactLong_BitwiseInPlace(pleft, pright, a, b, oparg);
+            return _PyCompactLong_BitwiseInPlace_Impl(pleft, pright, a, b, oparg, 0);
         }
     }
     else if ((oparg == NB_MULTIPLY || oparg == NB_INPLACE_MULTIPLY) &&
@@ -1306,6 +1586,9 @@ _PyEval_BinaryOpExtendFast(_PyBinaryOpSpecializationDescr *d,
     assert(!PyFloat_CheckExact(res_o) || Py_REFCNT(res_o) == 1);
     return PyStackRef_FromPyObjectSteal(res_o);
 }
+
+#define _PyCompactLong_BitwiseInPlace(pleft, pright, a, b, oparg) \
+    _PyCompactLong_BitwiseInPlace_Impl((pleft), (pright), (a), (b), (oparg), CURRENT_OPERAND0_64())
 
 static inline Py_ALWAYS_INLINE _PyStackRef
 _PyEval_BinaryOpInPlace(_PyStackRef *plhs, _PyStackRef *prhs,
@@ -1419,7 +1702,12 @@ static inline Py_ALWAYS_INLINE int
 _PyEval_StrictParamsCheck(_PyInterpreterFrame *frame)
 {
     uint32_t sig = _PyCode_GetStrictSig(_PyFrame_GetCode(frame));
-    if (__builtin_expect(sig > 0x1F, 0)) {
+    if (sig > 0x1F) {
+        if (frame->previous != NULL &&
+            frame->previous->f_executable.bits == frame->f_executable.bits)
+        {
+            return 0;
+        }
         uint32_t param_tags = sig >> 5;
         _PyStackRef *locals = frame->localsplus;
         int i = 0;
@@ -1477,6 +1765,11 @@ _PyEval_StrictReturnCheck(PyThreadState *tstate, _PyInterpreterFrame *frame, _Py
 {
     uint32_t sig = _PyCode_GetStrictSig(_PyFrame_GetCode(frame));
     if (__builtin_expect((sig & 0x1C) != 0, 0)) {
+        if (frame->previous != NULL &&
+            frame->previous->f_executable.bits == frame->f_executable.bits)
+        {
+            return 0;
+        }
         uint32_t tag = (sig >> 2) & 0x7;
         if (__builtin_expect(_PyEval_StrictTagCheck(retval, tag), 0)) {
             tstate->current_frame = frame;

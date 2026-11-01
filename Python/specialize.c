@@ -1100,6 +1100,13 @@ _Py_Specialize_StoreAttr(_PyStackRef owner_st, _Py_CODEUNIT *instr, PyObject *na
             }
             assert(dmem->type == Py_T_OBJECT_EX || dmem->type == _Py_T_OBJECT);
             assert(offset > 0);
+            if (dmem->flags & (_Py_STRICT_SLOT_LIST_INT | _Py_STRICT_SLOT_LIST_FLOAT |
+                               _Py_STRICT_SLOT_DICT_INT | _Py_STRICT_SLOT_DICT_FLOAT |
+                               _Py_STRICT_SLOT_OBJTYPE))
+            {
+                SPECIALIZATION_FAIL(STORE_ATTR, SPEC_FAIL_OTHER);
+                goto fail;
+            }
             uint16_t strict_tag = 0;
             if (dmem->flags & _Py_STRICT_SLOT_INT) {
                 strict_tag = 1 << 13;

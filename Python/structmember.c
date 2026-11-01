@@ -353,6 +353,85 @@ PyMember_SetOne(char *addr, PyMemberDef *l, PyObject *v)
                              l->name, v);
                 return -1;
             }
+            if (l->flags & _Py_STRICT_SLOT_LIST_INT) {
+                if (!PyList_CheckExact(v)) {
+                    PyErr_Format(PyExc_TypeError,
+                                 "strict slot '%s' requires exact list[int], got %T",
+                                 l->name, v);
+                    return -1;
+                }
+                for (Py_ssize_t idx = 0, n = PyList_GET_SIZE(v); idx < n; idx++) {
+                    PyObject *item = PyList_GET_ITEM(v, idx);
+                    if (!PyLong_CheckExact(item)) {
+                        PyErr_Format(PyExc_TypeError,
+                                     "strict slot '%s' requires list[int], element %zd is %T",
+                                     l->name, idx, item);
+                        return -1;
+                    }
+                }
+            }
+            if (l->flags & _Py_STRICT_SLOT_LIST_FLOAT) {
+                if (!PyList_CheckExact(v)) {
+                    PyErr_Format(PyExc_TypeError,
+                                 "strict slot '%s' requires exact list[float], got %T",
+                                 l->name, v);
+                    return -1;
+                }
+                for (Py_ssize_t idx = 0, n = PyList_GET_SIZE(v); idx < n; idx++) {
+                    PyObject *item = PyList_GET_ITEM(v, idx);
+                    if (!PyFloat_CheckExact(item)) {
+                        PyErr_Format(PyExc_TypeError,
+                                     "strict slot '%s' requires list[float], element %zd is %T",
+                                     l->name, idx, item);
+                        return -1;
+                    }
+                }
+            }
+            if (l->flags & _Py_STRICT_SLOT_DICT_INT) {
+                if (!PyDict_CheckExact(v)) {
+                    PyErr_Format(PyExc_TypeError,
+                                 "strict slot '%s' requires exact dict[..., int], got %T",
+                                 l->name, v);
+                    return -1;
+                }
+                Py_ssize_t pos = 0;
+                PyObject *dk, *dv;
+                while (PyDict_Next(v, &pos, &dk, &dv)) {
+                    if (!PyLong_CheckExact(dv)) {
+                        PyErr_Format(PyExc_TypeError,
+                                     "strict slot '%s' requires dict with exact int values, got %T",
+                                     l->name, dv);
+                        return -1;
+                    }
+                }
+            }
+            if (l->flags & _Py_STRICT_SLOT_DICT_FLOAT) {
+                if (!PyDict_CheckExact(v)) {
+                    PyErr_Format(PyExc_TypeError,
+                                 "strict slot '%s' requires exact dict[..., float], got %T",
+                                 l->name, v);
+                    return -1;
+                }
+                Py_ssize_t pos = 0;
+                PyObject *dk, *dv;
+                while (PyDict_Next(v, &pos, &dk, &dv)) {
+                    if (!PyFloat_CheckExact(dv)) {
+                        PyErr_Format(PyExc_TypeError,
+                                     "strict slot '%s' requires dict with exact float values, got %T",
+                                     l->name, dv);
+                        return -1;
+                    }
+                }
+            }
+            if (l->flags & _Py_STRICT_SLOT_OBJTYPE) {
+                PyTypeObject *expected_tp = (PyTypeObject *)l->doc;
+                if (expected_tp != NULL && !Py_IS_TYPE(v, expected_tp)) {
+                    PyErr_Format(PyExc_TypeError,
+                                 "strict slot '%s' requires exact %s, got %T",
+                                 l->name, expected_tp->tp_name, v);
+                    return -1;
+                }
+            }
         }
         Py_BEGIN_CRITICAL_SECTION(obj);
         oldv = *(PyObject **)addr;

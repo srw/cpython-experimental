@@ -91,13 +91,33 @@ def struct(cls=None, /, *, freeze=True, auto_init=True):
     def wrap(c):
         ann = dict(getattr(c, "__annotations__", {}))
         slots = tuple(ann.keys())
+        slot_types = {}
+        for k, tp in ann.items():
+            origin = getattr(tp, "__origin__", None)
+            args = getattr(tp, "__args__", ())
+            if origin is list and len(args) == 1:
+                if args[0] is int:
+                    slot_types[k] = "__list_int__"
+                elif args[0] is float:
+                    slot_types[k] = "__list_float__"
+                else:
+                    slot_types[k] = list
+            elif origin is dict and len(args) == 2:
+                if args[1] is int:
+                    slot_types[k] = "__dict_int__"
+                elif args[1] is float:
+                    slot_types[k] = "__dict_float__"
+                else:
+                    slot_types[k] = dict
+            else:
+                slot_types[k] = tp
         ns = {}
         for k, v in c.__dict__.items():
             if k in ("__dict__", "__weakref__", "__slots__"):
                 continue
             ns[k] = v
         ns["__slots__"] = slots
-        ns["__strict_slot_types__"] = ann
+        ns["__strict_slot_types__"] = slot_types
         ns["__strict_freeze__"] = bool(freeze)
 
         if auto_init and "__init__" not in c.__dict__:
@@ -138,8 +158,6 @@ def _try_enable_c_strict_sig(fn, sig, param_checks, has_ret_check, ret_expected)
     if co.co_flags & (0x0020 | 0x0080 | 0x0100 | 0x0200):
         return False
     if co.co_cellvars or fn.__closure__:
-        return False
-    if fn.__name__ in co.co_names:
         return False
     params = list(sig.parameters.values())
     if len(params) > 9:
@@ -201,6 +219,37 @@ def _try_enable_c_strict_sig(fn, sig, param_checks, has_ret_check, ret_expected)
                     break
     if not mutated:
         strict_sig |= 0x2
+        if ret_tag in (1, 2) and tuple(co.co_names) == (fn.__name__,):
+            ret_const_op = _opcode.opmap.get("RETURN_CONST", -1)
+            ret_val_op = _opcode.opmap.get("RETURN_VALUE", -1)
+            load_fast_ops = {
+                _opcode.opmap.get(n, -1)
+                for n in ("LOAD_FAST", "LOAD_FAST_BORROW", "LOAD_FAST_CHECK")
+            } - {-1}
+            bin_op = _opcode.opmap.get("BINARY_OP", -1)
+            proven_ret = True
+            for i in range(0, len(raw), 2):
+                op = raw[i]
+                arg = raw[i + 1]
+                if op == ret_const_op:
+                    if arg >= len(co.co_consts) or type(co.co_consts[arg]) is not ret_expected:
+                        proven_ret = False
+                        break
+                elif op == ret_val_op:
+                    if i < 2:
+                        proven_ret = False
+                        break
+                    prev_op = raw[i - 2]
+                    prev_arg = raw[i - 1]
+                    if prev_op in load_fast_ops:
+                        if prev_arg not in checked_indices or param_map.get(params[prev_arg].name) is not ret_expected:
+                            proven_ret = False
+                            break
+                    elif prev_op != bin_op:
+                        proven_ret = False
+                        break
+            if proven_ret:
+                strict_sig &= ~0x1C
 
     fn.__strict_sig__ = strict_sig
     fn.__is_strict_wrapped__ = True

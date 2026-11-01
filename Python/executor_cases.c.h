@@ -3891,7 +3891,7 @@
             PyObject *left_o = PyStackRef_AsPyObjectBorrow(left);
             #if PYLONG_BITS_IN_DIGIT == 30 && defined(__SIZEOF_INT128__)
             if (!PyLong_CheckExact(left_o) ||
-                   ((PyLongObject *)left_o)->long_value.lv_tag >= (3 << _PyLong_NON_SIZE_BITS)) {
+                   ((PyLongObject *)left_o)->long_value.lv_tag >= (5 << _PyLong_NON_SIZE_BITS)) {
                 UOP_STAT_INC(uopcode, miss);
                 SET_CURRENT_CACHED_VALUES(0);
                 JUMP_TO_JUMP_TARGET();
@@ -3921,7 +3921,7 @@
             PyObject *left_o = PyStackRef_AsPyObjectBorrow(left);
             #if PYLONG_BITS_IN_DIGIT == 30 && defined(__SIZEOF_INT128__)
             if (!PyLong_CheckExact(left_o) ||
-                   ((PyLongObject *)left_o)->long_value.lv_tag >= (3 << _PyLong_NON_SIZE_BITS)) {
+                   ((PyLongObject *)left_o)->long_value.lv_tag >= (5 << _PyLong_NON_SIZE_BITS)) {
                 UOP_STAT_INC(uopcode, miss);
                 _tos_cache0 = _stack_item_0;
                 SET_CURRENT_CACHED_VALUES(1);
@@ -3954,7 +3954,7 @@
             PyObject *left_o = PyStackRef_AsPyObjectBorrow(left);
             #if PYLONG_BITS_IN_DIGIT == 30 && defined(__SIZEOF_INT128__)
             if (!PyLong_CheckExact(left_o) ||
-                   ((PyLongObject *)left_o)->long_value.lv_tag >= (3 << _PyLong_NON_SIZE_BITS)) {
+                   ((PyLongObject *)left_o)->long_value.lv_tag >= (5 << _PyLong_NON_SIZE_BITS)) {
                 UOP_STAT_INC(uopcode, miss);
                 _tos_cache1 = _stack_item_1;
                 _tos_cache0 = left;
@@ -3988,7 +3988,7 @@
             PyObject *left_o = PyStackRef_AsPyObjectBorrow(left);
             #if PYLONG_BITS_IN_DIGIT == 30 && defined(__SIZEOF_INT128__)
             if (!PyLong_CheckExact(left_o) ||
-                   ((PyLongObject *)left_o)->long_value.lv_tag >= (3 << _PyLong_NON_SIZE_BITS)) {
+                   ((PyLongObject *)left_o)->long_value.lv_tag >= (5 << _PyLong_NON_SIZE_BITS)) {
                 UOP_STAT_INC(uopcode, miss);
                 _tos_cache2 = _stack_item_2;
                 _tos_cache1 = left;
@@ -4022,7 +4022,7 @@
             PyObject *value_o = PyStackRef_AsPyObjectBorrow(value);
             #if PYLONG_BITS_IN_DIGIT == 30 && defined(__SIZEOF_INT128__)
             if (!PyLong_CheckExact(value_o) ||
-                   ((PyLongObject *)value_o)->long_value.lv_tag >= (3 << _PyLong_NON_SIZE_BITS)) {
+                   ((PyLongObject *)value_o)->long_value.lv_tag >= (5 << _PyLong_NON_SIZE_BITS)) {
                 UOP_STAT_INC(uopcode, miss);
                 SET_CURRENT_CACHED_VALUES(0);
                 JUMP_TO_JUMP_TARGET();
@@ -4051,7 +4051,7 @@
             PyObject *value_o = PyStackRef_AsPyObjectBorrow(value);
             #if PYLONG_BITS_IN_DIGIT == 30 && defined(__SIZEOF_INT128__)
             if (!PyLong_CheckExact(value_o) ||
-                   ((PyLongObject *)value_o)->long_value.lv_tag >= (3 << _PyLong_NON_SIZE_BITS)) {
+                   ((PyLongObject *)value_o)->long_value.lv_tag >= (5 << _PyLong_NON_SIZE_BITS)) {
                 UOP_STAT_INC(uopcode, miss);
                 _tos_cache0 = value;
                 SET_CURRENT_CACHED_VALUES(1);
@@ -4081,7 +4081,7 @@
             PyObject *value_o = PyStackRef_AsPyObjectBorrow(value);
             #if PYLONG_BITS_IN_DIGIT == 30 && defined(__SIZEOF_INT128__)
             if (!PyLong_CheckExact(value_o) ||
-                   ((PyLongObject *)value_o)->long_value.lv_tag >= (3 << _PyLong_NON_SIZE_BITS)) {
+                   ((PyLongObject *)value_o)->long_value.lv_tag >= (5 << _PyLong_NON_SIZE_BITS)) {
                 UOP_STAT_INC(uopcode, miss);
                 _tos_cache1 = value;
                 _tos_cache0 = _stack_item_0;
@@ -4115,7 +4115,7 @@
             PyObject *value_o = PyStackRef_AsPyObjectBorrow(value);
             #if PYLONG_BITS_IN_DIGIT == 30 && defined(__SIZEOF_INT128__)
             if (!PyLong_CheckExact(value_o) ||
-                   ((PyLongObject *)value_o)->long_value.lv_tag >= (3 << _PyLong_NON_SIZE_BITS)) {
+                   ((PyLongObject *)value_o)->long_value.lv_tag >= (5 << _PyLong_NON_SIZE_BITS)) {
                 UOP_STAT_INC(uopcode, miss);
                 _tos_cache2 = value;
                 _tos_cache1 = _stack_item_1;
@@ -4234,7 +4234,7 @@
             PyObject *left_o = PyStackRef_AsPyObjectBorrow(left);
             assert(Py_TYPE(left_o) == &PyLong_Type);
             #if PYLONG_BITS_IN_DIGIT == 30 && defined(__SIZEOF_INT128__)
-            if (((PyLongObject *)left_o)->long_value.lv_tag >= (3 << _PyLong_NON_SIZE_BITS)) {
+            if (((PyLongObject *)left_o)->long_value.lv_tag >= (5 << _PyLong_NON_SIZE_BITS)) {
                 UOP_STAT_INC(uopcode, miss);
                 SET_CURRENT_CACHED_VALUES(0);
                 JUMP_TO_JUMP_TARGET();
@@ -4264,7 +4264,7 @@
             PyObject *left_o = PyStackRef_AsPyObjectBorrow(left);
             assert(Py_TYPE(left_o) == &PyLong_Type);
             #if PYLONG_BITS_IN_DIGIT == 30 && defined(__SIZEOF_INT128__)
-            if (((PyLongObject *)left_o)->long_value.lv_tag >= (3 << _PyLong_NON_SIZE_BITS)) {
+            if (((PyLongObject *)left_o)->long_value.lv_tag >= (5 << _PyLong_NON_SIZE_BITS)) {
                 UOP_STAT_INC(uopcode, miss);
                 _tos_cache0 = _stack_item_0;
                 SET_CURRENT_CACHED_VALUES(1);
@@ -4297,7 +4297,7 @@
             PyObject *left_o = PyStackRef_AsPyObjectBorrow(left);
             assert(Py_TYPE(left_o) == &PyLong_Type);
             #if PYLONG_BITS_IN_DIGIT == 30 && defined(__SIZEOF_INT128__)
-            if (((PyLongObject *)left_o)->long_value.lv_tag >= (3 << _PyLong_NON_SIZE_BITS)) {
+            if (((PyLongObject *)left_o)->long_value.lv_tag >= (5 << _PyLong_NON_SIZE_BITS)) {
                 UOP_STAT_INC(uopcode, miss);
                 _tos_cache1 = _stack_item_1;
                 _tos_cache0 = left;
@@ -4331,7 +4331,7 @@
             PyObject *left_o = PyStackRef_AsPyObjectBorrow(left);
             assert(Py_TYPE(left_o) == &PyLong_Type);
             #if PYLONG_BITS_IN_DIGIT == 30 && defined(__SIZEOF_INT128__)
-            if (((PyLongObject *)left_o)->long_value.lv_tag >= (3 << _PyLong_NON_SIZE_BITS)) {
+            if (((PyLongObject *)left_o)->long_value.lv_tag >= (5 << _PyLong_NON_SIZE_BITS)) {
                 UOP_STAT_INC(uopcode, miss);
                 _tos_cache2 = _stack_item_2;
                 _tos_cache1 = left;
@@ -4365,7 +4365,7 @@
             PyObject *value_o = PyStackRef_AsPyObjectBorrow(value);
             assert(Py_TYPE(value_o) == &PyLong_Type);
             #if PYLONG_BITS_IN_DIGIT == 30 && defined(__SIZEOF_INT128__)
-            if (((PyLongObject *)value_o)->long_value.lv_tag >= (3 << _PyLong_NON_SIZE_BITS)) {
+            if (((PyLongObject *)value_o)->long_value.lv_tag >= (5 << _PyLong_NON_SIZE_BITS)) {
                 UOP_STAT_INC(uopcode, miss);
                 SET_CURRENT_CACHED_VALUES(0);
                 JUMP_TO_JUMP_TARGET();
@@ -4394,7 +4394,7 @@
             PyObject *value_o = PyStackRef_AsPyObjectBorrow(value);
             assert(Py_TYPE(value_o) == &PyLong_Type);
             #if PYLONG_BITS_IN_DIGIT == 30 && defined(__SIZEOF_INT128__)
-            if (((PyLongObject *)value_o)->long_value.lv_tag >= (3 << _PyLong_NON_SIZE_BITS)) {
+            if (((PyLongObject *)value_o)->long_value.lv_tag >= (5 << _PyLong_NON_SIZE_BITS)) {
                 UOP_STAT_INC(uopcode, miss);
                 _tos_cache0 = value;
                 SET_CURRENT_CACHED_VALUES(1);
@@ -4424,7 +4424,7 @@
             PyObject *value_o = PyStackRef_AsPyObjectBorrow(value);
             assert(Py_TYPE(value_o) == &PyLong_Type);
             #if PYLONG_BITS_IN_DIGIT == 30 && defined(__SIZEOF_INT128__)
-            if (((PyLongObject *)value_o)->long_value.lv_tag >= (3 << _PyLong_NON_SIZE_BITS)) {
+            if (((PyLongObject *)value_o)->long_value.lv_tag >= (5 << _PyLong_NON_SIZE_BITS)) {
                 UOP_STAT_INC(uopcode, miss);
                 _tos_cache1 = value;
                 _tos_cache0 = _stack_item_0;
@@ -4458,7 +4458,7 @@
             PyObject *value_o = PyStackRef_AsPyObjectBorrow(value);
             assert(Py_TYPE(value_o) == &PyLong_Type);
             #if PYLONG_BITS_IN_DIGIT == 30 && defined(__SIZEOF_INT128__)
-            if (((PyLongObject *)value_o)->long_value.lv_tag >= (3 << _PyLong_NON_SIZE_BITS)) {
+            if (((PyLongObject *)value_o)->long_value.lv_tag >= (5 << _PyLong_NON_SIZE_BITS)) {
                 UOP_STAT_INC(uopcode, miss);
                 _tos_cache2 = value;
                 _tos_cache1 = _stack_item_1;
@@ -4494,6 +4494,7 @@
             _PyStackRef r;
             _PyStackRef _stack_item_0 = _tos_cache0;
             _PyStackRef _stack_item_1 = _tos_cache1;
+            oparg = CURRENT_OPARG();
             right = _stack_item_1;
             left = _stack_item_0;
             PyObject *left_o = PyStackRef_AsPyObjectBorrow(left);
@@ -4502,8 +4503,20 @@
             assert(PyLong_CheckExact(right_o));
             STAT_INC(BINARY_OP, hit);
             #if defined(TIER_ONE) || defined(TIER_TWO)
+            _PyStackRef *pleft = &left;
+            _PyStackRef fake_left;
+            if ((oparg & 0xFF00) == 0x4000) {
+                int v = oparg & 0x3F;
+                if (left_o == PyStackRef_AsPyObjectBorrow(frame->localsplus[v])) {
+                    pleft = &frame->localsplus[v];
+                }
+            }
+            else if (oparg == 254 && !PyStackRef_IsHeapSafe(left)) {
+                fake_left = _Py_IsImmortal(left_o) ? left : PyStackRef_FromPyObjectStealMortal(left_o);
+                pleft = &fake_left;
+            }
             res = _PyCompactLong_MultiplyInPlace(
-                &left, &right, (PyLongObject *)left_o, (PyLongObject *)right_o);
+                pleft, &right, (PyLongObject *)left_o, (PyLongObject *)right_o);
             #else
             assert(_PyLong_BothAreCompact((PyLongObject *)left_o, (PyLongObject *)right_o));
             res = _PyCompactLong_Multiply((PyLongObject *)left_o, (PyLongObject *)right_o);
@@ -4535,6 +4548,7 @@
             _PyStackRef r;
             _PyStackRef _stack_item_0 = _tos_cache0;
             _PyStackRef _stack_item_1 = _tos_cache1;
+            oparg = CURRENT_OPARG();
             right = _stack_item_1;
             left = _stack_item_0;
             PyObject *left_o = PyStackRef_AsPyObjectBorrow(left);
@@ -4543,8 +4557,20 @@
             assert(PyLong_CheckExact(right_o));
             STAT_INC(BINARY_OP, hit);
             #if defined(TIER_ONE) || defined(TIER_TWO)
+            _PyStackRef *pleft = &left;
+            _PyStackRef fake_left;
+            if ((oparg & 0xFF00) == 0x4000) {
+                int v = oparg & 0x3F;
+                if (left_o == PyStackRef_AsPyObjectBorrow(frame->localsplus[v])) {
+                    pleft = &frame->localsplus[v];
+                }
+            }
+            else if (oparg == 254 && !PyStackRef_IsHeapSafe(left)) {
+                fake_left = _Py_IsImmortal(left_o) ? left : PyStackRef_FromPyObjectStealMortal(left_o);
+                pleft = &fake_left;
+            }
             res = _PyCompactLong_AddInPlace(
-                &left, &right, (PyLongObject *)left_o, (PyLongObject *)right_o);
+                pleft, &right, (PyLongObject *)left_o, (PyLongObject *)right_o);
             #else
             assert(_PyLong_BothAreCompact((PyLongObject *)left_o, (PyLongObject *)right_o));
             res = _PyCompactLong_Add((PyLongObject *)left_o, (PyLongObject *)right_o);
@@ -4576,6 +4602,7 @@
             _PyStackRef r;
             _PyStackRef _stack_item_0 = _tos_cache0;
             _PyStackRef _stack_item_1 = _tos_cache1;
+            oparg = CURRENT_OPARG();
             right = _stack_item_1;
             left = _stack_item_0;
             PyObject *left_o = PyStackRef_AsPyObjectBorrow(left);
@@ -4584,8 +4611,20 @@
             assert(PyLong_CheckExact(right_o));
             STAT_INC(BINARY_OP, hit);
             #if defined(TIER_ONE) || defined(TIER_TWO)
+            _PyStackRef *pleft = &left;
+            _PyStackRef fake_left;
+            if ((oparg & 0xFF00) == 0x4000) {
+                int v = oparg & 0x3F;
+                if (left_o == PyStackRef_AsPyObjectBorrow(frame->localsplus[v])) {
+                    pleft = &frame->localsplus[v];
+                }
+            }
+            else if (oparg == 254 && !PyStackRef_IsHeapSafe(left)) {
+                fake_left = _Py_IsImmortal(left_o) ? left : PyStackRef_FromPyObjectStealMortal(left_o);
+                pleft = &fake_left;
+            }
             res = _PyCompactLong_SubtractInPlace(
-                &left, &right, (PyLongObject *)left_o, (PyLongObject *)right_o);
+                pleft, &right, (PyLongObject *)left_o, (PyLongObject *)right_o);
             #else
             assert(_PyLong_BothAreCompact((PyLongObject *)left_o, (PyLongObject *)right_o));
             res = _PyCompactLong_Subtract((PyLongObject *)left_o, (PyLongObject *)right_o);
@@ -7143,6 +7182,7 @@
             _PyStackRef ss;
             _PyStackRef _stack_item_0 = _tos_cache0;
             _PyStackRef _stack_item_1 = _tos_cache1;
+            oparg = CURRENT_OPARG();
             sub_st = _stack_item_1;
             list_st = _stack_item_0;
             PyObject *sub = PyStackRef_AsPyObjectBorrow(sub_st);
@@ -7161,7 +7201,7 @@
                 index += PyList_GET_SIZE(list);
             }
             #ifdef Py_GIL_DISABLED
-            if (_PyObject_IsUnsharedLocal(list)) {
+            if (IS_UNSHARED_LOCAL_OBJECT(list)) {
                 if (index < 0 || index >= PyList_GET_SIZE(list)) {
                     UOP_STAT_INC(uopcode, miss);
                     _tos_cache1 = sub_st;
@@ -7171,7 +7211,9 @@
                 }
                 PyObject *res_o = PyList_GET_ITEM(list, index);
                 assert(res_o != NULL);
-                res = PyStackRef_FromPyObjectNew(res_o);
+                res = (oparg == 254 && PyLong_CheckExact(res_o))
+                ? PyStackRef_FromPyObjectBorrow(res_o)
+            : PyStackRef_FromPyObjectNew(res_o);
             }
             else {
                 stack_pointer[0] = list_st;
@@ -7204,7 +7246,9 @@
             }
             PyObject *res_o = PyList_GET_ITEM(list, index);
             assert(res_o != NULL);
-            res = PyStackRef_FromPyObjectNew(res_o);
+            res = (oparg == 254 && PyLong_CheckExact(res_o))
+            ? PyStackRef_FromPyObjectBorrow(res_o)
+        : PyStackRef_FromPyObjectNew(res_o);
             #endif
             STAT_INC(BINARY_OP, hit);
             ls = list_st;
@@ -8609,6 +8653,7 @@
             _PyStackRef _stack_item_0 = _tos_cache0;
             _PyStackRef _stack_item_1 = _tos_cache1;
             _PyStackRef _stack_item_2 = _tos_cache2;
+            oparg = CURRENT_OPARG();
             sub_st = _stack_item_2;
             list_st = _stack_item_1;
             value = _stack_item_0;
@@ -8641,7 +8686,13 @@
                 }
                 STAT_INC(STORE_SUBSCR, hit);
                 old_value = PyList_GET_ITEM(list, index);
-                _PyList_ITEMS(list)[index] = PyStackRef_AsPyObjectSteal(value);
+                PyObject *val_obj = PyStackRef_AsPyObjectSteal(value);
+                if (oparg == 254 && old_value == val_obj) {
+                    old_value = NULL;
+                }
+                else {
+                    _PyList_ITEMS(list)[index] = val_obj;
+                }
             }
             else {
                 if (!LOCK_SHARED_OBJECT(list)) {
@@ -8673,45 +8724,45 @@
                     PyStackRef_AsPyObjectSteal(value));
                 UNLOCK_SHARED_OBJECT(list);
             }
-            assert(old_value != NULL);
             ls = list_st;
             ss = sub_st;
-            if (PyFloat_CheckExact(old_value)) {
-                stack_pointer[0] = ls;
-                stack_pointer[1] = ss;
-                stack_pointer += 2;
-                ASSERT_WITHIN_STACK_BOUNDS(__FILE__, __LINE__);
-                _PyFrame_SetStackPointer(frame, stack_pointer);
-                _PyFrame_StackPointerValidate(frame);
-                _Py_DECREF_SPECIALIZED(old_value, _PyFloat_ExactDealloc_Fast);
-                _PyFrame_StackPointerInvalidate(frame);
-            }
-            else if (PyLong_CheckExact(old_value)) {
-                stack_pointer[0] = ls;
-                stack_pointer[1] = ss;
-                stack_pointer += 2;
-                ASSERT_WITHIN_STACK_BOUNDS(__FILE__, __LINE__);
-                _PyFrame_SetStackPointer(frame, stack_pointer);
-                _PyFrame_StackPointerValidate(frame);
-                _Py_DECREF_SPECIALIZED(old_value, _PyLong_ExactDealloc);
-                _PyFrame_StackPointerInvalidate(frame);
-            }
-            else {
-                stack_pointer[0] = ls;
-                stack_pointer[1] = ss;
-                stack_pointer += 2;
-                ASSERT_WITHIN_STACK_BOUNDS(__FILE__, __LINE__);
-                _PyFrame_SetStackPointer(frame, stack_pointer);
-                _PyFrame_StackPointerValidate(frame);
-                Py_DECREF(old_value);
-                _PyFrame_StackPointerInvalidate(frame);
+            if (old_value != NULL) {
+                if (PyFloat_CheckExact(old_value)) {
+                    stack_pointer[0] = ls;
+                    stack_pointer[1] = ss;
+                    stack_pointer += 2;
+                    ASSERT_WITHIN_STACK_BOUNDS(__FILE__, __LINE__);
+                    _PyFrame_SetStackPointer(frame, stack_pointer);
+                    _PyFrame_StackPointerValidate(frame);
+                    _Py_DECREF_SPECIALIZED(old_value, _PyFloat_ExactDealloc_Fast);
+                    _PyFrame_StackPointerInvalidate(frame);
+                }
+                else if (PyLong_CheckExact(old_value)) {
+                    stack_pointer[0] = ls;
+                    stack_pointer[1] = ss;
+                    stack_pointer += 2;
+                    ASSERT_WITHIN_STACK_BOUNDS(__FILE__, __LINE__);
+                    _PyFrame_SetStackPointer(frame, stack_pointer);
+                    _PyFrame_StackPointerValidate(frame);
+                    _Py_DECREF_SPECIALIZED(old_value, _PyLong_ExactDealloc);
+                    _PyFrame_StackPointerInvalidate(frame);
+                }
+                else {
+                    stack_pointer[0] = ls;
+                    stack_pointer[1] = ss;
+                    stack_pointer += 2;
+                    ASSERT_WITHIN_STACK_BOUNDS(__FILE__, __LINE__);
+                    _PyFrame_SetStackPointer(frame, stack_pointer);
+                    _PyFrame_StackPointerValidate(frame);
+                    Py_DECREF(old_value);
+                    _PyFrame_StackPointerInvalidate(frame);
+                }
+                stack_pointer += -2;
             }
             _tos_cache1 = ss;
             _tos_cache0 = ls;
             _tos_cache2 = PyStackRef_ZERO_BITS;
             SET_CURRENT_CACHED_VALUES(2);
-            stack_pointer += -2;
-            ASSERT_WITHIN_STACK_BOUNDS(__FILE__, __LINE__);
             ASSERT_WITHIN_STACK_BOUNDS_IGNORING_CACHE(__FILE__, __LINE__);
             break;
         }
@@ -14164,8 +14215,18 @@
             PyObject *right_o = PyStackRef_AsPyObjectBorrow(right);
             STAT_INC(COMPARE_OP, hit);
             #if (defined(TIER_ONE) || defined(TIER_TWO)) && PYLONG_BITS_IN_DIGIT == 30 && defined(__SIZEOF_INT128__)
-            Py_ssize_t ileft = _PyLong_AsSTwoDigits_Fast((PyLongObject *)left_o);
-            Py_ssize_t iright = _PyLong_AsSTwoDigits_Fast((PyLongObject *)right_o);
+            stack_pointer[0] = left;
+            stack_pointer[1] = right;
+            stack_pointer += 2;
+            ASSERT_WITHIN_STACK_BOUNDS(__FILE__, __LINE__);
+            _PyFrame_SetStackPointer(frame, stack_pointer);
+            _PyFrame_StackPointerValidate(frame);
+            __int128 ileft = _PyLong_AsInt128_Fast((PyLongObject *)left_o);
+            _PyFrame_StackPointerInvalidate(frame);
+            assert(stack_pointer == _PyFrame_GetStackPointer(frame));
+            _PyFrame_StackPointerValidate(frame);
+            __int128 iright = _PyLong_AsInt128_Fast((PyLongObject *)right_o);
+            _PyFrame_StackPointerInvalidate(frame);
             #else
             assert(_PyLong_IsCompact((PyLongObject *)left_o));
             assert(_PyLong_IsCompact((PyLongObject *)right_o));
@@ -14173,6 +14234,7 @@
                    _PyLong_DigitCount((PyLongObject *)right_o) <= 1);
             Py_ssize_t ileft = _PyLong_CompactValue((PyLongObject *)left_o);
             Py_ssize_t iright = _PyLong_CompactValue((PyLongObject *)right_o);
+            stack_pointer += 2;
             #endif
 
             int sign_ish = COMPARISON_BIT(ileft, iright);
@@ -14183,6 +14245,8 @@
             _tos_cache1 = l;
             _tos_cache0 = res;
             SET_CURRENT_CACHED_VALUES(3);
+            stack_pointer += -2;
+            ASSERT_WITHIN_STACK_BOUNDS(__FILE__, __LINE__);
             ASSERT_WITHIN_STACK_BOUNDS_IGNORING_CACHE(__FILE__, __LINE__);
             break;
         }

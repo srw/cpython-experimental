@@ -206,6 +206,45 @@ class StrictTests(unittest.TestCase):
         with strict_mode(require_annotations=False):
             self.assertEqual(mod.compute(5, 6), 11)
 
+    def test_nested_struct_and_typed_containers(self):
+        @struct
+        class Inner:
+            x: int
+            y: float
+
+        @struct
+        class Outer:
+            inner: Inner
+            nums: list[int]
+            weights: list[float]
+            counts: dict[str, int]
+            scores: dict[str, float]
+
+        inn = Inner(10, 2.5)
+        out = Outer(inn, [1, 2, 3], [0.5, 1.5], {"a": 7}, {"b": 3.5})
+        self.assertEqual(out.inner.x, 10)
+        self.assertEqual(out.inner.y, 2.5)
+
+        with self.assertRaises(TypeError):
+            Outer("not_inner", [1], [0.5], {"a": 1}, {"b": 1.0})
+        with self.assertRaises(TypeError):
+            Outer(inn, [1, "bad"], [0.5], {"a": 1}, {"b": 1.0})
+        with self.assertRaises(TypeError):
+            Outer(inn, [1], [0.5, 1], {"a": 1}, {"b": 1.0})
+        with self.assertRaises(TypeError):
+            Outer(inn, [1], [0.5], {"a": "bad"}, {"b": 1.0})
+        with self.assertRaises(TypeError):
+            Outer(inn, [1], [0.5], {"a": 1}, {"b": 1})
+
+        @strict
+        def sum_nested(o: Outer, n: int) -> float:
+            total = 0.0
+            for _ in range(n):
+                total = total + o.inner.y + float(o.inner.x)
+            return total
+
+        self.assertEqual(sum_nested(out, 200), 200 * 12.5)
+
 
 if __name__ == "__main__":
     unittest.main()

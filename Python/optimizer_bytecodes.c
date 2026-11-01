@@ -751,10 +751,13 @@ dummy_func(void) {
         }
         else if (d != NULL && d->lhs_type != NULL && d->rhs_type != NULL) {
             if (d->lhs_type == &PyLong_Type && d->rhs_type == &PyLong_Type) {
-                /* nonzero_compactlongs_guard */
+                /* compactlongs_guard (for &, |, ^) or nonzero_compactlongs_guard */
                 if (sym_is_compact_int(left) && sym_is_compact_int(right) &&
-                    sym_is_const(ctx, right) &&
-                    !_PyLong_IsZero((PyLongObject *)sym_get_const(ctx, right)))
+                    ((oparg == NB_AND || oparg == NB_OR || oparg == NB_XOR ||
+                      oparg == NB_INPLACE_AND || oparg == NB_INPLACE_OR ||
+                      oparg == NB_INPLACE_XOR) ||
+                     (sym_is_const(ctx, right) &&
+                      !_PyLong_IsZero((PyLongObject *)sym_get_const(ctx, right)))))
                 {
                     ADD_OP(_NOP, 0, 0);
                 }
@@ -1371,6 +1374,15 @@ dummy_func(void) {
                         }
                         else if (mp->flags & _Py_STRICT_SLOT_BOOL) {
                             attr = sym_new_type(ctx, &PyBool_Type);
+                        }
+                        else if (mp->flags & (_Py_STRICT_SLOT_LIST_INT | _Py_STRICT_SLOT_LIST_FLOAT)) {
+                            attr = sym_new_type(ctx, &PyList_Type);
+                        }
+                        else if (mp->flags & (_Py_STRICT_SLOT_DICT_INT | _Py_STRICT_SLOT_DICT_FLOAT)) {
+                            attr = sym_new_type(ctx, &PyDict_Type);
+                        }
+                        else if ((mp->flags & _Py_STRICT_SLOT_OBJTYPE) && mp->doc != NULL) {
+                            attr = sym_new_type(ctx, (PyTypeObject *)mp->doc);
                         }
                         break;
                     }
@@ -2048,14 +2060,15 @@ dummy_func(void) {
     }
 
     op(_ITER_CHECK_RANGE, (iter, null_or_index -- iter, null_or_index)) {
-        if (sym_matches_type(iter, &PyRangeIter_Type)) {
+        PyCodeObject *co = get_current_code_object(ctx);
+        if (co != NULL && co->co_extra != NULL) {
+            this_instr->oparg = 0;
+            sym_set_type(iter, &PyRangeIter_Type);
+        }
+        else if (sym_matches_type(iter, &PyRangeIter_Type)) {
             ADD_OP(_NOP, 0, 0);
         }
         else {
-            PyCodeObject *co = get_current_code_object(ctx);
-            if (co != NULL && ((uintptr_t)co->co_extra & 1)) {
-                this_instr->oparg = 0;
-            }
             sym_set_type(iter, &PyRangeIter_Type);
         }
     }

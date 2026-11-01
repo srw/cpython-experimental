@@ -4811,6 +4811,24 @@ type_new_descriptors(const type_new_ctx *ctx, PyTypeObject *type, PyObject *dict
                 else if (st == (PyObject *)&PyBool_Type) {
                     mp->flags |= _Py_STRICT_SLOT_BOOL;
                 }
+                else if (st != NULL && PyUnicode_CheckExact(st)) {
+                    if (PyUnicode_CompareWithASCIIString(st, "__list_int__") == 0) {
+                        mp->flags |= _Py_STRICT_SLOT_LIST_INT;
+                    }
+                    else if (PyUnicode_CompareWithASCIIString(st, "__list_float__") == 0) {
+                        mp->flags |= _Py_STRICT_SLOT_LIST_FLOAT;
+                    }
+                    else if (PyUnicode_CompareWithASCIIString(st, "__dict_int__") == 0) {
+                        mp->flags |= _Py_STRICT_SLOT_DICT_INT;
+                    }
+                    else if (PyUnicode_CompareWithASCIIString(st, "__dict_float__") == 0) {
+                        mp->flags |= _Py_STRICT_SLOT_DICT_FLOAT;
+                    }
+                }
+                else if (st != NULL && PyType_Check(st) && st != (PyObject *)&PyBaseObject_Type) {
+                    mp->flags |= _Py_STRICT_SLOT_OBJTYPE;
+                    mp->doc = (const char *)st;
+                }
             }
 
             /* __dict__ and __weakref__ are already filtered out */

@@ -86,12 +86,17 @@ struct PyMemberDef {
 #define Py_RELATIVE_OFFSET     (1 << 3)
 
 #ifndef Py_LIMITED_API
-#  define _Py_AFTER_ITEMS      (1 << 4) // For internal use.
-#  define _Py_STRICT_SLOT_INT   (1 << 5)
-#  define _Py_STRICT_SLOT_FLOAT (1 << 6)
-#  define _Py_STRICT_SLOT_STR   (1 << 7)
-#  define _Py_STRICT_SLOT_BOOL  (1 << 8)
-#  define _Py_STRICT_SLOT_MASK  (_Py_STRICT_SLOT_INT | _Py_STRICT_SLOT_FLOAT | _Py_STRICT_SLOT_STR | _Py_STRICT_SLOT_BOOL)
+#  define _Py_AFTER_ITEMS            (1 << 4) // For internal use.
+#  define _Py_STRICT_SLOT_INT        (1 << 5)
+#  define _Py_STRICT_SLOT_FLOAT      (1 << 6)
+#  define _Py_STRICT_SLOT_STR        (1 << 7)
+#  define _Py_STRICT_SLOT_BOOL       (1 << 8)
+#  define _Py_STRICT_SLOT_LIST_INT   (1 << 9)
+#  define _Py_STRICT_SLOT_LIST_FLOAT (1 << 10)
+#  define _Py_STRICT_SLOT_DICT_INT   (1 << 11)
+#  define _Py_STRICT_SLOT_DICT_FLOAT (1 << 12)
+#  define _Py_STRICT_SLOT_OBJTYPE    (1 << 13)
+#  define _Py_STRICT_SLOT_MASK  (_Py_STRICT_SLOT_INT | _Py_STRICT_SLOT_FLOAT | _Py_STRICT_SLOT_STR | _Py_STRICT_SLOT_BOOL | _Py_STRICT_SLOT_LIST_INT | _Py_STRICT_SLOT_LIST_FLOAT | _Py_STRICT_SLOT_DICT_INT | _Py_STRICT_SLOT_DICT_FLOAT | _Py_STRICT_SLOT_OBJTYPE)
 #endif
 
 PyAPI_FUNC(PyObject *) PyMember_GetOne(const char *, PyMemberDef *);

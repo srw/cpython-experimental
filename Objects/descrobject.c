@@ -666,7 +666,9 @@ static PyObject *
 member_get_doc(PyObject *_descr, void *closure)
 {
     PyMemberDescrObject *descr = (PyMemberDescrObject *)_descr;
-    if (descr->d_member->doc == NULL) {
+    if ((descr->d_member->flags & _Py_STRICT_SLOT_OBJTYPE) ||
+        descr->d_member->doc == NULL)
+    {
         Py_RETURN_NONE;
     }
     return PyUnicode_FromString(descr->d_member->doc);
