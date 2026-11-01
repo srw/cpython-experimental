@@ -700,7 +700,7 @@
                         pleft = &frame->localsplus[v];
                     }
                 }
-                else if (oparg == 254 && !PyStackRef_IsHeapSafe(left)) {
+                else if (oparg == 254 && !PyStackRef_RefcountOnObject(left)) {
                     fake_left = _Py_IsImmortal(left_o) ? left : PyStackRef_FromPyObjectStealMortal(left_o);
                     pleft = &fake_left;
                 }
@@ -788,7 +788,7 @@
                         pleft = &frame->localsplus[v];
                     }
                 }
-                else if (oparg == 254 && !PyStackRef_IsHeapSafe(left)) {
+                else if (oparg == 254 && !PyStackRef_RefcountOnObject(left)) {
                     fake_left = _Py_IsImmortal(left_o) ? left : PyStackRef_FromPyObjectStealMortal(left_o);
                     pleft = &fake_left;
                 }
@@ -876,7 +876,7 @@
                         pleft = &frame->localsplus[v];
                     }
                 }
-                else if (oparg == 254 && !PyStackRef_IsHeapSafe(left)) {
+                else if (oparg == 254 && !PyStackRef_RefcountOnObject(left)) {
                     fake_left = _Py_IsImmortal(left_o) ? left : PyStackRef_FromPyObjectStealMortal(left_o);
                     pleft = &fake_left;
                 }
@@ -2000,11 +2000,29 @@
                     PyObject *dict = PyStackRef_AsPyObjectBorrow(dict_st);
                     assert(Py_TYPE(dict)->tp_as_mapping->mp_subscript == _PyDict_Subscript);
                     STAT_INC(BINARY_OP, hit);
+                    #if defined(TIER_ONE) || defined(TIER_TWO)
+                    if (oparg == 254) {
+                        PyObject *res_o = _PyDict_GetItemCompactInt_Borrowed(dict, sub);
+                        if (res_o == NULL) {
+                            ctx->done = true;
+                            break;
+                        }
+                        res_stackref = PyStackRef_FromPyObjectBorrow(res_o);
+                    }
+                    else {
+                        PyObject *res_o = _PyDict_Subscript(dict, sub);
+                        if (res_o == NULL) {
+                            JUMP_TO_LABEL(error);
+                        }
+                        res_stackref = PyStackRef_FromPyObjectSteal(res_o);
+                    }
+                    #else
                     PyObject *res_o = _PyDict_Subscript(dict, sub);
                     if (res_o == NULL) {
                         JUMP_TO_LABEL(error);
                     }
                     res_stackref = PyStackRef_FromPyObjectSteal(res_o);
+                    #endif
                     ds_stackref = dict_st;
                     ss_stackref = sub_st;
                     /* End of uop copied from bytecodes for constant evaluation */

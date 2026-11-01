@@ -702,7 +702,7 @@ dummy_func(
                     pleft = &frame->localsplus[v];
                 }
             }
-            else if (oparg == 254 && !PyStackRef_IsHeapSafe(left)) {
+            else if (oparg == 254 && !PyStackRef_RefcountOnObject(left)) {
                 fake_left = _Py_IsImmortal(left_o) ? left : PyStackRef_FromPyObjectStealMortal(left_o);
                 pleft = &fake_left;
             }
@@ -734,7 +734,7 @@ dummy_func(
                     pleft = &frame->localsplus[v];
                 }
             }
-            else if (oparg == 254 && !PyStackRef_IsHeapSafe(left)) {
+            else if (oparg == 254 && !PyStackRef_RefcountOnObject(left)) {
                 fake_left = _Py_IsImmortal(left_o) ? left : PyStackRef_FromPyObjectStealMortal(left_o);
                 pleft = &fake_left;
             }
@@ -766,7 +766,7 @@ dummy_func(
                     pleft = &frame->localsplus[v];
                 }
             }
-            else if (oparg == 254 && !PyStackRef_IsHeapSafe(left)) {
+            else if (oparg == 254 && !PyStackRef_RefcountOnObject(left)) {
                 fake_left = _Py_IsImmortal(left_o) ? left : PyStackRef_FromPyObjectStealMortal(left_o);
                 pleft = &fake_left;
             }
@@ -1243,6 +1243,7 @@ dummy_func(
             PyObject *right_o = PyStackRef_AsPyObjectBorrow(right);
             STAT_INC(BINARY_OP, hit);
             res = _PyCompactLong_BitwiseInPlace(&left, &right, (PyLongObject *)left_o, (PyLongObject *)right_o, oparg);
+            EXIT_IF(PyStackRef_IsNull(res));
             DEAD(left);
             DEAD(right);
             l = left;
@@ -1349,11 +1350,17 @@ dummy_func(
                 EXIT_IF(index < 0 || index >= PyList_GET_SIZE(list));
                 PyObject *res_o = PyList_GET_ITEM(list, index);
                 assert(res_o != NULL);
-                res = (oparg == 254 && PyLong_CheckExact(res_o))
-                      ? PyStackRef_FromPyObjectBorrow(res_o)
-                      : PyStackRef_FromPyObjectNew(res_o);
+                if (oparg == 254) {
+                    EXIT_IF(!PyLong_CheckExact(res_o) ||
+                            ((PyLongObject *)res_o)->long_value.lv_tag >= (5 << _PyLong_NON_SIZE_BITS));
+                    res = PyStackRef_FromPyObjectBorrow(res_o);
+                }
+                else {
+                    res = PyStackRef_FromPyObjectNew(res_o);
+                }
             }
             else {
+                EXIT_IF(oparg == 254);
                 PyObject *res_o = _PyList_GetItemRef((PyListObject*)list, index);
                 EXIT_IF(res_o == NULL);
                 res = PyStackRef_FromPyObjectSteal(res_o);
@@ -1362,9 +1369,14 @@ dummy_func(
             EXIT_IF(index < 0 || index >= PyList_GET_SIZE(list));
             PyObject *res_o = PyList_GET_ITEM(list, index);
             assert(res_o != NULL);
-            res = (oparg == 254 && PyLong_CheckExact(res_o))
-                  ? PyStackRef_FromPyObjectBorrow(res_o)
-                  : PyStackRef_FromPyObjectNew(res_o);
+            if (oparg == 254) {
+                EXIT_IF(!PyLong_CheckExact(res_o) ||
+                        ((PyLongObject *)res_o)->long_value.lv_tag >= (5 << _PyLong_NON_SIZE_BITS));
+                res = PyStackRef_FromPyObjectBorrow(res_o);
+            }
+            else {
+                res = PyStackRef_FromPyObjectNew(res_o);
+            }
 #endif
             STAT_INC(BINARY_OP, hit);
             ls = list_st;
@@ -1539,11 +1551,26 @@ dummy_func(
             PyObject *dict = PyStackRef_AsPyObjectBorrow(dict_st);
             assert(Py_TYPE(dict)->tp_as_mapping->mp_subscript == _PyDict_Subscript);
             STAT_INC(BINARY_OP, hit);
+            #if defined(TIER_ONE) || defined(TIER_TWO)
+            if (oparg == 254) {
+                PyObject *res_o = _PyDict_GetItemCompactInt_Borrowed(dict, sub);
+                EXIT_IF(res_o == NULL);
+                res = PyStackRef_FromPyObjectBorrow(res_o);
+            }
+            else {
+                PyObject *res_o = _PyDict_Subscript(dict, sub);
+                if (res_o == NULL) {
+                    ERROR_NO_POP();
+                }
+                res = PyStackRef_FromPyObjectSteal(res_o);
+            }
+            #else
             PyObject *res_o = _PyDict_Subscript(dict, sub);
             if (res_o == NULL) {
                 ERROR_NO_POP();
             }
             res = PyStackRef_FromPyObjectSteal(res_o);
+            #endif
             ds = dict_st;
             ss = sub_st;
             INPUTS_DEAD();
@@ -1691,9 +1718,13 @@ dummy_func(
             PyObject *dict = PyStackRef_AsPyObjectBorrow(dict_st);
             assert(Py_TYPE(dict)->tp_as_mapping->mp_ass_subscript == _PyDict_StoreSubscript);
             STAT_INC(STORE_SUBSCR, hit);
-            int err = _PyDict_SetItem_Take2((PyDictObject *)dict,
-                                            PyStackRef_AsPyObjectSteal(sub),
-                                            PyStackRef_AsPyObjectSteal(value));
+            int err = (oparg == 254)
+                ? _PyDict_SetItemCompactInt_Fast(dict,
+                                                 PyStackRef_AsPyObjectSteal(sub),
+                                                 PyStackRef_AsPyObjectSteal(value))
+                : _PyDict_SetItem_Take2((PyDictObject *)dict,
+                                        PyStackRef_AsPyObjectSteal(sub),
+                                        PyStackRef_AsPyObjectSteal(value));
             if (err) {
                 PyStackRef_CLOSE(dict_st);
                 ERROR_IF(1);
