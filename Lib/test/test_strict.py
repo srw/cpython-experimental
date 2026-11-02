@@ -245,6 +245,107 @@ class StrictTests(unittest.TestCase):
 
         self.assertEqual(sum_nested(out, 200), 200 * 12.5)
 
+    def test_optional_union_tuple_set_and_struct_inheritance(self):
+        from typing import Optional
+
+        @struct
+        class Entity:
+            id: int
+            label: Optional[str]
+
+        @struct
+        class SpatialNode(Entity):
+            x: float
+            y: float
+            tag_id: int | None
+            coords: tuple[int, ...]
+            neighbors: set[int]
+
+        node = SpatialNode(1, None, 2.5, -1.5, 42, (10, 20, 30), {1, 2, 3})
+        self.assertFalse(hasattr(node, "__dict__"))
+        self.assertEqual(node.id, 1)
+        self.assertIsNone(node.label)
+        self.assertEqual((node.x, node.y), (2.5, -1.5))
+        self.assertEqual(node.tag_id, 42)
+        self.assertEqual(node.coords, (10, 20, 30))
+        self.assertEqual(node.neighbors, {1, 2, 3})
+
+        # Valid Optional transitions (value <-> None)
+        node.label = "sensor-alpha"
+        self.assertEqual(node.label, "sensor-alpha")
+        node.label = None
+        self.assertIsNone(node.label)
+
+        node.tag_id = None
+        self.assertIsNone(node.tag_id)
+        node.tag_id = 99
+        self.assertEqual(node.tag_id, 99)
+
+        # Invalid Optional assignments
+        with self.assertRaises(TypeError):
+            node.label = 123
+        with self.assertRaises(TypeError):
+            node.tag_id = "bad"
+        with self.assertRaises(TypeError):
+            node.tag_id = True  # bool rejected for int | None
+
+        # Invalid tuple[int, ...] and set[int] assignments
+        with self.assertRaises(TypeError):
+            node.coords = [10, 20]
+        with self.assertRaises(TypeError):
+            node.coords = (10, "bad")
+        with self.assertRaises(TypeError):
+            node.neighbors = [1, 2]
+        with self.assertRaises(TypeError):
+            node.neighbors = {1, "bad"}
+
+        @strict
+        def maybe_scale(val: int | None, factor: int) -> Optional[int]:
+            if val is None:
+                return None
+            return val * factor
+
+        self.assertIsNone(maybe_scale(None, 5))
+        self.assertEqual(maybe_scale(7, 5), 35)
+        with self.assertRaises(TypeError):
+            maybe_scale("bad", 5)
+
+        @strict
+        def sum_tuple_and_set(coords: tuple[int, ...], tags: set[int]) -> int:
+            total = 0
+            for c in coords:
+                total += c
+            for t in tags:
+                total += t
+            return total
+
+        self.assertEqual(sum_tuple_and_set((1, 2, 3), {10, 20}), 36)
+        with self.assertRaises(TypeError):
+            sum_tuple_and_set((1, "2"), {10})
+        with self.assertRaises(TypeError):
+            sum_tuple_and_set((1, 2), {10, "20"})
+
+        @struct
+        class BaseRec:
+            rec_id: int
+            bucket: int
+
+        @struct
+        class MetricRec(BaseRec):
+            weight: float
+            qty: int
+
+        @strict
+        def multi_expr_init_loop(n: int) -> float:
+            total = 0.0
+            for i in range(n):
+                rec = MetricRec(i, i & 7, 1.25, i & 15)
+                total = total + rec.weight * rec.qty + rec.bucket
+            return total
+
+        expected_rec = sum(1.25 * (i & 15) + (i & 7) for i in range(2500))
+        self.assertEqual(multi_expr_init_loop(2500), expected_rec)
+
 
 if __name__ == "__main__":
     unittest.main()

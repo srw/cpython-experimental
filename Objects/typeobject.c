@@ -4799,6 +4799,13 @@ type_new_descriptors(const type_new_ctx *ctx, PyTypeObject *type, PyObject *dict
             }
             if (strict_types != NULL && PyDict_Check(strict_types)) {
                 PyObject *st = PyDict_GetItemWithError(strict_types, slot_name_obj);
+                if (st != NULL && PyTuple_CheckExact(st) &&
+                    PyTuple_GET_SIZE(st) == 2 &&
+                    PyTuple_GET_ITEM(st, 1) == Py_True)
+                {
+                    mp->flags |= _Py_STRICT_SLOT_OPTIONAL;
+                    st = PyTuple_GET_ITEM(st, 0);
+                }
                 if (st == (PyObject *)&PyLong_Type) {
                     mp->flags |= _Py_STRICT_SLOT_INT;
                 }
@@ -4823,6 +4830,12 @@ type_new_descriptors(const type_new_ctx *ctx, PyTypeObject *type, PyObject *dict
                     }
                     else if (PyUnicode_CompareWithASCIIString(st, "__dict_float__") == 0) {
                         mp->flags |= _Py_STRICT_SLOT_DICT_FLOAT;
+                    }
+                    else if (PyUnicode_CompareWithASCIIString(st, "__tuple_int__") == 0) {
+                        mp->flags |= _Py_STRICT_SLOT_TUPLE_INT;
+                    }
+                    else if (PyUnicode_CompareWithASCIIString(st, "__set_int__") == 0) {
+                        mp->flags |= _Py_STRICT_SLOT_SET_INT;
                     }
                 }
                 else if (st != NULL && PyType_Check(st) && st != (PyObject *)&PyBaseObject_Type) {

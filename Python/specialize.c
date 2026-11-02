@@ -887,17 +887,19 @@ do_specialize_instance_load_attr(PyObject* owner, _Py_CODEUNIT* instr, PyObject*
             assert(dmem->type == Py_T_OBJECT_EX || dmem->type == _Py_T_OBJECT);
             assert(offset > 0);
             uint16_t strict_tag = 0;
-            if (dmem->flags & _Py_STRICT_SLOT_INT) {
-                strict_tag = 1;
-            }
-            else if (dmem->flags & _Py_STRICT_SLOT_FLOAT) {
-                strict_tag = 2;
-            }
-            else if (dmem->flags & _Py_STRICT_SLOT_STR) {
-                strict_tag = 3;
-            }
-            else if (dmem->flags & _Py_STRICT_SLOT_BOOL) {
-                strict_tag = 4;
+            if (!(dmem->flags & _Py_STRICT_SLOT_OPTIONAL)) {
+                if (dmem->flags & _Py_STRICT_SLOT_INT) {
+                    strict_tag = 1;
+                }
+                else if (dmem->flags & _Py_STRICT_SLOT_FLOAT) {
+                    strict_tag = 2;
+                }
+                else if (dmem->flags & _Py_STRICT_SLOT_STR) {
+                    strict_tag = 3;
+                }
+                else if (dmem->flags & _Py_STRICT_SLOT_BOOL) {
+                    strict_tag = 4;
+                }
             }
             cache->index = (uint16_t)offset | (uint16_t)(strict_tag << 13);
             write_u32(cache->version, tp_version);
@@ -1102,20 +1104,27 @@ _Py_Specialize_StoreAttr(_PyStackRef owner_st, _Py_CODEUNIT *instr, PyObject *na
             assert(offset > 0);
             if (dmem->flags & (_Py_STRICT_SLOT_LIST_INT | _Py_STRICT_SLOT_LIST_FLOAT |
                                _Py_STRICT_SLOT_DICT_INT | _Py_STRICT_SLOT_DICT_FLOAT |
-                               _Py_STRICT_SLOT_OBJTYPE))
+                               _Py_STRICT_SLOT_OBJTYPE |
+                               _Py_STRICT_SLOT_TUPLE_INT | _Py_STRICT_SLOT_SET_INT))
+            {
+                SPECIALIZATION_FAIL(STORE_ATTR, SPEC_FAIL_OTHER);
+                goto fail;
+            }
+            if ((dmem->flags & _Py_STRICT_SLOT_OPTIONAL) &&
+                (dmem->flags & _Py_STRICT_SLOT_BOOL))
             {
                 SPECIALIZATION_FAIL(STORE_ATTR, SPEC_FAIL_OTHER);
                 goto fail;
             }
             uint16_t strict_tag = 0;
             if (dmem->flags & _Py_STRICT_SLOT_INT) {
-                strict_tag = 1 << 13;
+                strict_tag = ((dmem->flags & _Py_STRICT_SLOT_OPTIONAL) ? 5 : 1) << 13;
             }
             else if (dmem->flags & _Py_STRICT_SLOT_FLOAT) {
-                strict_tag = 2 << 13;
+                strict_tag = ((dmem->flags & _Py_STRICT_SLOT_OPTIONAL) ? 6 : 2) << 13;
             }
             else if (dmem->flags & _Py_STRICT_SLOT_STR) {
-                strict_tag = 3 << 13;
+                strict_tag = ((dmem->flags & _Py_STRICT_SLOT_OPTIONAL) ? 7 : 3) << 13;
             }
             else if (dmem->flags & _Py_STRICT_SLOT_BOOL) {
                 strict_tag = 4 << 13;

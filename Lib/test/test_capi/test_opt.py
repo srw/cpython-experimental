@@ -1811,7 +1811,8 @@ class TestUopsOptimization(unittest.TestCase):
         self.assertIsNotNone(ex2)
         opnames2 = list(iter_opnames(ex2))
         self.assertIn("_STORE_ATTR_INSTANCE_VALUE", opnames2)
-        self.assertGreaterEqual(opnames2.count("_LOCK_OBJECT"), 1)
+        if not sys._is_gil_enabled():
+            self.assertGreaterEqual(opnames2.count("_LOCK_OBJECT"), 1)
 
     def test_type_version_doesnt_segfault(self):
         """

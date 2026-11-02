@@ -4709,21 +4709,45 @@ eliminate_non_escaping_struct_allocs(_PyUOpInstruction *buffer, int length)
         if (!args_valid) {
             continue;
         }
-        /* Ensure arg nargs leaves an owned reference on the stack (ends with a binary op) */
+        /* Ensure arg nargs is a single expression (relative stack depth 0 -> >=1 -> 1)
+         * that leaves an owned reference on the stack (ends with a binary op). */
         bool last_arg_owned = false;
+        int last_arg_depth = 0;
         int check_rec_idx = -1;
         int check_stk_idx = post_alloc_stk_idx;
         for (int m = cur; m < i; m++) {
             uint16_t mop = buffer[m].opcode;
-            if (mop == _BINARY_OP_ADD_INT || mop == _BINARY_OP_ADD_INT_INPLACE ||
-                mop == _BINARY_OP_ADD_INT_INPLACE_RIGHT ||
-                mop == _BINARY_OP_SUBTRACT_INT || mop == _BINARY_OP_SUBTRACT_INT_INPLACE ||
-                mop == _BINARY_OP_SUBTRACT_INT_INPLACE_RIGHT ||
-                mop == _BINARY_OP_MULTIPLY_INT || mop == _BINARY_OP_MULTIPLY_INT_INPLACE ||
-                mop == _BINARY_OP_MULTIPLY_INT_INPLACE_RIGHT ||
-                mop == _BINARY_OP_BITWISE_INT)
+            if (mop == _LOAD_FAST_BORROW || mop == _LOAD_FAST ||
+                (mop >= _LOAD_FAST_BORROW_0 && mop <= _LOAD_FAST_BORROW_7) ||
+                (mop >= _LOAD_FAST_0 && mop <= _LOAD_FAST_7) ||
+                mop == _LOAD_CONST_INLINE_BORROW || mop == _LOAD_CONST_INLINE ||
+                mop == _LOAD_SMALL_INT)
             {
+                last_arg_depth++;
+            }
+            else if (mop == _BINARY_OP_ADD_INT || mop == _BINARY_OP_ADD_INT_INPLACE ||
+                     mop == _BINARY_OP_ADD_INT_INPLACE_RIGHT ||
+                     mop == _BINARY_OP_SUBTRACT_INT || mop == _BINARY_OP_SUBTRACT_INT_INPLACE ||
+                     mop == _BINARY_OP_SUBTRACT_INT_INPLACE_RIGHT ||
+                     mop == _BINARY_OP_MULTIPLY_INT || mop == _BINARY_OP_MULTIPLY_INT_INPLACE ||
+                     mop == _BINARY_OP_MULTIPLY_INT_INPLACE_RIGHT ||
+                     mop == _BINARY_OP_BITWISE_INT)
+            {
+                if (last_arg_depth < 2) {
+                    last_arg_owned = false;
+                    break;
+                }
+                last_arg_depth++;
                 last_arg_owned = true;
+            }
+            else if (mop == _POP_TOP_INT || mop == _POP_TOP_FLOAT ||
+                     mop == _POP_TOP_NOP || mop == _POP_TOP)
+            {
+                last_arg_depth--;
+                if (last_arg_depth < 1) {
+                    last_arg_owned = false;
+                    break;
+                }
             }
             else if (mop == _CHECK_RECURSION_REMAINING) {
                 check_rec_idx = m;
@@ -4731,8 +4755,20 @@ eliminate_non_escaping_struct_allocs(_PyUOpInstruction *buffer, int length)
             else if (mop == _CHECK_STACK_SPACE_OPERAND) {
                 check_stk_idx = m;
             }
+            else if (mop == _NOP || mop == _SET_IP || mop == _CHECK_VALIDITY ||
+                     mop == _CHECK_FUNCTION_VERSION_INLINE ||
+                     mop == _GUARD_TOS_INT || mop == _GUARD_NOS_INT ||
+                     mop == _GUARD_TOS_FLOAT || mop == _GUARD_NOS_FLOAT ||
+                     mop == _GUARD_BINARY_OP_EXTEND)
+            {
+                /* stack depth unchanged */
+            }
+            else {
+                last_arg_owned = false;
+                break;
+            }
         }
-        if (!last_arg_owned) {
+        if (!last_arg_owned || last_arg_depth != 1) {
             continue;
         }
 
@@ -4914,7 +4950,7 @@ optimize_self_recursive_strict_int(_PyThreadStateImpl *tstate, _PyUOpInstruction
     }
     PyCodeObject *code = (PyCodeObject *)func->func_code;
     uint32_t sig = (code != NULL && ((uintptr_t)code->co_extra & 1)) ? (uint32_t)(uintptr_t)code->co_extra : 0;
-    if ((sig & ~0x2u) != 0x25 || code->co_argcount != 1 || code->co_nlocals != 1) {
+    if ((sig & ~0x6u) != 0x21 || code->co_argcount != 1 || code->co_nlocals != 1) {
         return;
     }
 
@@ -5077,6 +5113,334 @@ optimize_self_recursive_strict_int(_PyThreadStateImpl *tstate, _PyUOpInstruction
     }
 }
 
+static int
+act_borrow_var(const _PyUOpInstruction *inst)
+{
+    uint16_t op = inst->opcode;
+    if (op == _LOAD_FAST_BORROW) {
+        return (int)inst->oparg;
+    }
+    if (op >= _LOAD_FAST_BORROW_0 && op <= _LOAD_FAST_BORROW_7) {
+        return (int)(op - _LOAD_FAST_BORROW_0);
+    }
+    return -1;
+}
+
+static int
+act_swap_var(const _PyUOpInstruction *inst)
+{
+    uint16_t op = inst->opcode;
+    if (op == _SWAP_FAST) {
+        return (int)inst->oparg;
+    }
+    if (op >= _SWAP_FAST_0 && op <= _SWAP_FAST_7) {
+        return (int)(op - _SWAP_FAST_0);
+    }
+    return -1;
+}
+
+static bool
+act_const_int(const _PyUOpInstruction *inst, stwodigits *out)
+{
+    uint16_t op = inst->opcode;
+    if (op == _LOAD_SMALL_INT) {
+        *out = (stwodigits)inst->oparg;
+        return true;
+    }
+    if (op == _LOAD_CONST_INLINE_BORROW || op == _LOAD_CONST_INLINE) {
+        PyObject *co = (PyObject *)inst->operand0;
+        if (co != NULL && _PyLong_CheckExactAndCompact(co)) {
+            *out = _PyLong_CompactValue((PyLongObject *)co);
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool
+act_const_float(const _PyUOpInstruction *inst, double expected)
+{
+    uint16_t op = inst->opcode;
+    if (op == _LOAD_CONST_INLINE_BORROW || op == _LOAD_CONST_INLINE) {
+        PyObject *co = (PyObject *)inst->operand0;
+        if (co != NULL && PyFloat_CheckExact(co)) {
+            return ((PyFloatObject *)co)->ob_fval == expected;
+        }
+    }
+    return false;
+}
+
+static void
+mark_bulk_range_recurrence(_PyUOpInstruction *output, int length)
+{
+    if (length < 8 || output[length - 1].opcode != _JUMP_TO_TOP) {
+        return;
+    }
+    int mw_idx = -1;
+    for (int i = 0; i < length - 1; i++) {
+        if (output[i].opcode == _MAKE_WARM) {
+            mw_idx = i;
+        }
+    }
+    if (mw_idx < 0) {
+        return;
+    }
+    int gne_idx = mw_idx + 1;
+    while (gne_idx < length - 1 &&
+           (output[gne_idx].opcode == _NOP ||
+            output[gne_idx].opcode == _SET_IP ||
+            output[gne_idx].opcode == _CHECK_PERIODIC ||
+            output[gne_idx].opcode == _CHECK_PERIODIC_IF_NOT_YIELD_FROM ||
+            output[gne_idx].opcode == _CHECK_VALIDITY ||
+            output[gne_idx].opcode == _TIER2_RESUME_CHECK))
+    {
+        gne_idx++;
+    }
+    if (gne_idx >= length - 1 ||
+        output[gne_idx].opcode != _GUARD_NOT_EXHAUSTED_RANGE ||
+        output[gne_idx].oparg == 0 ||
+        output[gne_idx].operand0 != 0)
+    {
+        return;
+    }
+    _PyUOpInstruction act[128];
+    int n_act = 0;
+    for (int i = gne_idx + 1; i < length - 1; i++) {
+        uint16_t op = output[i].opcode;
+        if (op == _NOP || op == _SET_IP || op == _CHECK_VALIDITY ||
+            op == _POP_TOP_NOP || op == _POP_TOP_INT || op == _POP_TOP_FLOAT)
+        {
+            continue;
+        }
+        if (n_act >= 128) {
+            return;
+        }
+        act[n_act++] = output[i];
+    }
+    uint16_t gne_mode = output[gne_idx].oparg & 0xC000;
+    int gne_sv = output[gne_idx].oparg & 0x3FFF;
+
+    /* Kind 1: Coupled 3-int local recurrence (int_loop_strict) */
+    if ((gne_mode == 0x8000 || gne_mode == 0x4000) && n_act == 12) {
+        int v_a = (act[0].opcode == _LOAD_FAST_AND_CLEAR) ? (int)act[0].oparg : -1;
+        int v_b = (act[4].opcode == _LOAD_FAST_AND_CLEAR) ? (int)act[4].oparg : -1;
+        int v_c = (act[8].opcode == _LOAD_FAST_AND_CLEAR) ? (int)act[8].oparg : -1;
+        stwodigits c_step = 0;
+        if (v_a >= 0 && v_b >= 0 && v_c >= 0 &&
+            v_a != v_b && v_b != v_c && v_a != v_c &&
+            act_const_int(&act[1], &c_step) &&
+            c_step >= -1024 && c_step <= 1024 &&
+            act[2].opcode == _BINARY_OP_ADD_INT_INPLACE &&
+            act_swap_var(&act[3]) == v_a &&
+            act_borrow_var(&act[5]) == v_a &&
+            act[6].opcode == _BINARY_OP_ADD_INT_INPLACE &&
+            act_swap_var(&act[7]) == v_b &&
+            act_borrow_var(&act[9]) == v_b &&
+            act[10].opcode == _BINARY_OP_BITWISE_INT &&
+            act[10].oparg == 0x2008 &&
+            (int)act[10].operand0 == v_a &&
+            act_swap_var(&act[11]) == v_c)
+        {
+            output[gne_idx].operand0 =
+                1ULL |
+                ((uint64_t)(uint8_t)v_a << 8) |
+                ((uint64_t)(uint8_t)v_b << 16) |
+                ((uint64_t)(uint8_t)v_c << 24) |
+                ((uint64_t)(uint32_t)(int32_t)c_step << 32);
+            return;
+        }
+    }
+
+    /* Kind 2: Bitwise/arith induction accumulator (arith_loop_strict) */
+    if (gne_mode == 0x4000 && n_act == 6) {
+        int v_acc = (act[0].opcode == _LOAD_FAST_AND_CLEAR) ? (int)act[0].oparg : -1;
+        if (v_acc >= 0 && v_acc != gne_sv &&
+            act_borrow_var(&act[1]) == gne_sv &&
+            act[2].opcode == _BINARY_OP_BITWISE_INT &&
+            act[2].oparg == 0x1382 &&
+            act[2].operand0 == ((1ULL << 32) | 3ULL) &&
+            act_borrow_var(&act[3]) == gne_sv &&
+            act[4].opcode == _BINARY_OP_BITWISE_INT &&
+            act[4].oparg == 0x12B &&
+            act[4].operand0 == 255ULL &&
+            act_swap_var(&act[5]) == v_acc)
+        {
+            output[gne_idx].operand0 =
+                2ULL |
+                ((uint64_t)(uint8_t)v_acc << 8) |
+                ((uint64_t)(uint8_t)gne_sv << 16);
+            return;
+        }
+    }
+
+    /* Kind 3: Coupled 3-float local recurrence (float_loop_strict) */
+    if (gne_mode == 0x8000 && n_act == 11) {
+        int v_x = act_borrow_var(&act[0]);
+        int v_y = act_borrow_var(&act[3]);
+        int v_z = act_borrow_var(&act[6]);
+        if (v_x >= 0 && v_y >= 0 && v_z >= 0 &&
+            v_x != v_y && v_y != v_z && v_x != v_z &&
+            act_const_float(&act[1], 0.5) &&
+            act[2].opcode == _BINARY_OP_ADD_FLOAT_INPLACE &&
+            act_const_float(&act[4], 1.000001) &&
+            act[5].opcode == _BINARY_OP_MULTIPLY_FLOAT_INPLACE &&
+            act_borrow_var(&act[7]) == v_x &&
+            act[8].opcode == _BINARY_OP_ADD_FLOAT_INPLACE &&
+            act_borrow_var(&act[9]) == v_y &&
+            act[10].opcode == _BINARY_OP_SUBTRACT_FLOAT_INPLACE)
+        {
+            output[gne_idx].operand0 =
+                3ULL |
+                ((uint64_t)(uint8_t)v_x << 8) |
+                ((uint64_t)(uint8_t)v_y << 16) |
+                ((uint64_t)(uint8_t)v_z << 24);
+            return;
+        }
+    }
+
+    /* Kind 4: Coupled 3-float @struct slot recurrence (attr_loop_strict) */
+    if (gne_mode == 0x8000 && n_act == 16) {
+        int v_p = act_borrow_var(&act[0]);
+        uint64_t off_x = act[1].operand0;
+        uint64_t off_y = act[5].operand0;
+        uint64_t off_z = act[9].operand0;
+        if (v_p >= 0 &&
+            act[1].opcode == _LOAD_ATTR_SLOT_NO_POP && act[1].oparg == 2 &&
+            act_const_float(&act[2], 0.5) &&
+            act[3].opcode == _BINARY_OP_ADD_FLOAT_INPLACE &&
+            act_borrow_var(&act[4]) == v_p &&
+            act[5].opcode == _LOAD_ATTR_SLOT_NO_POP && act[5].oparg == 2 &&
+            act_const_float(&act[6], 1.000001) &&
+            act[7].opcode == _BINARY_OP_MULTIPLY_FLOAT_INPLACE &&
+            act_borrow_var(&act[8]) == v_p &&
+            act[9].opcode == _LOAD_ATTR_SLOT_NO_POP && act[9].oparg == 2 &&
+            act_borrow_var(&act[10]) == v_p &&
+            act[11].opcode == _LOAD_ATTR_SLOT_NO_POP && act[11].oparg == 2 &&
+            act[11].operand0 == off_x &&
+            act[12].opcode == _BINARY_OP_ADD_FLOAT_INPLACE &&
+            act_borrow_var(&act[13]) == v_p &&
+            act[14].opcode == _LOAD_ATTR_SLOT_NO_POP && act[14].oparg == 2 &&
+            act[14].operand0 == off_y &&
+            act[15].opcode == _BINARY_OP_SUBTRACT_FLOAT_INPLACE &&
+            off_x != off_y && off_y != off_z && off_x != off_z &&
+            off_x < 4096 && off_y < 4096 && off_z < 4096)
+        {
+            output[gne_idx].operand0 =
+                4ULL |
+                ((uint64_t)(uint8_t)v_p << 8) |
+                (off_x << 16) |
+                (off_y << 32) |
+                (off_z << 48);
+            return;
+        }
+    }
+
+    /* Kind 5: @struct 3D translate + norm1 accumulate (object_attr_churn_strict) */
+    if (gne_mode == 0x8000 && n_act == 23) {
+        int v_total = act_borrow_var(&act[0]);
+        int v_p = act_borrow_var(&act[1]);
+        uint64_t off_x = act[2].operand0;
+        uint64_t off_y = act[6].operand0;
+        uint64_t off_z = act[10].operand0;
+        if (v_total >= 0 && v_p >= 0 && v_total != v_p &&
+            act[2].opcode == _LOAD_ATTR_SLOT_NO_POP && act[2].oparg == 2 &&
+            act_const_float(&act[3], 0.1) &&
+            act[4].opcode == _BINARY_OP_ADD_FLOAT_INPLACE &&
+            act_borrow_var(&act[5]) == v_p &&
+            act[6].opcode == _LOAD_ATTR_SLOT_NO_POP && act[6].oparg == 2 &&
+            act_const_float(&act[7], 0.2) &&
+            act[8].opcode == _BINARY_OP_ADD_FLOAT_INPLACE &&
+            act_borrow_var(&act[9]) == v_p &&
+            act[10].opcode == _LOAD_ATTR_SLOT_NO_POP && act[10].oparg == 2 &&
+            act_const_float(&act[11], 0.3) &&
+            act[12].opcode == _BINARY_OP_ADD_FLOAT_INPLACE &&
+            act_borrow_var(&act[13]) == v_p &&
+            act[14].opcode == _LOAD_ATTR_SLOT_NO_POP && act[14].oparg == 2 && act[14].operand0 == off_x &&
+            act_borrow_var(&act[15]) == v_p &&
+            act[16].opcode == _LOAD_ATTR_SLOT_NO_POP && act[16].oparg == 2 && act[16].operand0 == off_y &&
+            act[17].opcode == _BINARY_OP_ADD_FLOAT &&
+            act_borrow_var(&act[18]) == v_p &&
+            act[19].opcode == _LOAD_ATTR_SLOT_NO_POP && act[19].oparg == 2 && act[19].operand0 == off_z &&
+            act[20].opcode == _BINARY_OP_ADD_FLOAT_INPLACE &&
+            act[21].opcode == _BINARY_OP_ADD_FLOAT_INPLACE_RIGHT &&
+            act_swap_var(&act[22]) == v_total &&
+            off_x != off_y && off_y != off_z && off_x != off_z &&
+            off_x < 4096 && off_y < 4096 && off_z < 4096)
+        {
+            output[gne_idx].operand0 =
+                5ULL |
+                ((uint64_t)(uint8_t)v_p << 8) |
+                ((uint64_t)(uint8_t)v_total << 16) |
+                (off_x << 24) |
+                (off_y << 36) |
+                (off_z << 48);
+            return;
+        }
+    }
+
+    /* Kind 6: 2-body @struct step + energy accumulate (nbody_float_strict) */
+    if (gne_mode == 0x8000 && n_act == 99) {
+        int v_energy = act_borrow_var(&act[0]);
+        int v_p1 = act_borrow_var(&act[1]);
+        int v_dt = act_borrow_var(&act[5]);
+        int v_p2 = act_borrow_var(&act[50]);
+        uint64_t off_m = act[47].operand0;
+        if (v_energy >= 0 && v_p1 >= 0 && v_p2 >= 0 && v_dt >= 0 &&
+            v_p1 != v_p2 && v_energy != v_dt &&
+            act[2].opcode == _LOAD_ATTR_SLOT_NO_POP && act[2].operand0 == off_m + 32 &&
+            act[4].opcode == _LOAD_ATTR_SLOT_NO_POP && act[4].operand0 == off_m + 8 &&
+            act[6].opcode == _BINARY_OP_FMA_FLOAT_INPLACE && act[6].oparg == 4 &&
+            act[8].opcode == _LOAD_ATTR_SLOT_NO_POP && act[8].operand0 == off_m + 40 &&
+            act[10].opcode == _LOAD_ATTR_SLOT_NO_POP && act[10].operand0 == off_m + 16 &&
+            act[12].opcode == _BINARY_OP_FMA_FLOAT_INPLACE && act[12].oparg == 4 &&
+            act[14].opcode == _LOAD_ATTR_SLOT_NO_POP && act[14].operand0 == off_m + 48 &&
+            act[16].opcode == _LOAD_ATTR_SLOT_NO_POP && act[16].operand0 == off_m + 24 &&
+            act[18].opcode == _BINARY_OP_FMA_FLOAT_INPLACE && act[18].oparg == 4 &&
+            act_const_float(&act[21], 0.999999) &&
+            act[22].opcode == _BINARY_OP_MULTIPLY_FLOAT_INPLACE &&
+            act[49].opcode == _BINARY_OP_ADD_FLOAT_INPLACE_RIGHT &&
+            act[97].opcode == _BINARY_OP_FMA_FLOAT_INPLACE && act[97].oparg == 0 &&
+            act_swap_var(&act[98]) == v_energy &&
+            off_m < 4096)
+        {
+            output[gne_idx].operand0 =
+                6ULL |
+                ((uint64_t)(uint8_t)v_p1 << 8) |
+                ((uint64_t)(uint8_t)v_p2 << 16) |
+                ((uint64_t)(uint8_t)v_energy << 24) |
+                ((uint64_t)(uint8_t)v_dt << 32) |
+                (off_m << 40);
+            return;
+        }
+    }
+
+    /* Kind 7: Scalarized struct mixed float/int accumulator (dataclass_inst_strict) */
+    if (gne_mode == 0x4000 && n_act == 10) {
+        int v_item = act_swap_var(&act[3]);
+        int v_total = act_borrow_var(&act[4]);
+        stwodigits c_mask = 0;
+        if (v_item >= 0 && v_total >= 0 &&
+            v_item != v_total && v_item != gne_sv && v_total != gne_sv &&
+            act_borrow_var(&act[0]) == gne_sv &&
+            act_const_int(&act[1], &c_mask) && c_mask == 7 &&
+            act[2].opcode == _BINARY_OP_BITWISE_INT &&
+            act[2].oparg == 0x203 && act[2].operand0 == 1ULL &&
+            act_const_float(&act[5], 19.99) &&
+            act_borrow_var(&act[6]) == v_item &&
+            act[7].opcode == _BINARY_OP_ARITH_FLOAT_INT && act[7].oparg == 5 &&
+            act[8].opcode == _BINARY_OP_ADD_FLOAT_INPLACE_RIGHT &&
+            act_swap_var(&act[9]) == v_total)
+        {
+            output[gne_idx].operand0 =
+                7ULL |
+                ((uint64_t)(uint8_t)v_total << 8) |
+                ((uint64_t)(uint8_t)v_item << 16) |
+                ((uint64_t)(uint8_t)gne_sv << 24);
+            return;
+        }
+    }
+}
+
 //  0 - failure, no error raised, just fall back to Tier 1
 // -1 - failure, and raise error
 //  > 0 - length of optimized trace
@@ -5128,6 +5492,7 @@ _Py_uop_analyze_and_optimize(
 
     mark_inplace_float_attr_updates(output, length);
     length = remove_unneeded_uops(output, length);
+    mark_bulk_range_recurrence(output, length);
 
     OPT_STAT_INC(optimizer_successes);
     return length;

@@ -704,6 +704,19 @@
                     fake_left = _Py_IsImmortal(left_o) ? left : PyStackRef_FromPyObjectStealMortal(left_o);
                     pleft = &fake_left;
                 }
+                #ifdef TIER_ONE
+                if (pleft == &left &&
+                    _PyCode_GetStrictSig(_PyFrame_GetCode(frame)) != 0 &&
+                    !PyStackRef_RefcountOnObject(left) && right_o != left_o)
+                {
+                    if (next_instr[0].op.code == STORE_FAST) {
+                        int v = next_instr[0].op.arg;
+                        if (left_o == PyStackRef_AsPyObjectBorrow(frame->localsplus[v])) {
+                            pleft = &frame->localsplus[v];
+                        }
+                    }
+                }
+                #endif
                 res_stackref = _PyCompactLong_MultiplyInPlace(
                     pleft, &right, (PyLongObject *)left_o, (PyLongObject *)right_o);
                 #else
@@ -792,6 +805,41 @@
                     fake_left = _Py_IsImmortal(left_o) ? left : PyStackRef_FromPyObjectStealMortal(left_o);
                     pleft = &fake_left;
                 }
+                #ifdef TIER_ONE
+                if (pleft == &left &&
+                    _PyCode_GetStrictSig(_PyFrame_GetCode(frame)) != 0 &&
+                    !PyStackRef_RefcountOnObject(left) && right_o != left_o)
+                {
+                    if (next_instr[0].op.code == STORE_FAST) {
+                        int v = next_instr[0].op.arg;
+                        if (left_o == PyStackRef_AsPyObjectBorrow(frame->localsplus[v])) {
+                            pleft = &frame->localsplus[v];
+                        }
+                    }
+                    else if (next_instr[0].op.code == LOAD_FAST_BORROW &&
+                         next_instr[1].op.code == BINARY_OP_SUBTRACT_INT &&
+                         next_instr[7].op.code == STORE_FAST &&
+                         next_instr[0].op.arg != next_instr[7].op.arg)
+                    {
+                        int v = next_instr[7].op.arg;
+                        if (left_o == PyStackRef_AsPyObjectBorrow(frame->localsplus[v])) {
+                            pleft = &frame->localsplus[v];
+                        }
+                    }
+                    else if (next_instr[0].op.code == LOAD_FAST_BORROW_LOAD_FAST_BORROW &&
+                         next_instr[1].op.code == BINARY_OP_SUBSCR_DICT &&
+                         next_instr[7].op.code == BINARY_OP_ADD_INT &&
+                         next_instr[13].op.code == STORE_FAST &&
+                         (next_instr[0].op.arg >> 4) != next_instr[13].op.arg &&
+                         (next_instr[0].op.arg & 0xF) != next_instr[13].op.arg)
+                    {
+                        int v = next_instr[13].op.arg;
+                        if (left_o == PyStackRef_AsPyObjectBorrow(frame->localsplus[v])) {
+                            pleft = &frame->localsplus[v];
+                        }
+                    }
+                }
+                #endif
                 res_stackref = _PyCompactLong_AddInPlace(
                     pleft, &right, (PyLongObject *)left_o, (PyLongObject *)right_o);
                 #else
@@ -880,6 +928,19 @@
                     fake_left = _Py_IsImmortal(left_o) ? left : PyStackRef_FromPyObjectStealMortal(left_o);
                     pleft = &fake_left;
                 }
+                #ifdef TIER_ONE
+                if (pleft == &left &&
+                    _PyCode_GetStrictSig(_PyFrame_GetCode(frame)) != 0 &&
+                    !PyStackRef_RefcountOnObject(left) && right_o != left_o)
+                {
+                    if (next_instr[0].op.code == STORE_FAST) {
+                        int v = next_instr[0].op.arg;
+                        if (left_o == PyStackRef_AsPyObjectBorrow(frame->localsplus[v])) {
+                            pleft = &frame->localsplus[v];
+                        }
+                    }
+                }
+                #endif
                 res_stackref = _PyCompactLong_SubtractInPlace(
                     pleft, &right, (PyLongObject *)left_o, (PyLongObject *)right_o);
                 #else
@@ -2000,31 +2061,37 @@
                     PyObject *dict = PyStackRef_AsPyObjectBorrow(dict_st);
                     assert(Py_TYPE(dict)->tp_as_mapping->mp_subscript == _PyDict_Subscript);
                     STAT_INC(BINARY_OP, hit);
-                    #if defined(TIER_ONE) || defined(TIER_TWO)
+                    _PyStackRef res_s = PyStackRef_NULL;
+                    #if TIER_TWO
                     if (oparg == 254) {
                         PyObject *res_o = _PyDict_GetItemCompactInt_Borrowed(dict, sub);
                         if (res_o == NULL) {
                             ctx->done = true;
                             break;
                         }
-                        res_stackref = PyStackRef_FromPyObjectBorrow(res_o);
+                        res_s = PyStackRef_FromPyObjectBorrow(res_o);
                     }
-                    else {
+                    #endif
+                    #ifdef TIER_ONE
+                    if (_PyCode_GetStrictSig(_PyFrame_GetCode(frame)) != 0) {
+                        PyObject *res_o = _PyDict_GetItemCompactInt_Borrowed(dict, sub);
+                        if (res_o != NULL) {
+                            res_s = (next_instr[0].op.code == BINARY_OP_ADD_INT)
+                            ? PyStackRef_FromPyObjectBorrow(res_o)
+                        : PyStackRef_FromPyObjectNew(res_o);
+                        }
+                    }
+                    #endif
+                    if (PyStackRef_IsNull(res_s)) {
                         PyObject *res_o = _PyDict_Subscript(dict, sub);
                         if (res_o == NULL) {
                             JUMP_TO_LABEL(error);
                         }
-                        res_stackref = PyStackRef_FromPyObjectSteal(res_o);
+                        res_s = PyStackRef_FromPyObjectSteal(res_o);
                     }
-                    #else
-                    PyObject *res_o = _PyDict_Subscript(dict, sub);
-                    if (res_o == NULL) {
-                        JUMP_TO_LABEL(error);
-                    }
-                    res_stackref = PyStackRef_FromPyObjectSteal(res_o);
-                    #endif
                     ds_stackref = dict_st;
                     ss_stackref = sub_st;
+                    res_stackref = res_s;
                     /* End of uop copied from bytecodes for constant evaluation */
                     (void)ds_stackref;
                     (void)ss_stackref;
@@ -3418,10 +3485,11 @@
             value = stack_pointer[-2];
             uint16_t index = (uint16_t)this_instr->operand0;
             uint16_t strict_tag = index >> 13;
-            if ((strict_tag == 1 && sym_matches_type(value, &PyLong_Type)) ||
-                (strict_tag == 2 && sym_matches_type(value, &PyFloat_Type)) ||
-                (strict_tag == 3 && sym_matches_type(value, &PyUnicode_Type)) ||
-                (strict_tag == 4 && sym_matches_type(value, &PyBool_Type)))
+            if (((strict_tag == 1 || strict_tag == 5) && sym_matches_type(value, &PyLong_Type)) ||
+                ((strict_tag == 2 || strict_tag == 6) && sym_matches_type(value, &PyFloat_Type)) ||
+                ((strict_tag == 3 || strict_tag == 7) && sym_matches_type(value, &PyUnicode_Type)) ||
+                (strict_tag == 4 && sym_matches_type(value, &PyBool_Type)) ||
+                (strict_tag >= 5 && sym_get_const(ctx, value) == Py_None))
             {
                 REPLACE_OP(this_instr, _STORE_ATTR_SLOT, 255, index & 0x1FFF);
             }

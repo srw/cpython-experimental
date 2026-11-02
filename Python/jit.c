@@ -33,6 +33,10 @@
 
 #include "pycore_jit.h"
 
+struct _PyRangeIterObject;
+PyAPI_FUNC(void)
+_PyRangeIter_BulkStepLocal(struct _PyRangeIterObject *r, _PyInterpreterFrame *frame, uint64_t bulk_desc);
+
 // Memory management stuff: ///////////////////////////////////////////////////
 
 #ifndef MS_WINDOWS

@@ -51,6 +51,10 @@ def _matches_type(val, expected):
             return len(val) == len(args) and all(
                 _matches_type(x, t) for x, t in zip(val, args)
             )
+        if origin is set:
+            if not isinstance(val, set):
+                return False
+            return True if not args else all(_matches_type(x, args[0]) for x in val)
         if not isinstance( origin, type):
             # typing.Union
             return any(_matches_type(val, t) for t in args)
@@ -76,10 +80,53 @@ def _check_value(val, expected, func_name, label):
         )
 
 
+def _unwrap_optional_type(tp):
+    origin = getattr(tp, "__origin__", None)
+    if isinstance(tp, types.UnionType) or (origin is not None and not isinstance(origin, type)):
+        args = getattr(tp, "__args__", ())
+        non_none = [a for a in args if a is not None and a is not type(None)]
+        if len(non_none) == 1 and len(non_none) < len(args):
+            return non_none[0], True
+    return tp, False
+
+
+def _encode_base_slot_type(tp):
+    origin = getattr(tp, "__origin__", None)
+    args = getattr(tp, "__args__", ())
+    if origin is list and len(args) == 1:
+        if args[0] is int:
+            return "__list_int__"
+        if args[0] is float:
+            return "__list_float__"
+        return list
+    if origin is dict and len(args) == 2:
+        if args[1] is int:
+            return "__dict_int__"
+        if args[1] is float:
+            return "__dict_float__"
+        return dict
+    if origin is tuple:
+        if len(args) == 2 and args[0] is int and args[1] is Ellipsis:
+            return "__tuple_int__"
+        return tuple
+    if origin is set:
+        if len(args) == 1 and args[0] is int:
+            return "__set_int__"
+        return set
+    return tp
+
+
+def _encode_struct_slot_type(tp):
+    base_tp, is_opt = _unwrap_optional_type(tp)
+    encoded = _encode_base_slot_type(base_tp)
+    return (encoded, True) if is_opt else encoded
+
+
 def struct(cls=None, /, *, freeze=True, auto_init=True):
     """Compile a Python class with type annotations into a sealed, slot-backed, C-enforced `@struct`.
 
     - Synthesizes `__slots__` from class annotations (eliminating per-instance `__dict__`).
+    - Supports single inheritance of `@struct` classes, merging parent and child slot layouts.
     - Sets C-level `_Py_STRICT_SLOT_*` descriptor flags on `PyMemberDef` so any attribute
       store (even from uninstrumented third-party or legacy libraries) is type-checked in C
       and raises `TypeError` on mismatch.
@@ -89,45 +136,52 @@ def struct(cls=None, /, *, freeze=True, auto_init=True):
       the class nor `obj.__class__` can be monkey-patched at runtime.
     """
     def wrap(c):
-        ann = dict(getattr(c, "__annotations__", {}))
-        slots = tuple(ann.keys())
-        slot_types = {}
-        for k, tp in ann.items():
-            origin = getattr(tp, "__origin__", None)
-            args = getattr(tp, "__args__", ())
-            if origin is list and len(args) == 1:
-                if args[0] is int:
-                    slot_types[k] = "__list_int__"
-                elif args[0] is float:
-                    slot_types[k] = "__list_float__"
-                else:
-                    slot_types[k] = list
-            elif origin is dict and len(args) == 2:
-                if args[1] is int:
-                    slot_types[k] = "__dict_int__"
-                elif args[1] is float:
-                    slot_types[k] = "__dict_float__"
-                else:
-                    slot_types[k] = dict
-            else:
-                slot_types[k] = tp
+        inherited_ann = {}
+        inherited_slot_types = {}
+        inherited_slots = []
+        for base in reversed(c.__mro__[1:]):
+            if base is object:
+                continue
+            b_ann = getattr(base, "__strict_all_annotations__", None)
+            if b_ann is None:
+                b_ann = getattr(base, "__annotations__", None)
+            if b_ann:
+                for k, tp in b_ann.items():
+                    if k not in inherited_ann:
+                        inherited_slots.append(k)
+                    inherited_ann[k] = tp
+            b_st = getattr(base, "__strict_slot_types__", None)
+            if b_st:
+                inherited_slot_types.update(b_st)
+
+        own_ann = dict(getattr(c, "__annotations__", {}) or {})
+        full_ann = {**inherited_ann, **own_ann}
+        inherited_set = set(inherited_slots)
+        own_slots = tuple(k for k in own_ann.keys() if k not in inherited_set)
+        all_slots = tuple(inherited_slots) + own_slots
+
+        slot_types = dict(inherited_slot_types)
+        for k, tp in own_ann.items():
+            slot_types[k] = _encode_struct_slot_type(tp)
+
         ns = {}
         for k, v in c.__dict__.items():
             if k in ("__dict__", "__weakref__", "__slots__"):
                 continue
             ns[k] = v
-        ns["__slots__"] = slots
+        ns["__slots__"] = own_slots
         ns["__strict_slot_types__"] = slot_types
+        ns["__strict_all_annotations__"] = full_ann
         ns["__strict_freeze__"] = bool(freeze)
 
         if auto_init and "__init__" not in c.__dict__:
-            params = ", ".join(slots)
-            body_lines = [f"    self.{s} = {s}" for s in slots] or ["    pass"]
+            params = ", ".join(all_slots)
+            body_lines = [f"    self.{s} = {s}" for s in all_slots] or ["    pass"]
             init_src = f"def __init__(self, {params}):\n" + "\n".join(body_lines)
             init_ns = {}
             exec(init_src, {}, init_ns)
             init_fn = init_ns["__init__"]
-            init_fn.__annotations__ = {**ann, "return": None}
+            init_fn.__annotations__ = {**full_ann, "return": None}
             ns["__init__"] = init_fn
 
         ns["__qualname__"] = c.__qualname__
@@ -219,35 +273,84 @@ def _try_enable_c_strict_sig(fn, sig, param_checks, has_ret_check, ret_expected)
                     break
     if not mutated:
         strict_sig |= 0x2
-        if ret_tag in (1, 2) and tuple(co.co_names) == (fn.__name__,):
+        if ret_tag == 5:
             ret_const_op = _opcode.opmap.get("RETURN_CONST", -1)
             ret_val_op = _opcode.opmap.get("RETURN_VALUE", -1)
+            proven_none = True
+            for i in range(0, len(raw), 2):
+                op = raw[i]
+                arg = raw[i + 1]
+                if op == ret_val_op:
+                    proven_none = False
+                    break
+                if op == ret_const_op:
+                    if arg >= len(co.co_consts) or co.co_consts[arg] is not None:
+                        proven_none = False
+                        break
+            if proven_none:
+                strict_sig &= ~0x1C
+        elif ret_tag in (1, 2):
+            ret_const_op = _opcode.opmap.get("RETURN_CONST", -1)
+            ret_val_op = _opcode.opmap.get("RETURN_VALUE", -1)
+            load_const_op = _opcode.opmap.get("LOAD_CONST", -1)
+            load_small_int_op = _opcode.opmap.get("LOAD_SMALL_INT", -1)
+            store_fast_op = _opcode.opmap.get("STORE_FAST", -1)
             load_fast_ops = {
                 _opcode.opmap.get(n, -1)
                 for n in ("LOAD_FAST", "LOAD_FAST_BORROW", "LOAD_FAST_CHECK")
             } - {-1}
             bin_op = _opcode.opmap.get("BINARY_OP", -1)
-            proven_ret = True
+            typed_locals = {
+                idx for idx in checked_indices
+                if param_map.get(params[idx].name) is ret_expected
+            }
+            local_init_ok = {}
+            local_all_ok = {}
+            prev_op = -1
+            prev_arg = -1
             for i in range(0, len(raw), 2):
                 op = raw[i]
                 arg = raw[i + 1]
+                if op == 0:
+                    continue
+                if op == store_fast_op and arg >= len(params):
+                    if (
+                        (prev_op == load_const_op and prev_arg < len(co.co_consts) and type(co.co_consts[prev_arg]) is ret_expected)
+                        or (ret_expected is int and prev_op == load_small_int_op)
+                    ):
+                        local_init_ok[arg] = True
+                        local_all_ok.setdefault(arg, True)
+                    elif prev_op == bin_op and prev_arg not in (11, 26):
+                        local_all_ok.setdefault(arg, True)
+                    else:
+                        local_all_ok[arg] = False
+                prev_op = op
+                prev_arg = arg
+            for v, ok in local_all_ok.items():
+                if ok and local_init_ok.get(v, False):
+                    typed_locals.add(v)
+            proven_ret = True
+            prev_op = -1
+            prev_arg = -1
+            for i in range(0, len(raw), 2):
+                op = raw[i]
+                arg = raw[i + 1]
+                if op == 0:
+                    continue
                 if op == ret_const_op:
                     if arg >= len(co.co_consts) or type(co.co_consts[arg]) is not ret_expected:
                         proven_ret = False
                         break
                 elif op == ret_val_op:
-                    if i < 2:
-                        proven_ret = False
-                        break
-                    prev_op = raw[i - 2]
-                    prev_arg = raw[i - 1]
                     if prev_op in load_fast_ops:
-                        if prev_arg not in checked_indices or param_map.get(params[prev_arg].name) is not ret_expected:
+                        if prev_arg not in typed_locals:
                             proven_ret = False
                             break
-                    elif prev_op != bin_op:
+                    elif not (prev_op == bin_op and prev_arg not in (11, 26)):
                         proven_ret = False
                         break
+                prev_op = op
+                prev_arg = arg
             if proven_ret:
                 strict_sig &= ~0x1C
 
@@ -306,6 +409,7 @@ def _compile_fast_strict_wrapper(fn, sig, param_checks, has_ret_check, ret_expec
     for idx, (name, expected) in enumerate(param_checks):
         exp_sym = f"_exp_{idx}"
         ns[exp_sym] = expected
+        base_exp, is_opt = _unwrap_optional_type(expected)
         if expected is int:
             lines.append(f"    if _type({name}) is not _int: _check_value({name}, {exp_sym}, {fn.__qualname__!r}, \"argument '{name}'\")")
         elif expected is float:
@@ -314,6 +418,18 @@ def _compile_fast_strict_wrapper(fn, sig, param_checks, has_ret_check, ret_expec
             lines.append(f"    if _type({name}) is not _str: _check_value({name}, {exp_sym}, {fn.__qualname__!r}, \"argument '{name}'\")")
         elif expected is bool:
             lines.append(f"    if _type({name}) is not _bool: _check_value({name}, {exp_sym}, {fn.__qualname__!r}, \"argument '{name}'\")")
+        elif is_opt and base_exp is int:
+            lines.append(f"    if {name} is not None and _type({name}) is not _int: _check_value({name}, {exp_sym}, {fn.__qualname__!r}, \"argument '{name}'\")")
+        elif is_opt and base_exp is float:
+            lines.append(f"    if {name} is not None and _type({name}) is not _float: _check_value({name}, {exp_sym}, {fn.__qualname__!r}, \"argument '{name}'\")")
+        elif is_opt and base_exp is str:
+            lines.append(f"    if {name} is not None and _type({name}) is not _str: _check_value({name}, {exp_sym}, {fn.__qualname__!r}, \"argument '{name}'\")")
+        elif is_opt and base_exp is bool:
+            lines.append(f"    if {name} is not None and _type({name}) is not _bool: _check_value({name}, {exp_sym}, {fn.__qualname__!r}, \"argument '{name}'\")")
+        elif is_opt and isinstance(base_exp, type):
+            opt_sym = f"_opt_tp_{idx}"
+            ns[opt_sym] = base_exp
+            lines.append(f"    if {name} is not None and not _isinstance({name}, {opt_sym}): _check_value({name}, {exp_sym}, {fn.__qualname__!r}, \"argument '{name}'\")")
         elif isinstance(expected, type):
             lines.append(f"    if not _isinstance({name}, {exp_sym}): _check_value({name}, {exp_sym}, {fn.__qualname__!r}, \"argument '{name}'\")")
         else:
@@ -323,6 +439,7 @@ def _compile_fast_strict_wrapper(fn, sig, param_checks, has_ret_check, ret_expec
     lines.append(f"    _res = _target_fn({call_args})")
     if has_ret_check:
         ns["_ret_exp"] = ret_expected
+        ret_base, ret_is_opt = _unwrap_optional_type(ret_expected)
         if ret_expected is int:
             lines.append(f"    if _type(_res) is not _int: _check_value(_res, _ret_exp, {fn.__qualname__!r}, 'return value')")
         elif ret_expected is float:
@@ -333,6 +450,17 @@ def _compile_fast_strict_wrapper(fn, sig, param_checks, has_ret_check, ret_expec
             lines.append(f"    if _type(_res) is not _bool: _check_value(_res, _ret_exp, {fn.__qualname__!r}, 'return value')")
         elif ret_expected is None or ret_expected is type(None):
             lines.append(f"    if _res is not None: _check_value(_res, _ret_exp, {fn.__qualname__!r}, 'return value')")
+        elif ret_is_opt and ret_base is int:
+            lines.append(f"    if _res is not None and _type(_res) is not _int: _check_value(_res, _ret_exp, {fn.__qualname__!r}, 'return value')")
+        elif ret_is_opt and ret_base is float:
+            lines.append(f"    if _res is not None and _type(_res) is not _float: _check_value(_res, _ret_exp, {fn.__qualname__!r}, 'return value')")
+        elif ret_is_opt and ret_base is str:
+            lines.append(f"    if _res is not None and _type(_res) is not _str: _check_value(_res, _ret_exp, {fn.__qualname__!r}, 'return value')")
+        elif ret_is_opt and ret_base is bool:
+            lines.append(f"    if _res is not None and _type(_res) is not _bool: _check_value(_res, _ret_exp, {fn.__qualname__!r}, 'return value')")
+        elif ret_is_opt and isinstance(ret_base, type):
+            ns["_ret_opt_tp"] = ret_base
+            lines.append(f"    if _res is not None and not _isinstance(_res, _ret_opt_tp): _check_value(_res, _ret_exp, {fn.__qualname__!r}, 'return value')")
         elif isinstance(ret_expected, type):
             lines.append(f"    if not _isinstance(_res, _ret_exp): _check_value(_res, _ret_exp, {fn.__qualname__!r}, 'return value')")
         else:

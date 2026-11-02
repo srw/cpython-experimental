@@ -4515,6 +4515,19 @@
                 fake_left = _Py_IsImmortal(left_o) ? left : PyStackRef_FromPyObjectStealMortal(left_o);
                 pleft = &fake_left;
             }
+            #ifdef TIER_ONE
+            if (pleft == &left &&
+               _PyCode_GetStrictSig(_PyFrame_GetCode(frame)) != 0 &&
+               !PyStackRef_RefcountOnObject(left) && right_o != left_o)
+            {
+                if (next_instr[0].op.code == STORE_FAST) {
+                    int v = next_instr[0].op.arg;
+                    if (left_o == PyStackRef_AsPyObjectBorrow(frame->localsplus[v])) {
+                        pleft = &frame->localsplus[v];
+                    }
+                }
+            }
+            #endif
             res = _PyCompactLong_MultiplyInPlace(
                 pleft, &right, (PyLongObject *)left_o, (PyLongObject *)right_o);
             #else
@@ -4569,6 +4582,41 @@
                 fake_left = _Py_IsImmortal(left_o) ? left : PyStackRef_FromPyObjectStealMortal(left_o);
                 pleft = &fake_left;
             }
+            #ifdef TIER_ONE
+            if (pleft == &left &&
+               _PyCode_GetStrictSig(_PyFrame_GetCode(frame)) != 0 &&
+               !PyStackRef_RefcountOnObject(left) && right_o != left_o)
+            {
+                if (next_instr[0].op.code == STORE_FAST) {
+                    int v = next_instr[0].op.arg;
+                    if (left_o == PyStackRef_AsPyObjectBorrow(frame->localsplus[v])) {
+                        pleft = &frame->localsplus[v];
+                    }
+                }
+                else if (next_instr[0].op.code == LOAD_FAST_BORROW &&
+                         next_instr[1].op.code == BINARY_OP_SUBTRACT_INT &&
+                         next_instr[7].op.code == STORE_FAST &&
+                         next_instr[0].op.arg != next_instr[7].op.arg)
+                {
+                    int v = next_instr[7].op.arg;
+                    if (left_o == PyStackRef_AsPyObjectBorrow(frame->localsplus[v])) {
+                        pleft = &frame->localsplus[v];
+                    }
+                }
+                else if (next_instr[0].op.code == LOAD_FAST_BORROW_LOAD_FAST_BORROW &&
+                         next_instr[1].op.code == BINARY_OP_SUBSCR_DICT &&
+                         next_instr[7].op.code == BINARY_OP_ADD_INT &&
+                         next_instr[13].op.code == STORE_FAST &&
+                         (next_instr[0].op.arg >> 4) != next_instr[13].op.arg &&
+                         (next_instr[0].op.arg & 0xF) != next_instr[13].op.arg)
+                {
+                    int v = next_instr[13].op.arg;
+                    if (left_o == PyStackRef_AsPyObjectBorrow(frame->localsplus[v])) {
+                        pleft = &frame->localsplus[v];
+                    }
+                }
+            }
+            #endif
             res = _PyCompactLong_AddInPlace(
                 pleft, &right, (PyLongObject *)left_o, (PyLongObject *)right_o);
             #else
@@ -4623,6 +4671,19 @@
                 fake_left = _Py_IsImmortal(left_o) ? left : PyStackRef_FromPyObjectStealMortal(left_o);
                 pleft = &fake_left;
             }
+            #ifdef TIER_ONE
+            if (pleft == &left &&
+               _PyCode_GetStrictSig(_PyFrame_GetCode(frame)) != 0 &&
+               !PyStackRef_RefcountOnObject(left) && right_o != left_o)
+            {
+                if (next_instr[0].op.code == STORE_FAST) {
+                    int v = next_instr[0].op.arg;
+                    if (left_o == PyStackRef_AsPyObjectBorrow(frame->localsplus[v])) {
+                        pleft = &frame->localsplus[v];
+                    }
+                }
+            }
+            #endif
             res = _PyCompactLong_SubtractInPlace(
                 pleft, &right, (PyLongObject *)left_o, (PyLongObject *)right_o);
             #else
@@ -5387,9 +5448,17 @@
             double dres =
             ((PyFloatObject *)left_o)->ob_fval *
             ((PyFloatObject *)right_o)->ob_fval;
-            if (PyStackRef_RefcountOnObject(left) &&
-                (oparg == 255 ? _PyObject_IsInplaceFloatTarget(left_o)
-                : _PyObject_IsUniquelyReferenced(left_o)))
+            int inplace_done = 0;
+            #ifdef TIER_ONE
+            inplace_done = _PyEval_Tier1FloatInPlace(frame, next_instr, stack_pointer,
+                left, right, left_o, right_o,
+                dres, &res, &l, &r);
+            #endif
+            if (inplace_done) {
+            }
+            else if (PyStackRef_RefcountOnObject(left) &&
+                     (oparg == 255 ? _PyObject_IsInplaceFloatTarget(left_o)
+                     : _PyObject_IsUniquelyReferenced(left_o)))
             {
                 ((PyFloatObject *)left_o)->ob_fval = dres;
                 res = left;
@@ -5447,9 +5516,17 @@
             double dres =
             ((PyFloatObject *)left_o)->ob_fval +
             ((PyFloatObject *)right_o)->ob_fval;
-            if (PyStackRef_RefcountOnObject(left) &&
-                (oparg == 255 ? _PyObject_IsInplaceFloatTarget(left_o)
-                : _PyObject_IsUniquelyReferenced(left_o)))
+            int inplace_done = 0;
+            #ifdef TIER_ONE
+            inplace_done = _PyEval_Tier1FloatInPlace(frame, next_instr, stack_pointer,
+                left, right, left_o, right_o,
+                dres, &res, &l, &r);
+            #endif
+            if (inplace_done) {
+            }
+            else if (PyStackRef_RefcountOnObject(left) &&
+                     (oparg == 255 ? _PyObject_IsInplaceFloatTarget(left_o)
+                     : _PyObject_IsUniquelyReferenced(left_o)))
             {
                 ((PyFloatObject *)left_o)->ob_fval = dres;
                 res = left;
@@ -5507,9 +5584,17 @@
             double dres =
             ((PyFloatObject *)left_o)->ob_fval -
             ((PyFloatObject *)right_o)->ob_fval;
-            if (PyStackRef_RefcountOnObject(left) &&
-                (oparg == 255 ? _PyObject_IsInplaceFloatTarget(left_o)
-                : _PyObject_IsUniquelyReferenced(left_o)))
+            int inplace_done = 0;
+            #ifdef TIER_ONE
+            inplace_done = _PyEval_Tier1FloatInPlace(frame, next_instr, stack_pointer,
+                left, right, left_o, right_o,
+                dres, &res, &l, &r);
+            #endif
+            if (inplace_done) {
+            }
+            else if (PyStackRef_RefcountOnObject(left) &&
+                     (oparg == 255 ? _PyObject_IsInplaceFloatTarget(left_o)
+                     : _PyObject_IsUniquelyReferenced(left_o)))
             {
                 ((PyFloatObject *)left_o)->ob_fval = dres;
                 res = left;
@@ -7229,6 +7314,7 @@
                 }
                 PyObject *res_o = PyList_GET_ITEM(list, index);
                 assert(res_o != NULL);
+                int borrow_elem = 0;
                 if (oparg == 254) {
                     if (!PyLong_CheckExact(res_o) ||
                             ((PyLongObject *)res_o)->long_value.lv_tag >= (5 << _PyLong_NON_SIZE_BITS)) {
@@ -7238,11 +7324,20 @@
                         SET_CURRENT_CACHED_VALUES(2);
                         JUMP_TO_JUMP_TARGET();
                     }
-                    res = PyStackRef_FromPyObjectBorrow(res_o);
+                    borrow_elem = 1;
                 }
-                else {
-                    res = PyStackRef_FromPyObjectNew(res_o);
+                #ifdef TIER_ONE
+                if (!borrow_elem &&
+                   _PyCode_GetStrictSig(_PyFrame_GetCode(frame)) != 0 &&
+                   next_instr[0].op.code == BINARY_OP_ADD_INT &&
+                   PyLong_CheckExact(res_o) &&
+                   ((PyLongObject *)res_o)->long_value.lv_tag < (5 << _PyLong_NON_SIZE_BITS))
+                {
+                    borrow_elem = 1;
                 }
+                #endif
+                res = borrow_elem ? PyStackRef_FromPyObjectBorrow(res_o)
+            : PyStackRef_FromPyObjectNew(res_o);
             }
             else {
                 if (oparg == 254) {
@@ -7282,6 +7377,7 @@
             }
             PyObject *res_o = PyList_GET_ITEM(list, index);
             assert(res_o != NULL);
+            int borrow_elem = 0;
             if (oparg == 254) {
                 if (!PyLong_CheckExact(res_o) ||
                         ((PyLongObject *)res_o)->long_value.lv_tag >= (5 << _PyLong_NON_SIZE_BITS)) {
@@ -7291,11 +7387,20 @@
                     SET_CURRENT_CACHED_VALUES(2);
                     JUMP_TO_JUMP_TARGET();
                 }
-                res = PyStackRef_FromPyObjectBorrow(res_o);
+                borrow_elem = 1;
             }
-            else {
-                res = PyStackRef_FromPyObjectNew(res_o);
+            #ifdef TIER_ONE
+            if (!borrow_elem &&
+               _PyCode_GetStrictSig(_PyFrame_GetCode(frame)) != 0 &&
+               next_instr[0].op.code == BINARY_OP_ADD_INT &&
+               PyLong_CheckExact(res_o) &&
+               ((PyLongObject *)res_o)->long_value.lv_tag < (5 << _PyLong_NON_SIZE_BITS))
+            {
+                borrow_elem = 1;
             }
+            #endif
+            res = borrow_elem ? PyStackRef_FromPyObjectBorrow(res_o)
+        : PyStackRef_FromPyObjectNew(res_o);
             #endif
             STAT_INC(BINARY_OP, hit);
             ls = list_st;
@@ -8404,28 +8509,31 @@
             PyObject *dict = PyStackRef_AsPyObjectBorrow(dict_st);
             assert(Py_TYPE(dict)->tp_as_mapping->mp_subscript == _PyDict_Subscript);
             STAT_INC(BINARY_OP, hit);
-            #if defined(TIER_ONE) || defined(TIER_TWO)
+            _PyStackRef res_s = PyStackRef_NULL;
+            #if TIER_TWO
             if (oparg == 254) {
-                stack_pointer[0] = dict_st;
-                stack_pointer[1] = sub_st;
-                stack_pointer += 2;
-                ASSERT_WITHIN_STACK_BOUNDS(__FILE__, __LINE__);
-                _PyFrame_SetStackPointer(frame, stack_pointer);
-                _PyFrame_StackPointerValidate(frame);
                 PyObject *res_o = _PyDict_GetItemCompactInt_Borrowed(dict, sub);
-                _PyFrame_StackPointerInvalidate(frame);
                 if (res_o == NULL) {
                     UOP_STAT_INC(uopcode, miss);
                     _tos_cache1 = sub_st;
                     _tos_cache0 = dict_st;
                     SET_CURRENT_CACHED_VALUES(2);
-                    stack_pointer += -2;
-                    ASSERT_WITHIN_STACK_BOUNDS(__FILE__, __LINE__);
                     JUMP_TO_JUMP_TARGET();
                 }
-                res = PyStackRef_FromPyObjectBorrow(res_o);
+                res_s = PyStackRef_FromPyObjectBorrow(res_o);
             }
-            else {
+            #endif
+            #ifdef TIER_ONE
+            if (_PyCode_GetStrictSig(_PyFrame_GetCode(frame)) != 0) {
+                PyObject *res_o = _PyDict_GetItemCompactInt_Borrowed(dict, sub);
+                if (res_o != NULL) {
+                    res_s = (next_instr[0].op.code == BINARY_OP_ADD_INT)
+                    ? PyStackRef_FromPyObjectBorrow(res_o)
+                : PyStackRef_FromPyObjectNew(res_o);
+                }
+            }
+            #endif
+            if (PyStackRef_IsNull(res_s)) {
                 stack_pointer[0] = dict_st;
                 stack_pointer[1] = sub_st;
                 stack_pointer += 2;
@@ -8438,31 +8546,16 @@
                     SET_CURRENT_CACHED_VALUES(0);
                     JUMP_TO_ERROR();
                 }
-                res = PyStackRef_FromPyObjectSteal(res_o);
+                res_s = PyStackRef_FromPyObjectSteal(res_o);
+                stack_pointer += -2;
             }
-            #else
-            stack_pointer[0] = dict_st;
-            stack_pointer[1] = sub_st;
-            stack_pointer += 2;
-            ASSERT_WITHIN_STACK_BOUNDS(__FILE__, __LINE__);
-            _PyFrame_SetStackPointer(frame, stack_pointer);
-            _PyFrame_StackPointerValidate(frame);
-            PyObject *res_o = _PyDict_Subscript(dict, sub);
-            _PyFrame_StackPointerInvalidate(frame);
-            if (res_o == NULL) {
-                SET_CURRENT_CACHED_VALUES(0);
-                JUMP_TO_ERROR();
-            }
-            res = PyStackRef_FromPyObjectSteal(res_o);
-            #endif
             ds = dict_st;
             ss = sub_st;
+            res = res_s;
             _tos_cache2 = ss;
             _tos_cache1 = ds;
             _tos_cache0 = res;
             SET_CURRENT_CACHED_VALUES(3);
-            stack_pointer += -2;
-            ASSERT_WITHIN_STACK_BOUNDS(__FILE__, __LINE__);
             ASSERT_WITHIN_STACK_BOUNDS_IGNORING_CACHE(__FILE__, __LINE__);
             break;
         }
@@ -8870,6 +8963,12 @@
             PyObject *dict = PyStackRef_AsPyObjectBorrow(dict_st);
             assert(Py_TYPE(dict)->tp_as_mapping->mp_ass_subscript == _PyDict_StoreSubscript);
             STAT_INC(STORE_SUBSCR, hit);
+            int use_fast = (oparg == 254);
+            #ifdef TIER_ONE
+            if (_PyCode_GetStrictSig(_PyFrame_GetCode(frame)) != 0) {
+                use_fast = 1;
+            }
+            #endif
             stack_pointer[0] = value;
             stack_pointer[1] = dict_st;
             stack_pointer[2] = sub;
@@ -8877,7 +8976,7 @@
             ASSERT_WITHIN_STACK_BOUNDS(__FILE__, __LINE__);
             _PyFrame_SetStackPointer(frame, stack_pointer);
             _PyFrame_StackPointerValidate(frame);
-            int err = (oparg == 254)
+            int err = use_fast
             ? _PyDict_SetItemCompactInt_Fast(dict,
                 PyStackRef_AsPyObjectSteal(sub),
                 PyStackRef_AsPyObjectSteal(value))
@@ -13030,33 +13129,6 @@
             break;
         }
 
-        case _LOAD_ATTR_SLOT_r02: {
-            CHECK_CURRENT_CACHED_VALUES(0);
-            ASSERT_WITHIN_STACK_BOUNDS_IGNORING_CACHE(__FILE__, __LINE__);
-            _PyStackRef owner;
-            _PyStackRef attr;
-            _PyStackRef o;
-            oparg = CURRENT_OPARG();
-            owner = stack_pointer[-1];
-            uint16_t index = (uint16_t)CURRENT_OPERAND0_16();
-            PyObject *owner_o = PyStackRef_AsPyObjectBorrow(owner);
-            int ok = _PyEval_LoadAttrSlotFast(owner_o, index, oparg, &attr);
-            if (!ok) {
-                UOP_STAT_INC(uopcode, miss);
-                SET_CURRENT_CACHED_VALUES(0);
-                JUMP_TO_JUMP_TARGET();
-            }
-            STAT_INC(LOAD_ATTR, hit);
-            o = owner;
-            _tos_cache1 = o;
-            _tos_cache0 = attr;
-            SET_CURRENT_CACHED_VALUES(2);
-            stack_pointer += -1;
-            ASSERT_WITHIN_STACK_BOUNDS(__FILE__, __LINE__);
-            ASSERT_WITHIN_STACK_BOUNDS_IGNORING_CACHE(__FILE__, __LINE__);
-            break;
-        }
-
         case _LOAD_ATTR_SLOT_r12: {
             CHECK_CURRENT_CACHED_VALUES(1);
             ASSERT_WITHIN_STACK_BOUNDS_IGNORING_CACHE(__FILE__, __LINE__);
@@ -13068,7 +13140,49 @@
             owner = _stack_item_0;
             uint16_t index = (uint16_t)CURRENT_OPERAND0_16();
             PyObject *owner_o = PyStackRef_AsPyObjectBorrow(owner);
-            int ok = _PyEval_LoadAttrSlotFast(owner_o, index, oparg, &attr);
+            int eff_oparg = oparg;
+            #ifdef TIER_ONE
+            if ((index >> 13) != 0 && !(oparg & 1)) {
+                uint8_t next_op = next_instr[0].op.code;
+                if (next_op == BINARY_OP_ADD_FLOAT ||
+                    next_op == BINARY_OP_SUBTRACT_FLOAT ||
+                    next_op == BINARY_OP_MULTIPLY_FLOAT ||
+                    next_op == BINARY_OP_ADD_INT ||
+                    next_op == BINARY_OP_SUBTRACT_INT ||
+                    next_op == BINARY_OP_MULTIPLY_INT ||
+                    next_op == BINARY_OP_EXTEND ||
+                    (next_op == LOAD_FAST_BORROW &&
+                     (next_instr[1].op.code == BINARY_OP_ADD_FLOAT ||
+                      next_instr[1].op.code == BINARY_OP_SUBTRACT_FLOAT ||
+                      next_instr[1].op.code == BINARY_OP_MULTIPLY_FLOAT ||
+                      next_instr[1].op.code == BINARY_OP_ADD_INT ||
+                      next_instr[1].op.code == BINARY_OP_SUBTRACT_INT ||
+                      next_instr[1].op.code == BINARY_OP_MULTIPLY_INT ||
+                      (next_instr[1].op.code == LOAD_ATTR_SLOT &&
+                       (next_instr[11].op.code == BINARY_OP_ADD_FLOAT ||
+                        next_instr[11].op.code == BINARY_OP_SUBTRACT_FLOAT ||
+                        next_instr[11].op.code == BINARY_OP_MULTIPLY_FLOAT ||
+                        next_instr[11].op.code == BINARY_OP_ADD_INT ||
+                        next_instr[11].op.code == BINARY_OP_SUBTRACT_INT ||
+                        next_instr[11].op.code == BINARY_OP_MULTIPLY_INT ||
+                        next_instr[11].op.code == BINARY_OP_EXTEND ||
+                        (next_instr[11].op.code == LOAD_FAST_BORROW &&
+                         next_instr[12].op.code == BINARY_OP_MULTIPLY_FLOAT &&
+                         (next_instr[18].op.code == BINARY_OP_ADD_FLOAT ||
+                          next_instr[18].op.code == BINARY_OP_SUBTRACT_FLOAT)))))) ||
+                    (next_op == LOAD_CONST &&
+                     (next_instr[1].op.code == BINARY_OP_ADD_FLOAT ||
+                      next_instr[1].op.code == BINARY_OP_SUBTRACT_FLOAT ||
+                      next_instr[1].op.code == BINARY_OP_MULTIPLY_FLOAT ||
+                      next_instr[1].op.code == BINARY_OP_ADD_INT ||
+                      next_instr[1].op.code == BINARY_OP_SUBTRACT_INT ||
+                      next_instr[1].op.code == BINARY_OP_MULTIPLY_INT)))
+                {
+                    eff_oparg = 254;
+                }
+            }
+            #endif
+            int ok = _PyEval_LoadAttrSlotFast(owner_o, index, eff_oparg, &attr);
             if (!ok) {
                 UOP_STAT_INC(uopcode, miss);
                 _tos_cache0 = owner;
@@ -13079,37 +13193,8 @@
             o = owner;
             _tos_cache1 = o;
             _tos_cache0 = attr;
+            _tos_cache2 = PyStackRef_ZERO_BITS;
             SET_CURRENT_CACHED_VALUES(2);
-            ASSERT_WITHIN_STACK_BOUNDS_IGNORING_CACHE(__FILE__, __LINE__);
-            break;
-        }
-
-        case _LOAD_ATTR_SLOT_r23: {
-            CHECK_CURRENT_CACHED_VALUES(2);
-            ASSERT_WITHIN_STACK_BOUNDS_IGNORING_CACHE(__FILE__, __LINE__);
-            _PyStackRef owner;
-            _PyStackRef attr;
-            _PyStackRef o;
-            _PyStackRef _stack_item_0 = _tos_cache0;
-            _PyStackRef _stack_item_1 = _tos_cache1;
-            oparg = CURRENT_OPARG();
-            owner = _stack_item_1;
-            uint16_t index = (uint16_t)CURRENT_OPERAND0_16();
-            PyObject *owner_o = PyStackRef_AsPyObjectBorrow(owner);
-            int ok = _PyEval_LoadAttrSlotFast(owner_o, index, oparg, &attr);
-            if (!ok) {
-                UOP_STAT_INC(uopcode, miss);
-                _tos_cache1 = owner;
-                _tos_cache0 = _stack_item_0;
-                SET_CURRENT_CACHED_VALUES(2);
-                JUMP_TO_JUMP_TARGET();
-            }
-            STAT_INC(LOAD_ATTR, hit);
-            o = owner;
-            _tos_cache2 = o;
-            _tos_cache1 = attr;
-            _tos_cache0 = _stack_item_0;
-            SET_CURRENT_CACHED_VALUES(3);
             ASSERT_WITHIN_STACK_BOUNDS_IGNORING_CACHE(__FILE__, __LINE__);
             break;
         }
@@ -14043,33 +14128,44 @@
             uint16_t index = (uint16_t)CURRENT_OPERAND0_16();
             PyObject *owner_o = PyStackRef_AsPyObjectBorrow(owner);
             PyObject *val_o = PyStackRef_AsPyObjectBorrow(value);
-            uint16_t strict_tag = index >> 13;
-            if (strict_tag != 0) {
-                if ((strict_tag == 1 && (!PyLong_CheckExact(val_o) || PyBool_Check(val_o))) ||
-                         (strict_tag == 2 && !PyFloat_CheckExact(val_o)) ||
-                         (strict_tag == 3 && !PyUnicode_CheckExact(val_o)) ||
-                         (strict_tag == 4 && !PyBool_Check(val_o))) {
-                    UOP_STAT_INC(uopcode, miss);
-                    _tos_cache1 = owner;
-                    _tos_cache0 = value;
-                    SET_CURRENT_CACHED_VALUES(2);
-                    JUMP_TO_JUMP_TARGET();
-                }
-            }
             char *addr = (char *)owner_o + (index & 0x1FFF);
             PyObject *old_value = *(PyObject **)addr;
             if (old_value == val_o) {
                 STAT_INC(STORE_ATTR, hit);
                 o = owner;
-                stack_pointer[0] = o;
-                stack_pointer += 1;
-                ASSERT_WITHIN_STACK_BOUNDS(__FILE__, __LINE__);
-                _PyFrame_SetStackPointer(frame, stack_pointer);
-                _PyFrame_StackPointerValidate(frame);
-                PyStackRef_CLOSE(value);
-                _PyFrame_StackPointerInvalidate(frame);
+                if (PyStackRef_RefcountOnObject(value)) {
+                    if (PyFloat_CheckExact(val_o)) {
+                        PyStackRef_CLOSE_SPECIALIZED(value, _PyFloat_ExactDealloc_Fast);
+                    }
+                    else {
+                        stack_pointer[0] = o;
+                        stack_pointer += 1;
+                        ASSERT_WITHIN_STACK_BOUNDS(__FILE__, __LINE__);
+                        _PyFrame_SetStackPointer(frame, stack_pointer);
+                        _PyFrame_StackPointerValidate(frame);
+                        PyStackRef_CLOSE(value);
+                        _PyFrame_StackPointerInvalidate(frame);
+                        stack_pointer += -1;
+                    }
+                }
             }
             else {
+                uint16_t strict_tag = index >> 13;
+                if (strict_tag != 0) {
+                    if ((strict_tag == 1 && (!PyLong_CheckExact(val_o) || PyBool_Check(val_o))) ||
+                             (strict_tag == 2 && !PyFloat_CheckExact(val_o)) ||
+                             (strict_tag == 3 && !PyUnicode_CheckExact(val_o)) ||
+                             (strict_tag == 4 && !PyBool_Check(val_o)) ||
+                             (strict_tag == 5 && val_o != Py_None && (!PyLong_CheckExact(val_o) || PyBool_Check(val_o))) ||
+                             (strict_tag == 6 && val_o != Py_None && !PyFloat_CheckExact(val_o)) ||
+                             (strict_tag == 7 && val_o != Py_None && !PyUnicode_CheckExact(val_o))) {
+                        UOP_STAT_INC(uopcode, miss);
+                        _tos_cache1 = owner;
+                        _tos_cache0 = value;
+                        SET_CURRENT_CACHED_VALUES(2);
+                        JUMP_TO_JUMP_TARGET();
+                    }
+                }
                 if (IS_UNSHARED_LOCAL_OBJECT(owner_o)) {
                     STAT_INC(STORE_ATTR, hit);
                     *(PyObject **)addr = PyStackRef_AsPyObjectSteal(value);
@@ -14118,14 +14214,11 @@
                     }
                     stack_pointer += -1;
                 }
-                stack_pointer += 1;
             }
             _tos_cache0 = o;
             _tos_cache1 = PyStackRef_ZERO_BITS;
             _tos_cache2 = PyStackRef_ZERO_BITS;
             SET_CURRENT_CACHED_VALUES(1);
-            stack_pointer += -1;
-            ASSERT_WITHIN_STACK_BOUNDS(__FILE__, __LINE__);
             ASSERT_WITHIN_STACK_BOUNDS_IGNORING_CACHE(__FILE__, __LINE__);
             break;
         }
@@ -16820,7 +16913,7 @@
                 JUMP_TO_JUMP_TARGET();
             }
             if (oparg) {
-                if (_PyRangeIter_StepLocal(r, frame, oparg) < 0) {
+                if (_PyRangeIter_StepLocal(r, frame, oparg, CURRENT_OPERAND0_64()) < 0) {
                     UOP_STAT_INC(uopcode, miss);
                     SET_CURRENT_CACHED_VALUES(0);
                     JUMP_TO_JUMP_TARGET();
@@ -16851,7 +16944,7 @@
                 JUMP_TO_JUMP_TARGET();
             }
             if (oparg) {
-                if (_PyRangeIter_StepLocal(r, frame, oparg) < 0) {
+                if (_PyRangeIter_StepLocal(r, frame, oparg, CURRENT_OPERAND0_64()) < 0) {
                     UOP_STAT_INC(uopcode, miss);
                     _tos_cache0 = _stack_item_0;
                     SET_CURRENT_CACHED_VALUES(1);
@@ -16885,7 +16978,7 @@
                 JUMP_TO_JUMP_TARGET();
             }
             if (oparg) {
-                if (_PyRangeIter_StepLocal(r, frame, oparg) < 0) {
+                if (_PyRangeIter_StepLocal(r, frame, oparg, CURRENT_OPERAND0_64()) < 0) {
                     UOP_STAT_INC(uopcode, miss);
                     _tos_cache1 = _stack_item_1;
                     _tos_cache0 = iter;
@@ -16920,7 +17013,7 @@
                 JUMP_TO_JUMP_TARGET();
             }
             if (oparg) {
-                if (_PyRangeIter_StepLocal(r, frame, oparg) < 0) {
+                if (_PyRangeIter_StepLocal(r, frame, oparg, CURRENT_OPERAND0_64()) < 0) {
                     UOP_STAT_INC(uopcode, miss);
                     _tos_cache2 = _stack_item_2;
                     _tos_cache1 = iter;
@@ -18444,18 +18537,33 @@
             _PyInterpreterFrame *temp = PyStackRef_Unwrap(new_frame);
             _PyFrame_SetStackPointer(frame, stack_pointer);
             _PyFrame_StackPointerValidate(frame);
-            assert(temp->previous == frame || temp->previous->previous == frame);
-            CALL_STAT_INC(inlined_py_calls);
-            frame = tstate->current_frame = temp;
-            tstate->py_recursion_remaining--;
+            int fast_inlined = 0;
+            #ifdef TIER_ONE
+            if (temp == frame) {
+                _PyFrame_SetStackPointer(frame, _PyFrame_GetStackPointer(frame) + 1);
+                frame->instr_ptr = next_instr;
+                fast_inlined = 1;
+            }
+            #endif
+            if (!fast_inlined) {
+                assert(temp->previous == frame || temp->previous->previous == frame);
+                CALL_STAT_INC(inlined_py_calls);
+                frame = tstate->current_frame = temp;
+                tstate->py_recursion_remaining--;
+            }
             stack_pointer = _PyFrame_GetStackPointer(frame);
             _PyFrame_StackPointerInvalidate(frame);
             LOAD_IP(0);
             #ifdef Py_DEBUG
-            assert(frame->previous->stackpointer_valid == 1);
+            assert(fast_inlined || frame->previous->stackpointer_valid == 1);
             #endif
-            DTRACE_FUNCTION_ENTRY();
-            LLTRACE_RESUME_FRAME();
+            if (!fast_inlined) {
+                DTRACE_FUNCTION_ENTRY();
+                LLTRACE_RESUME_FRAME();
+            }
+            _tos_cache0 = PyStackRef_ZERO_BITS;
+            _tos_cache1 = PyStackRef_ZERO_BITS;
+            _tos_cache2 = PyStackRef_ZERO_BITS;
             SET_CURRENT_CACHED_VALUES(0);
             ASSERT_WITHIN_STACK_BOUNDS_IGNORING_CACHE(__FILE__, __LINE__);
             break;
@@ -19143,12 +19251,21 @@
                 JUMP_TO_JUMP_TARGET();
             }
             STAT_INC(CALL, hit);
+            #ifdef TIER_ONE
+            _PyFrame_SetStackPointer(frame, stack_pointer);
+            _PyFrame_StackPointerValidate(frame);
+            PyObject *self_o = _PyEval_AllocOrReuseStruct(
+                frame, next_instr, tp, init_func, oparg,
+                _PyEval_IsJitTracing());
+            _PyFrame_StackPointerInvalidate(frame);
+            #else
             _PyFrame_SetStackPointer(frame, stack_pointer);
             _PyFrame_StackPointerValidate(frame);
             PyObject *self_o = (tp->tp_dictoffset == 0 && (tp->tp_flags & Py_TPFLAGS_IMMUTABLETYPE))
             ? _PyType_AllocNoTrack(tp, 0)
         : PyType_GenericAlloc(tp, 0);
             _PyFrame_StackPointerInvalidate(frame);
+            #endif
             if (self_o == NULL) {
                 SET_CURRENT_CACHED_VALUES(0);
                 JUMP_TO_ERROR();
@@ -19181,34 +19298,42 @@
             args = &stack_pointer[-oparg];
             self = stack_pointer[-1 - oparg];
             init = stack_pointer[-2 - oparg];
-            _PyFrame_SetStackPointer(frame, stack_pointer);
-            _PyFrame_StackPointerValidate(frame);
-            _PyInterpreterFrame *shim = _PyFrame_PushTrampolineUnchecked(
-                tstate, (PyCodeObject *)&_Py_InitCleanup, 1, frame);
-            _PyFrame_StackPointerInvalidate(frame);
-            assert(_PyFrame_GetBytecode(shim)[0].op.code == EXIT_INIT_CHECK);
-            assert(_PyFrame_GetBytecode(shim)[1].op.code == RETURN_VALUE);
-            shim->localsplus[0] = PyStackRef_DUP(self);
-            PyFunctionObject *init_func = (PyFunctionObject *)PyStackRef_AsPyObjectBorrow(init);
-            PyCodeObject *code = (PyCodeObject *)init_func->func_code;
-            _PyInterpreterFrame *temp;
-            if (__builtin_expect(
-                                 code->co_argcount == oparg + 1 &&
-                                 (code->co_flags & (CO_VARKEYWORDS | CO_VARARGS)) == 0 &&
-                                 code->co_kwonlyargcount == 0, 1))
-            {
-                temp = _PyFrame_PushUnchecked(tstate, init, oparg + 1, shim);
-                temp->localsplus[0] = self;
-                for (int i = 0; i < oparg; i++) {
-                    temp->localsplus[i + 1] = args[i];
-                }
+            _PyInterpreterFrame *temp = NULL;
+            _PyInterpreterFrame *shim = NULL;
+            #ifdef TIER_ONE
+            if (_PyEval_TryFastStructInit(init, self, args, oparg, _PyEval_IsJitTracing())) {
+                temp = frame;
             }
-            else {
-                assert(stack_pointer == _PyFrame_GetStackPointer(frame));
+            #endif
+            if (temp == NULL) {
+                _PyFrame_SetStackPointer(frame, stack_pointer);
                 _PyFrame_StackPointerValidate(frame);
-                temp = _PyEvalFramePushAndInit(
-                    tstate, init, NULL, args-1, oparg+1, NULL, shim);
+                shim = _PyFrame_PushTrampolineUnchecked(
+                    tstate, (PyCodeObject *)&_Py_InitCleanup, 1, frame);
                 _PyFrame_StackPointerInvalidate(frame);
+                assert(_PyFrame_GetBytecode(shim)[0].op.code == EXIT_INIT_CHECK);
+                assert(_PyFrame_GetBytecode(shim)[1].op.code == RETURN_VALUE);
+                shim->localsplus[0] = PyStackRef_DUP(self);
+                PyFunctionObject *init_func = (PyFunctionObject *)PyStackRef_AsPyObjectBorrow(init);
+                PyCodeObject *code = (PyCodeObject *)init_func->func_code;
+                if (__builtin_expect(
+                                     code->co_argcount == oparg + 1 &&
+                                     (code->co_flags & (CO_VARKEYWORDS | CO_VARARGS)) == 0 &&
+                                     code->co_kwonlyargcount == 0, 1))
+                {
+                    temp = _PyFrame_PushUnchecked(tstate, init, oparg + 1, shim);
+                    temp->localsplus[0] = self;
+                    for (int i = 0; i < oparg; i++) {
+                        temp->localsplus[i + 1] = args[i];
+                    }
+                }
+                else {
+                    assert(stack_pointer == _PyFrame_GetStackPointer(frame));
+                    _PyFrame_StackPointerValidate(frame);
+                    temp = _PyEvalFramePushAndInit(
+                        tstate, init, NULL, args-1, oparg+1, NULL, shim);
+                    _PyFrame_StackPointerInvalidate(frame);
+                }
             }
             stack_pointer += -2 - oparg;
             ASSERT_WITHIN_STACK_BOUNDS(__FILE__, __LINE__);
@@ -19220,8 +19345,10 @@
                 SET_CURRENT_CACHED_VALUES(0);
                 JUMP_TO_ERROR();
             }
-            frame->return_offset = 1 + INLINE_CACHE_ENTRIES_CALL;
-            tstate->py_recursion_remaining--;
+            if (temp != frame) {
+                frame->return_offset = 1 + INLINE_CACHE_ENTRIES_CALL;
+                tstate->py_recursion_remaining--;
+            }
             init_frame = PyStackRef_Wrap(temp);
             _tos_cache0 = init_frame;
             _tos_cache1 = PyStackRef_ZERO_BITS;

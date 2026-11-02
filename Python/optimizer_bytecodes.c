@@ -358,10 +358,11 @@ dummy_func(void) {
 
     op(_STORE_ATTR_SLOT, (index/1, value, owner -- o)) {
         uint16_t strict_tag = index >> 13;
-        if ((strict_tag == 1 && sym_matches_type(value, &PyLong_Type)) ||
-            (strict_tag == 2 && sym_matches_type(value, &PyFloat_Type)) ||
-            (strict_tag == 3 && sym_matches_type(value, &PyUnicode_Type)) ||
-            (strict_tag == 4 && sym_matches_type(value, &PyBool_Type)))
+        if (((strict_tag == 1 || strict_tag == 5) && sym_matches_type(value, &PyLong_Type)) ||
+            ((strict_tag == 2 || strict_tag == 6) && sym_matches_type(value, &PyFloat_Type)) ||
+            ((strict_tag == 3 || strict_tag == 7) && sym_matches_type(value, &PyUnicode_Type)) ||
+            (strict_tag == 4 && sym_matches_type(value, &PyBool_Type)) ||
+            (strict_tag >= 5 && sym_get_const(ctx, value) == Py_None))
         {
             REPLACE_OP(this_instr, _STORE_ATTR_SLOT, 255, index & 0x1FFF);
         }

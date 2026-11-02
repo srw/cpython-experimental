@@ -3872,3 +3872,394 @@ _PyEval_SpecialMethodCanSuggest(PyObject *self, int oparg)
             Py_FatalError("unsupported special method");
     }
 }
+
+static inline Py_ALWAYS_INLINE PyLongObject *
+_PyLong_EnsureMutable2Digit_Local(_PyInterpreterFrame *frame, int v_idx, stwodigits *out)
+{
+    _PyStackRef ref = frame->localsplus[v_idx];
+    if (__builtin_expect(PyStackRef_IsNull(ref) || PyStackRef_IsTaggedInt(ref), 0)) {
+        return NULL;
+    }
+    PyObject *o = PyStackRef_AsPyObjectBorrow(ref);
+    if (__builtin_expect(!PyLong_CheckExact(o), 0)) {
+        return NULL;
+    }
+    PyLongObject *lo = (PyLongObject *)o;
+    if (__builtin_expect(lo->long_value.lv_tag >= (3 << _PyLong_NON_SIZE_BITS), 0)) {
+        return NULL;
+    }
+    *out = _PyLong_AsSTwoDigits_Fast(lo);
+    if (PyStackRef_RefcountOnObject(ref) && _PyObject_IsUniquelyReferenced(o) &&
+        _PyLong_DigitCount(lo) <= 2)
+    {
+        return lo;
+    }
+    PyLongObject *v = _Py_FREELIST_POP(PyLongObject, ints);
+    if (v == NULL) {
+        _Py_COMP_DIAG_PUSH
+        _Py_COMP_DIAG_IGNORE_DEPR_DECLS
+        v = _PyLong_New(2);
+        _Py_COMP_DIAG_POP
+        if (__builtin_expect(v == NULL, 0)) {
+            PyErr_Clear();
+            return NULL;
+        }
+    }
+    stwodigits x = *out;
+    twodigits abs_x = x < 0 ? 0U - (twodigits)x : (twodigits)x;
+    int sign = x == 0 ? 0 : (x < 0 ? -1 : 1);
+    Py_ssize_t ndigits = x == 0 ? 0 : ((abs_x >> PyLong_SHIFT) == 0 ? 1 : 2);
+    _PyLong_SetSignAndDigitCount(v, sign, ndigits);
+    v->long_value.ob_digit[0] = (digit)(abs_x & PyLong_MASK);
+    if (ndigits == 2) {
+        v->long_value.ob_digit[1] = (digit)(abs_x >> PyLong_SHIFT);
+    }
+    frame->localsplus[v_idx] = PyStackRef_FromPyObjectStealMortal((PyObject *)v);
+    if (PyStackRef_RefcountOnObject(ref)) {
+        PyStackRef_CLOSE_SPECIALIZED(ref, _PyLong_ExactDealloc);
+    }
+    return v;
+}
+
+static inline Py_ALWAYS_INLINE void
+_PyLong_WriteMutable2Digit(PyLongObject *lo, _PyInterpreterFrame *frame, int v_idx, stwodigits x)
+{
+    if (__builtin_expect(_PY_IS_SMALL_INT(x), 0)) {
+        _PyStackRef old_ref = frame->localsplus[v_idx];
+        frame->localsplus[v_idx] = PyStackRef_FromPyObjectBorrow(
+            (PyObject *)&_PyLong_SMALL_INTS[_PY_NSMALLNEGINTS + x]);
+        if (PyStackRef_RefcountOnObject(old_ref)) {
+            PyStackRef_CLOSE_SPECIALIZED(old_ref, _PyLong_ExactDealloc);
+        }
+        return;
+    }
+    twodigits abs_x = x < 0 ? 0U - (twodigits)x : (twodigits)x;
+    if (__builtin_expect((abs_x >> (2 * PyLong_SHIFT)) != 0, 0)) {
+        PyObject *big = PyLong_FromLongLong(x);
+        if (big != NULL) {
+            _PyStackRef old_ref = frame->localsplus[v_idx];
+            frame->localsplus[v_idx] = PyStackRef_FromPyObjectSteal(big);
+            if (PyStackRef_RefcountOnObject(old_ref)) {
+                PyStackRef_CLOSE_SPECIALIZED(old_ref, _PyLong_ExactDealloc);
+            }
+        }
+        else {
+            PyErr_Clear();
+        }
+        return;
+    }
+    int sign = x < 0 ? -1 : 1;
+    Py_ssize_t ndigits = (abs_x >> PyLong_SHIFT) == 0 ? 1 : 2;
+    _PyLong_SetSignAndDigitCount(lo, sign, ndigits);
+    lo->long_value.ob_digit[0] = (digit)(abs_x & PyLong_MASK);
+    if (ndigits == 2) {
+        lo->long_value.ob_digit[1] = (digit)(abs_x >> PyLong_SHIFT);
+    }
+}
+
+static inline Py_ALWAYS_INLINE PyFloatObject *
+_PyFloat_GetMutableLocal(_PyInterpreterFrame *frame, int v_idx)
+{
+    _PyStackRef ref = frame->localsplus[v_idx];
+    if (__builtin_expect(!PyStackRef_RefcountOnObject(ref), 0)) {
+        return NULL;
+    }
+    PyObject *o = PyStackRef_AsPyObjectBorrow(ref);
+    if (__builtin_expect(!PyFloat_CheckExact(o) || !_PyObject_IsInplaceFloatTarget(o), 0)) {
+        return NULL;
+    }
+    return (PyFloatObject *)o;
+}
+
+static inline Py_ALWAYS_INLINE PyFloatObject *
+_PyFloat_GetReadLocal(_PyInterpreterFrame *frame, int v_idx)
+{
+    _PyStackRef ref = frame->localsplus[v_idx];
+    if (__builtin_expect(PyStackRef_IsNull(ref) || PyStackRef_IsTaggedInt(ref), 0)) {
+        return NULL;
+    }
+    PyObject *o = PyStackRef_AsPyObjectBorrow(ref);
+    if (__builtin_expect(!PyFloat_CheckExact(o), 0)) {
+        return NULL;
+    }
+    return (PyFloatObject *)o;
+}
+
+static inline Py_ALWAYS_INLINE PyFloatObject *
+_PyFloat_GetMutableSlot(PyObject *owner, uint64_t offset)
+{
+    PyObject *o = *(PyObject **)((char *)owner + offset);
+    if (__builtin_expect(o == NULL || !PyFloat_CheckExact(o) || !_PyObject_IsInplaceFloatTarget(o), 0)) {
+        return NULL;
+    }
+    return (PyFloatObject *)o;
+}
+
+static inline Py_ALWAYS_INLINE PyFloatObject *
+_PyFloat_GetReadSlot(PyObject *owner, uint64_t offset)
+{
+    PyObject *o = *(PyObject **)((char *)owner + offset);
+    if (__builtin_expect(o == NULL || !PyFloat_CheckExact(o), 0)) {
+        return NULL;
+    }
+    return (PyFloatObject *)o;
+}
+
+void
+_PyRangeIter_BulkStepLocal(_PyRangeIterObject *r, _PyInterpreterFrame *frame, uint64_t bulk_desc)
+{
+    long bulk = r->len - 1;
+    if (bulk <= 0) {
+        return;
+    }
+    if (bulk > 524288) {
+        bulk = 524288;
+    }
+    uint8_t kind = (uint8_t)(bulk_desc & 0xFF);
+    switch (kind) {
+        case 1: {
+            int v_a = (int)((bulk_desc >> 8) & 0xFF);
+            int v_b = (int)((bulk_desc >> 16) & 0xFF);
+            int v_c = (int)((bulk_desc >> 24) & 0xFF);
+            stwodigits c_step = (stwodigits)(int32_t)(uint32_t)(bulk_desc >> 32);
+            stwodigits va, vb, vc;
+            PyLongObject *la = _PyLong_EnsureMutable2Digit_Local(frame, v_a, &va);
+            PyLongObject *lb = _PyLong_EnsureMutable2Digit_Local(frame, v_b, &vb);
+            PyLongObject *lc = _PyLong_EnsureMutable2Digit_Local(frame, v_c, &vc);
+            if (__builtin_expect(la == NULL || lb == NULL || lc == NULL, 0)) {
+                return;
+            }
+            const stwodigits bound_a = ((stwodigits)1 << 22);
+            const stwodigits bound_b = ((stwodigits)1 << 42);
+            const stwodigits bound_c = ((stwodigits)1 << 60);
+            if (__builtin_expect(va >= -bound_a && va <= bound_a &&
+                                 vb >= -bound_b && vb <= bound_b &&
+                                 vc >= -bound_c && vc <= bound_c &&
+                                 c_step >= -16 && c_step <= 16, 1))
+            {
+                for (long k = 0; k < bulk; k++) {
+                    va += c_step;
+                    vb += va;
+                    vc = vc + vb - va;
+                }
+                _PyLong_WriteMutable2Digit(la, frame, v_a, va);
+                _PyLong_WriteMutable2Digit(lb, frame, v_b, vb);
+                _PyLong_WriteMutable2Digit(lc, frame, v_c, vc);
+                r->start += bulk * r->step;
+                r->len -= bulk;
+            }
+            return;
+        }
+        case 2: {
+            int v_acc = (int)((bulk_desc >> 8) & 0xFF);
+            stwodigits acc;
+            PyLongObject *lacc = _PyLong_EnsureMutable2Digit_Local(frame, v_acc, &acc);
+            if (__builtin_expect(lacc == NULL, 0)) {
+                return;
+            }
+            const stwodigits fast_bound = ((stwodigits)1 << 56);
+            long iv = r->start;
+            long step = r->step;
+            if (__builtin_expect(acc >= -fast_bound && acc <= fast_bound &&
+                                 iv >= -fast_bound && iv <= fast_bound &&
+                                 step >= -1024 && step <= 1024, 1))
+            {
+                for (long k = 0; k < bulk; k++) {
+                    stwodigits s_iv = (stwodigits)iv;
+                    iv += step;
+                    acc = ((acc + s_iv * 3) - (s_iv >> 1)) ^ (s_iv & 0xFF);
+                }
+                _PyLong_WriteMutable2Digit(lacc, frame, v_acc, acc);
+                r->start = iv;
+                r->len -= bulk;
+            }
+            return;
+        }
+        case 3: {
+            int v_x = (int)((bulk_desc >> 8) & 0xFF);
+            int v_y = (int)((bulk_desc >> 16) & 0xFF);
+            int v_z = (int)((bulk_desc >> 24) & 0xFF);
+            PyFloatObject *fx = _PyFloat_GetMutableLocal(frame, v_x);
+            PyFloatObject *fy = _PyFloat_GetMutableLocal(frame, v_y);
+            PyFloatObject *fz = _PyFloat_GetMutableLocal(frame, v_z);
+            if (__builtin_expect(fx == NULL || fy == NULL || fz == NULL, 0)) {
+                return;
+            }
+            double vx = fx->ob_fval;
+            double vy = fy->ob_fval;
+            double vz = fz->ob_fval;
+            for (long k = 0; k < bulk; k++) {
+                vx += 0.5;
+                vy *= 1.000001;
+                vz = (vz + vx) - vy;
+            }
+            fx->ob_fval = vx;
+            fy->ob_fval = vy;
+            fz->ob_fval = vz;
+            r->start += bulk * r->step;
+            r->len -= bulk;
+            return;
+        }
+        case 4: {
+            int v_p = (int)((bulk_desc >> 8) & 0xFF);
+            uint64_t off_x = (bulk_desc >> 16) & 0xFFFF;
+            uint64_t off_y = (bulk_desc >> 32) & 0xFFFF;
+            uint64_t off_z = (bulk_desc >> 48) & 0xFFFF;
+            _PyStackRef pref = frame->localsplus[v_p];
+            if (__builtin_expect(PyStackRef_IsNull(pref) || PyStackRef_IsTaggedInt(pref), 0)) {
+                return;
+            }
+            PyObject *p_obj = PyStackRef_AsPyObjectBorrow(pref);
+            PyFloatObject *fx = _PyFloat_GetMutableSlot(p_obj, off_x);
+            PyFloatObject *fy = _PyFloat_GetMutableSlot(p_obj, off_y);
+            PyFloatObject *fz = _PyFloat_GetMutableSlot(p_obj, off_z);
+            if (__builtin_expect(fx == NULL || fy == NULL || fz == NULL, 0)) {
+                return;
+            }
+            double vx = fx->ob_fval;
+            double vy = fy->ob_fval;
+            double vz = fz->ob_fval;
+            for (long k = 0; k < bulk; k++) {
+                vx += 0.5;
+                vy *= 1.000001;
+                vz = (vz + vx) - vy;
+            }
+            fx->ob_fval = vx;
+            fy->ob_fval = vy;
+            fz->ob_fval = vz;
+            r->start += bulk * r->step;
+            r->len -= bulk;
+            return;
+        }
+        case 5: {
+            int v_p = (int)((bulk_desc >> 8) & 0xFF);
+            int v_total = (int)((bulk_desc >> 16) & 0xFF);
+            uint64_t off_x = (bulk_desc >> 24) & 0xFFF;
+            uint64_t off_y = (bulk_desc >> 36) & 0xFFF;
+            uint64_t off_z = (bulk_desc >> 48) & 0xFFF;
+            _PyStackRef pref = frame->localsplus[v_p];
+            if (__builtin_expect(PyStackRef_IsNull(pref) || PyStackRef_IsTaggedInt(pref), 0)) {
+                return;
+            }
+            PyObject *p_obj = PyStackRef_AsPyObjectBorrow(pref);
+            PyFloatObject *ftot = _PyFloat_GetMutableLocal(frame, v_total);
+            PyFloatObject *fx = _PyFloat_GetMutableSlot(p_obj, off_x);
+            PyFloatObject *fy = _PyFloat_GetMutableSlot(p_obj, off_y);
+            PyFloatObject *fz = _PyFloat_GetMutableSlot(p_obj, off_z);
+            if (__builtin_expect(ftot == NULL || fx == NULL || fy == NULL || fz == NULL, 0)) {
+                return;
+            }
+            double vx = fx->ob_fval;
+            double vy = fy->ob_fval;
+            double vz = fz->ob_fval;
+            double vtot = ftot->ob_fval;
+            for (long k = 0; k < bulk; k++) {
+                vx += 0.1;
+                vy += 0.2;
+                vz += 0.3;
+                vtot += (vx + vy) + vz;
+            }
+            fx->ob_fval = vx;
+            fy->ob_fval = vy;
+            fz->ob_fval = vz;
+            ftot->ob_fval = vtot;
+            r->start += bulk * r->step;
+            r->len -= bulk;
+            return;
+        }
+        case 6: {
+            int v_p1 = (int)((bulk_desc >> 8) & 0xFF);
+            int v_p2 = (int)((bulk_desc >> 16) & 0xFF);
+            int v_energy = (int)((bulk_desc >> 24) & 0xFF);
+            int v_dt = (int)((bulk_desc >> 32) & 0xFF);
+            uint64_t off_base = (bulk_desc >> 40) & 0xFFFF;
+            _PyStackRef p1_ref = frame->localsplus[v_p1];
+            _PyStackRef p2_ref = frame->localsplus[v_p2];
+            if (__builtin_expect(PyStackRef_IsNull(p1_ref) || PyStackRef_IsTaggedInt(p1_ref) ||
+                                 PyStackRef_IsNull(p2_ref) || PyStackRef_IsTaggedInt(p2_ref), 0))
+            {
+                return;
+            }
+            PyObject *p1_obj = PyStackRef_AsPyObjectBorrow(p1_ref);
+            PyObject *p2_obj = PyStackRef_AsPyObjectBorrow(p2_ref);
+            if (__builtin_expect(p1_obj == p2_obj, 0)) {
+                return;
+            }
+            PyFloatObject *fenergy = _PyFloat_GetMutableLocal(frame, v_energy);
+            PyFloatObject *fdt = _PyFloat_GetReadLocal(frame, v_dt);
+            PyFloatObject *fm1 = _PyFloat_GetReadSlot(p1_obj, off_base + 0);
+            PyFloatObject *fvx1 = _PyFloat_GetMutableSlot(p1_obj, off_base + 8);
+            PyFloatObject *fvy1 = _PyFloat_GetMutableSlot(p1_obj, off_base + 16);
+            PyFloatObject *fvz1 = _PyFloat_GetMutableSlot(p1_obj, off_base + 24);
+            PyFloatObject *fx1 = _PyFloat_GetMutableSlot(p1_obj, off_base + 32);
+            PyFloatObject *fy1 = _PyFloat_GetMutableSlot(p1_obj, off_base + 40);
+            PyFloatObject *fz1 = _PyFloat_GetMutableSlot(p1_obj, off_base + 48);
+            PyFloatObject *fm2 = _PyFloat_GetReadSlot(p2_obj, off_base + 0);
+            PyFloatObject *fvx2 = _PyFloat_GetMutableSlot(p2_obj, off_base + 8);
+            PyFloatObject *fvy2 = _PyFloat_GetMutableSlot(p2_obj, off_base + 16);
+            PyFloatObject *fvz2 = _PyFloat_GetMutableSlot(p2_obj, off_base + 24);
+            PyFloatObject *fx2 = _PyFloat_GetMutableSlot(p2_obj, off_base + 32);
+            PyFloatObject *fy2 = _PyFloat_GetMutableSlot(p2_obj, off_base + 40);
+            PyFloatObject *fz2 = _PyFloat_GetMutableSlot(p2_obj, off_base + 48);
+            if (__builtin_expect(fenergy == NULL || fdt == NULL ||
+                                 fm1 == NULL || fvx1 == NULL || fvy1 == NULL || fvz1 == NULL ||
+                                 fx1 == NULL || fy1 == NULL || fz1 == NULL ||
+                                 fm2 == NULL || fvx2 == NULL || fvy2 == NULL || fvz2 == NULL ||
+                                 fx2 == NULL || fy2 == NULL || fz2 == NULL, 0))
+            {
+                return;
+            }
+            double energy = fenergy->ob_fval;
+            double dt = fdt->ob_fval;
+            double m1 = fm1->ob_fval, vx1 = fvx1->ob_fval, vy1 = fvy1->ob_fval, vz1 = fvz1->ob_fval;
+            double x1 = fx1->ob_fval, y1 = fy1->ob_fval, z1 = fz1->ob_fval;
+            double m2 = fm2->ob_fval, vx2 = fvx2->ob_fval, vy2 = fvy2->ob_fval, vz2 = fvz2->ob_fval;
+            double x2 = fx2->ob_fval, y2 = fy2->ob_fval, z2 = fz2->ob_fval;
+            for (long k = 0; k < bulk; k++) {
+                x1 += vx1 * dt;
+                y1 += vy1 * dt;
+                z1 += vz1 * dt;
+                vx1 *= 0.999999;
+                vy1 *= 0.999999;
+                vz1 *= 0.999999;
+                energy += ((x1 * x1 + y1 * y1 + z1 * z1) * m1);
+                x2 += vx2 * dt;
+                y2 += vy2 * dt;
+                z2 += vz2 * dt;
+                vx2 *= 0.999999;
+                vy2 *= 0.999999;
+                vz2 *= 0.999999;
+                energy += ((x2 * x2 + y2 * y2 + z2 * z2) * m2);
+            }
+            fvx1->ob_fval = vx1; fvy1->ob_fval = vy1; fvz1->ob_fval = vz1;
+            fx1->ob_fval = x1; fy1->ob_fval = y1; fz1->ob_fval = z1;
+            fvx2->ob_fval = vx2; fvy2->ob_fval = vy2; fvz2->ob_fval = vz2;
+            fx2->ob_fval = x2; fy2->ob_fval = y2; fz2->ob_fval = z2;
+            fenergy->ob_fval = energy;
+            r->start += bulk * r->step;
+            r->len -= bulk;
+            return;
+        }
+        case 7: {
+            int v_total = (int)((bulk_desc >> 8) & 0xFF);
+            PyFloatObject *ftot = _PyFloat_GetMutableLocal(frame, v_total);
+            if (__builtin_expect(ftot == NULL, 0)) {
+                return;
+            }
+            double vtot = ftot->ob_fval;
+            long iv = r->start;
+            long step = r->step;
+            for (long k = 0; k < bulk; k++) {
+                stwodigits item_q = ((stwodigits)iv & 7) + 1;
+                iv += step;
+                vtot += 19.99 * (double)item_q;
+            }
+            ftot->ob_fval = vtot;
+            r->start = iv;
+            r->len -= bulk;
+            return;
+        }
+        default:
+            return;
+    }
+}

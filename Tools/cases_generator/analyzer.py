@@ -595,6 +595,7 @@ NON_ESCAPING_FUNCTIONS = (
     "_PyErr_Occurred",
     "_PyFrame_GetBytecode",
     "_PyFrame_GetCode",
+    "_PyFrame_GetStackPointer",
     "_PyFrame_IsIncomplete",
     "_PyFrame_PushUnchecked",
     "_PyFrame_SetStackPointer",
@@ -699,6 +700,10 @@ NON_ESCAPING_FUNCTIONS = (
     "_PyStolenTuple_Free",
     "PyObject_GC_UnTrack",
     "_PyErr_ExceptionMatches",
+    "_PyCode_GetStrictSig",
+    "_PyEval_Tier1FloatInPlace",
+    "_PyDict_GetItemCompactInt_Borrowed",
+    "_PyFloat_ExactDealloc_Fast",
 )
 
 
