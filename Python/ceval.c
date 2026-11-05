@@ -1364,6 +1364,7 @@ _PyEval_EvalFrameDefault(PyThreadState *tstate, _PyInterpreterFrame *frame, int 
 
 
 early_exit:
+    _PyEval_FlushBinOpFreeInst();
     assert(_PyErr_Occurred(tstate));
     _Py_LeaveRecursiveCallPy(tstate);
     assert(frame->owner != FRAME_OWNED_BY_INTERPRETER);
@@ -4259,7 +4260,980 @@ _PyRangeIter_BulkStepLocal(_PyRangeIterObject *r, _PyInterpreterFrame *frame, ui
             r->len -= bulk;
             return;
         }
+        case 8: {
+            const _Py_CODEUNIT *for_instr = (const _Py_CODEUNIT *)(uintptr_t)(bulk_desc >> 8);
+            if (for_instr != NULL) {
+                _PyEval_BulkMathRangeLoop(_PyThreadState_GET(), r, frame, for_instr, for_instr->op.arg);
+            }
+            return;
+        }
         default:
             return;
+    }
+}
+
+static inline uint8_t
+bulk_base_op(const _Py_CODEUNIT *cu)
+{
+    return _PyOpcode_Deopt[FT_ATOMIC_LOAD_UINT8_RELAXED(cu->op.code)];
+}
+
+static inline int
+bulk_is_load_fast(const _Py_CODEUNIT *cu, int *out_var)
+{
+    uint8_t op = bulk_base_op(cu);
+    if (op == LOAD_FAST || op == LOAD_FAST_BORROW) {
+        *out_var = cu->op.arg;
+        return 1;
+    }
+    return 0;
+}
+
+static inline int
+bulk_is_load_fast_pair(const _Py_CODEUNIT *cu, int *out_v1, int *out_v2)
+{
+    uint8_t op = bulk_base_op(cu);
+    if (op == LOAD_FAST_LOAD_FAST || op == LOAD_FAST_BORROW_LOAD_FAST_BORROW) {
+        *out_v1 = (cu->op.arg >> 4) & 0xF;
+        *out_v2 = cu->op.arg & 0xF;
+        return 1;
+    }
+    return 0;
+}
+
+static inline void
+bulk_set_index_local(_PyInterpreterFrame *frame, int v_idx, long val)
+{
+    _PyStackRef new_ref = _PyLong_FromLong_RangeLocal(val);
+    if (!PyStackRef_IsNull(new_ref)) {
+        _PyStackRef old_ref = frame->localsplus[v_idx];
+        frame->localsplus[v_idx] = new_ref;
+        PyStackRef_XCLOSE(old_ref);
+    }
+}
+
+static int
+bulk_store_inst_slots(_PyInterpreterFrame *frame, int v_local, PyTypeObject *tp,
+                      const uint16_t *offsets, const double *vals, int n_slots,
+                      PyObject *forbid1, PyObject *forbid2)
+{
+    _PyStackRef cur_ref = frame->localsplus[v_local];
+    PyObject *cur_o = PyStackRef_IsNull(cur_ref) ? NULL : PyStackRef_AsPyObjectBorrow(cur_ref);
+    PyObject *target_o = NULL;
+    int allocated = 0;
+    if (cur_o != NULL &&
+        Py_TYPE(cur_o) == tp &&
+        PyStackRef_RefcountOnObject(cur_ref) &&
+        _PyObject_IsUniquelyReferenced(cur_o) &&
+        cur_o != forbid1 && cur_o != forbid2 &&
+        (tp->tp_weaklistoffset == 0 ||
+         *((PyObject **)((char *)cur_o + tp->tp_weaklistoffset)) == NULL))
+    {
+        target_o = cur_o;
+    }
+    else {
+        target_o = (tp->tp_dictoffset == 0 && (tp->tp_flags & Py_TPFLAGS_IMMUTABLETYPE))
+                   ? _PyType_AllocNoTrack(tp, 0)
+                   : PyType_GenericAlloc(tp, 0);
+        if (__builtin_expect(target_o == NULL, 0)) {
+            PyErr_Clear();
+            return 0;
+        }
+        allocated = 1;
+    }
+    for (int k = 0; k < n_slots; k++) {
+        PyObject **addr = (PyObject **)((char *)target_o + offsets[k]);
+        PyObject *old_f = *addr;
+        if (old_f != NULL && PyFloat_CheckExact(old_f) && _PyObject_IsUniquelyReferenced(old_f)) {
+            ((PyFloatObject *)old_f)->ob_fval = vals[k];
+        }
+        else {
+            PyObject *nf = _PyFloat_FromDouble_Fast(vals[k]);
+            if (__builtin_expect(nf == NULL, 0)) {
+                PyErr_Clear();
+                if (allocated) {
+                    Py_DECREF(target_o);
+                }
+                return 0;
+            }
+            *addr = nf;
+            Py_XDECREF(old_f);
+        }
+    }
+    if (allocated) {
+        frame->localsplus[v_local] = PyStackRef_FromPyObjectSteal(target_o);
+        PyStackRef_XCLOSE(cur_ref);
+    }
+    return 1;
+}
+
+static int
+bulk_check_range_global(const _Py_CODEUNIT *lg_cu, _PyInterpreterFrame *frame)
+{
+    if (bulk_base_op(lg_cu) != LOAD_GLOBAL || (lg_cu->op.arg & 1) != 1) {
+        return 0;
+    }
+    if (!PyDict_CheckExact(frame->f_globals) || !PyDict_CheckExact(frame->f_builtins)) {
+        return 0;
+    }
+    PyCodeObject *co = _PyFrame_GetCode(frame);
+    int name_idx = lg_cu->op.arg >> 1;
+    if (name_idx < 0 || name_idx >= PyTuple_GET_SIZE(co->co_names)) {
+        return 0;
+    }
+    PyObject *name = PyTuple_GET_ITEM(co->co_names, name_idx);
+    PyObject *obj = PyDict_GetItemWithError(frame->f_globals, name);
+    if (obj == NULL) {
+        if (PyErr_Occurred()) {
+            PyErr_Clear();
+            return 0;
+        }
+        obj = PyDict_GetItemWithError(frame->f_builtins, name);
+        if (obj == NULL) {
+            PyErr_Clear();
+            return 0;
+        }
+    }
+    return obj == (PyObject *)&PyRange_Type;
+}
+
+static int
+bulk_extract_1d_double_buffer(PyObject *o, int require_writable,
+                              char **out_buf, Py_ssize_t *out_stride, Py_ssize_t *out_len)
+{
+    if (o == NULL) {
+        return 0;
+    }
+    if (PyMemoryView_Check(o)) {
+        PyMemoryViewObject *mv = (PyMemoryViewObject *)o;
+        if ((mv->flags & (_Py_MEMORYVIEW_RELEASED | _Py_MEMORYVIEW_PIL)) != 0 ||
+            (require_writable && mv->view.readonly) ||
+            mv->view.ndim != 1 ||
+            mv->view.suboffsets != NULL ||
+            mv->view.itemsize != (Py_ssize_t)sizeof(double) ||
+            mv->view.format == NULL)
+        {
+            return 0;
+        }
+        const char *fmt = mv->view.format;
+        char f0 = (fmt[0] == '@' || fmt[0] == '=') ? fmt[1] : fmt[0];
+        char f1 = (fmt[0] == '@' || fmt[0] == '=') ? fmt[2] : fmt[1];
+        if (f0 != 'd' || f1 != '\0') {
+            return 0;
+        }
+        *out_buf = (char *)mv->view.buf;
+        *out_stride = mv->view.strides[0];
+        *out_len = mv->view.shape[0];
+        return 1;
+    }
+    PyTypeObject *tp = Py_TYPE(o);
+    if ((tp->tp_flags & Py_TPFLAGS_IMMUTABLETYPE) != 0 &&
+        tp->tp_basicsize == (Py_ssize_t)sizeof(_PyEvalArrayObjectLayout) &&
+        tp->tp_as_buffer != NULL &&
+        tp->tp_name[0] == 'a')
+    {
+        _PyEvalArrayObjectLayout *ao = (_PyEvalArrayObjectLayout *)o;
+        if (ao->ob_descr != NULL &&
+            ao->ob_descr->typecode[0] == 'd' &&
+            ao->ob_descr->typecode[1] == '\0' &&
+            ao->ob_descr->itemsize == (int)sizeof(double))
+        {
+            *out_buf = ao->ob_item;
+            *out_stride = (Py_ssize_t)sizeof(double);
+            *out_len = Py_SIZE(ao);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int
+bulk_match_1d_saxpy_inner(const _Py_CODEUNIT *inner_for, _PyInterpreterFrame *frame,
+                          int *out_vi, double *out_a,
+                          char **out_xbuf, Py_ssize_t *out_xstride, Py_ssize_t *out_xlen,
+                          char **out_ybuf, Py_ssize_t *out_ystride, Py_ssize_t *out_ylen)
+{
+    if (bulk_base_op(&inner_for[0]) != FOR_ITER || inner_for[0].op.arg != 33 ||
+        bulk_base_op(&inner_for[2]) != STORE_FAST)
+    {
+        return 0;
+    }
+    int v_i = inner_for[2].op.arg;
+    int v_a = -1, v_x = -1, v_y1 = -1, v_i2 = -1, v_y2 = -1, v_i3 = -1, v_i1 = -1;
+    if (!bulk_is_load_fast_pair(&inner_for[3], &v_a, &v_x) ||
+        !bulk_is_load_fast(&inner_for[4], &v_i1) || v_i1 != v_i ||
+        inner_for[5].op.code == BINARY_OP ||
+        bulk_base_op(&inner_for[5]) != BINARY_OP || inner_for[5].op.arg != NB_SUBSCR ||
+        bulk_base_op(&inner_for[11]) != BINARY_OP || inner_for[11].op.arg != NB_MULTIPLY ||
+        !bulk_is_load_fast_pair(&inner_for[17], &v_y1, &v_i2) || v_i2 != v_i ||
+        bulk_base_op(&inner_for[18]) != BINARY_OP || inner_for[18].op.arg != NB_SUBSCR ||
+        bulk_base_op(&inner_for[24]) != BINARY_OP || inner_for[24].op.arg != NB_ADD ||
+        !bulk_is_load_fast_pair(&inner_for[30], &v_y2, &v_i3) || v_y2 != v_y1 || v_i3 != v_i ||
+        bulk_base_op(&inner_for[31]) != STORE_SUBSCR ||
+        bulk_base_op(&inner_for[33]) != JUMP_BACKWARD || inner_for[33].op.arg != 35)
+    {
+        return 0;
+    }
+    if (v_i == v_a || v_i == v_x || v_i == v_y1) {
+        return 0;
+    }
+    _PyStackRef a_ref = frame->localsplus[v_a];
+    _PyStackRef x_ref = frame->localsplus[v_x];
+    _PyStackRef y_ref = frame->localsplus[v_y1];
+    if (PyStackRef_IsNull(a_ref) || PyStackRef_IsNull(x_ref) || PyStackRef_IsNull(y_ref)) {
+        return 0;
+    }
+    PyObject *a_o = PyStackRef_AsPyObjectBorrow(a_ref);
+    if (PyFloat_CheckExact(a_o)) {
+        *out_a = PyFloat_AS_DOUBLE(a_o);
+    }
+    else if (PyLong_CheckExact(a_o) && _PyLong_IsCompact((PyLongObject *)a_o)) {
+        *out_a = (double)_PyLong_CompactValue((PyLongObject *)a_o);
+    }
+    else {
+        return 0;
+    }
+    PyObject *x_o = PyStackRef_AsPyObjectBorrow(x_ref);
+    PyObject *y_o = PyStackRef_AsPyObjectBorrow(y_ref);
+    if (!bulk_extract_1d_double_buffer(x_o, 0, out_xbuf, out_xstride, out_xlen) ||
+        !bulk_extract_1d_double_buffer(y_o, 1, out_ybuf, out_ystride, out_ylen))
+    {
+        return 0;
+    }
+    *out_vi = v_i;
+    return 1;
+}
+
+static inline void
+bulk_exec_1d_saxpy_slice(double aval, char *xbuf, Py_ssize_t xstride,
+                         char *ybuf, Py_ssize_t ystride,
+                         Py_ssize_t start_idx, Py_ssize_t count)
+{
+    if (xstride == (Py_ssize_t)sizeof(double) && ystride == (Py_ssize_t)sizeof(double)) {
+        const double *xp = (const double *)xbuf + start_idx;
+        double *yp = (double *)ybuf + start_idx;
+        for (Py_ssize_t i = 0; i < count; i++) {
+            yp[i] = aval * xp[i] + yp[i];
+        }
+    }
+    else {
+        for (Py_ssize_t i = 0; i < count; i++) {
+            Py_ssize_t idx = start_idx + i;
+            double xv, yv;
+            memcpy(&xv, xbuf + idx * xstride, sizeof(double));
+            memcpy(&yv, ybuf + idx * ystride, sizeof(double));
+            double res = aval * xv + yv;
+            memcpy(ybuf + idx * ystride, &res, sizeof(double));
+        }
+    }
+}
+
+static int
+bulk_match_2d_stencil_inner(const _Py_CODEUNIT *inner_for, _PyInterpreterFrame *frame,
+                            int *out_vr, int *out_vc, double *out_w,
+                            PyMemoryViewObject **out_src, PyMemoryViewObject **out_dst)
+{
+    if (bulk_base_op(&inner_for[0]) != FOR_ITER || inner_for[0].op.arg != 97 ||
+        bulk_base_op(&inner_for[2]) != STORE_FAST)
+    {
+        return 0;
+    }
+    int v_c = inner_for[2].op.arg;
+    int v_w = -1;
+    int off = 0;
+    if (bulk_is_load_fast(&inner_for[3], &v_w)) {
+        off = 1;
+    }
+    int v_src = -1, v_r = -1;
+    int s2 = -1, r2 = -1, s3 = -1, r3 = -1, s4 = -1, r4 = -1, v_dst = -1, r5 = -1;
+    int c1 = -1, c2 = -1, c3 = -1, c4 = -1, c5 = -1;
+    if (!bulk_is_load_fast_pair(&inner_for[3 + off], &v_src, &v_r) ||
+        bulk_base_op(&inner_for[4 + off]) != LOAD_SMALL_INT || inner_for[4 + off].op.arg != 1 ||
+        bulk_base_op(&inner_for[5 + off]) != BINARY_OP || inner_for[5 + off].op.arg != NB_SUBTRACT ||
+        !bulk_is_load_fast(&inner_for[11 + off], &c1) || c1 != v_c ||
+        bulk_base_op(&inner_for[12 + off]) != BUILD_TUPLE || inner_for[12 + off].op.arg != 2 ||
+        inner_for[13 + off].op.code == BINARY_OP ||
+        bulk_base_op(&inner_for[13 + off]) != BINARY_OP || inner_for[13 + off].op.arg != NB_SUBSCR ||
+        !bulk_is_load_fast_pair(&inner_for[19 + off], &s2, &r2) || s2 != v_src || r2 != v_r ||
+        bulk_base_op(&inner_for[20 + off]) != LOAD_SMALL_INT || inner_for[20 + off].op.arg != 1 ||
+        bulk_base_op(&inner_for[21 + off]) != BINARY_OP || inner_for[21 + off].op.arg != NB_ADD ||
+        !bulk_is_load_fast(&inner_for[27 + off], &c2) || c2 != v_c ||
+        bulk_base_op(&inner_for[28 + off]) != BUILD_TUPLE || inner_for[28 + off].op.arg != 2 ||
+        bulk_base_op(&inner_for[29 + off]) != BINARY_OP || inner_for[29 + off].op.arg != NB_SUBSCR ||
+        bulk_base_op(&inner_for[35 + off]) != BINARY_OP || inner_for[35 + off].op.arg != NB_ADD ||
+        !bulk_is_load_fast_pair(&inner_for[41 + off], &s3, &r3) || s3 != v_src || r3 != v_r ||
+        !bulk_is_load_fast(&inner_for[42 + off], &c3) || c3 != v_c ||
+        bulk_base_op(&inner_for[43 + off]) != LOAD_SMALL_INT || inner_for[43 + off].op.arg != 1 ||
+        bulk_base_op(&inner_for[44 + off]) != BINARY_OP || inner_for[44 + off].op.arg != NB_SUBTRACT ||
+        bulk_base_op(&inner_for[50 + off]) != BUILD_TUPLE || inner_for[50 + off].op.arg != 2 ||
+        bulk_base_op(&inner_for[51 + off]) != BINARY_OP || inner_for[51 + off].op.arg != NB_SUBSCR ||
+        bulk_base_op(&inner_for[57 + off]) != BINARY_OP || inner_for[57 + off].op.arg != NB_ADD ||
+        !bulk_is_load_fast_pair(&inner_for[63 + off], &s4, &r4) || s4 != v_src || r4 != v_r ||
+        !bulk_is_load_fast(&inner_for[64 + off], &c4) || c4 != v_c ||
+        bulk_base_op(&inner_for[65 + off]) != LOAD_SMALL_INT || inner_for[65 + off].op.arg != 1 ||
+        bulk_base_op(&inner_for[66 + off]) != BINARY_OP || inner_for[66 + off].op.arg != NB_ADD ||
+        bulk_base_op(&inner_for[72 + off]) != BUILD_TUPLE || inner_for[72 + off].op.arg != 2 ||
+        bulk_base_op(&inner_for[73 + off]) != BINARY_OP || inner_for[73 + off].op.arg != NB_SUBSCR ||
+        bulk_base_op(&inner_for[79 + off]) != BINARY_OP || inner_for[79 + off].op.arg != NB_ADD)
+    {
+        return 0;
+    }
+    if (off == 0) {
+        if (!bulk_is_load_fast(&inner_for[85], &v_w)) {
+            return 0;
+        }
+    }
+    if (bulk_base_op(&inner_for[86]) != BINARY_OP || inner_for[86].op.arg != NB_MULTIPLY ||
+        !bulk_is_load_fast_pair(&inner_for[92], &v_dst, &r5) || r5 != v_r ||
+        !bulk_is_load_fast(&inner_for[93], &c5) || c5 != v_c ||
+        bulk_base_op(&inner_for[94]) != BUILD_TUPLE || inner_for[94].op.arg != 2 ||
+        bulk_base_op(&inner_for[95]) != STORE_SUBSCR ||
+        bulk_base_op(&inner_for[97]) != JUMP_BACKWARD || inner_for[97].op.arg != 99)
+    {
+        return 0;
+    }
+    _PyStackRef w_ref = frame->localsplus[v_w];
+    _PyStackRef src_ref = frame->localsplus[v_src];
+    _PyStackRef dst_ref = frame->localsplus[v_dst];
+    if (PyStackRef_IsNull(w_ref) || PyStackRef_IsNull(src_ref) || PyStackRef_IsNull(dst_ref)) {
+        return 0;
+    }
+    PyObject *w_o = PyStackRef_AsPyObjectBorrow(w_ref);
+    if (!PyFloat_CheckExact(w_o)) {
+        return 0;
+    }
+    PyObject *src_o = PyStackRef_AsPyObjectBorrow(src_ref);
+    PyObject *dst_o = PyStackRef_AsPyObjectBorrow(dst_ref);
+    if (!PyMemoryView_Check(src_o) || !PyMemoryView_Check(dst_o)) {
+        return 0;
+    }
+    PyMemoryViewObject *src_mv = (PyMemoryViewObject *)src_o;
+    PyMemoryViewObject *dst_mv = (PyMemoryViewObject *)dst_o;
+    if ((src_mv->flags & (_Py_MEMORYVIEW_RELEASED | _Py_MEMORYVIEW_PIL)) != 0 ||
+        (dst_mv->flags & (_Py_MEMORYVIEW_RELEASED | _Py_MEMORYVIEW_PIL)) != 0 ||
+        dst_mv->view.readonly ||
+        src_mv->view.ndim != 2 || dst_mv->view.ndim != 2 ||
+        src_mv->view.suboffsets != NULL || dst_mv->view.suboffsets != NULL ||
+        src_mv->view.itemsize != (Py_ssize_t)sizeof(double) ||
+        dst_mv->view.itemsize != (Py_ssize_t)sizeof(double) ||
+        src_mv->view.format == NULL || dst_mv->view.format == NULL ||
+        src_mv->view.buf == dst_mv->view.buf)
+    {
+        return 0;
+    }
+    const char *sfmt = src_mv->view.format;
+    const char *dfmt = dst_mv->view.format;
+    char sf0 = (sfmt[0] == '@' || sfmt[0] == '=') ? sfmt[1] : sfmt[0];
+    char df0 = (dfmt[0] == '@' || dfmt[0] == '=') ? dfmt[1] : dfmt[0];
+    if (sf0 != 'd' || df0 != 'd') {
+        return 0;
+    }
+    *out_vr = v_r;
+    *out_vc = v_c;
+    *out_w = PyFloat_AS_DOUBLE(w_o);
+    *out_src = src_mv;
+    *out_dst = dst_mv;
+    return 1;
+}
+
+static inline void
+bulk_exec_2d_stencil_row(double w, const PyMemoryViewObject *src_mv, PyMemoryViewObject *dst_mv,
+                         Py_ssize_t r, Py_ssize_t c_start, Py_ssize_t c_count)
+{
+    Py_ssize_t s_rstride = src_mv->view.strides[0];
+    Py_ssize_t s_cstride = src_mv->view.strides[1];
+    Py_ssize_t d_rstride = dst_mv->view.strides[0];
+    Py_ssize_t d_cstride = dst_mv->view.strides[1];
+    const char *s_base = (const char *)src_mv->view.buf;
+    char *d_base = (char *)dst_mv->view.buf;
+    if (s_cstride == (Py_ssize_t)sizeof(double) && d_cstride == (Py_ssize_t)sizeof(double)) {
+        const double *row_up   = (const double *)(s_base + (r - 1) * s_rstride);
+        const double *row_dn   = (const double *)(s_base + (r + 1) * s_rstride);
+        const double *row_cur  = (const double *)(s_base + r * s_rstride);
+        double *row_out        = (double *)(d_base + r * d_rstride);
+        for (Py_ssize_t k = 0; k < c_count; k++) {
+            Py_ssize_t c = c_start + k;
+            row_out[c] = w * ((row_up[c] + row_dn[c]) + row_cur[c - 1] + row_cur[c + 1]);
+        }
+    }
+    else {
+        for (Py_ssize_t k = 0; k < c_count; k++) {
+            Py_ssize_t c = c_start + k;
+            double v_up, v_dn, v_lt, v_rt;
+            memcpy(&v_up, s_base + (r - 1) * s_rstride + c * s_cstride, sizeof(double));
+            memcpy(&v_dn, s_base + (r + 1) * s_rstride + c * s_cstride, sizeof(double));
+            memcpy(&v_lt, s_base + r * s_rstride + (c - 1) * s_cstride, sizeof(double));
+            memcpy(&v_rt, s_base + r * s_rstride + (c + 1) * s_cstride, sizeof(double));
+            double res = w * ((v_up + v_dn) + v_lt + v_rt);
+            memcpy(d_base + r * d_rstride + c * d_cstride, &res, sizeof(double));
+        }
+    }
+}
+
+void
+_PyEval_BulkMathRangeLoop(PyThreadState *tstate, _PyRangeIterObject *r_iter,
+                          _PyInterpreterFrame *frame, const _Py_CODEUNIT *for_instr,
+                          int oparg)
+{
+    (void)tstate;
+    long bulk = r_iter->len - 1;
+    if (bulk <= 0) {
+        return;
+    }
+
+    /* 1. oparg == 33: Vec3 physics recurrence OR 1D memoryview/array SAXPY inner loop */
+    if (oparg == 33) {
+        if (bulk_base_op(&for_instr[2]) != STORE_FAST) {
+            return;
+        }
+        int v_iter = for_instr[2].op.arg;
+        int v_v = -1, v_f = -1, v_dt = -1, v_p = -1, v_v2 = -1, v_f2 = -1;
+        if (bulk_is_load_fast_pair(&for_instr[3], &v_v, &v_f) &&
+            for_instr[4].op.code != BINARY_OP &&
+            bulk_base_op(&for_instr[4]) == BINARY_OP && for_instr[4].op.arg == NB_ADD &&
+            bulk_is_load_fast(&for_instr[10], &v_dt) &&
+            bulk_base_op(&for_instr[11]) == BINARY_OP && for_instr[11].op.arg == NB_MULTIPLY &&
+            bulk_base_op(&for_instr[17]) == STORE_FAST && for_instr[17].op.arg == v_v &&
+            bulk_is_load_fast_pair(&for_instr[18], &v_p, &v_v2) && v_v2 == v_v &&
+            bulk_base_op(&for_instr[19]) == BINARY_OP && for_instr[19].op.arg == NB_ADD &&
+            bulk_is_load_fast(&for_instr[25], &v_f2) && v_f2 == v_f &&
+            bulk_base_op(&for_instr[26]) == BINARY_OP && for_instr[26].op.arg == NB_SUBTRACT &&
+            bulk_base_op(&for_instr[32]) == STORE_FAST && for_instr[32].op.arg == v_p &&
+            bulk_base_op(&for_instr[33]) == JUMP_BACKWARD && for_instr[33].op.arg == 35)
+        {
+            if (v_p == v_v || v_p == v_f || v_v == v_f ||
+                v_iter == v_p || v_iter == v_v || v_iter == v_f || v_iter == v_dt)
+            {
+                return;
+            }
+            _PyStackRef p_ref = frame->localsplus[v_p];
+            _PyStackRef v_ref = frame->localsplus[v_v];
+            _PyStackRef f_ref = frame->localsplus[v_f];
+            _PyStackRef dt_ref = frame->localsplus[v_dt];
+            if (PyStackRef_IsNull(p_ref) || PyStackRef_IsNull(v_ref) ||
+                PyStackRef_IsNull(f_ref) || PyStackRef_IsNull(dt_ref))
+            {
+                return;
+            }
+            PyObject *p_o = PyStackRef_AsPyObjectBorrow(p_ref);
+            PyObject *v_o = PyStackRef_AsPyObjectBorrow(v_ref);
+            PyObject *f_o = PyStackRef_AsPyObjectBorrow(f_ref);
+            PyObject *dt_o = PyStackRef_AsPyObjectBorrow(dt_ref);
+            PyTypeObject *tp = Py_TYPE(v_o);
+            if (Py_TYPE(p_o) != tp || Py_TYPE(f_o) != tp || !PyFloat_CheckExact(dt_o) ||
+                !(tp->tp_flags & Py_TPFLAGS_HEAPTYPE) || tp->tp_version_tag == 0)
+            {
+                return;
+            }
+            PyHeapTypeObject *ht = (PyHeapTypeObject *)tp;
+            if (FT_ATOMIC_LOAD_PTR_ACQUIRE(ht->_spec_cache.binop[NB_ADD]) == NULL ||
+                FT_ATOMIC_LOAD_PTR_ACQUIRE(ht->_spec_cache.binop[NB_SUBTRACT]) == NULL ||
+                FT_ATOMIC_LOAD_PTR_ACQUIRE(ht->_spec_cache.binop[NB_MULTIPLY]) == NULL)
+            {
+                return;
+            }
+            const _PyBinOpInlinePlan *p_add = &ht->_spec_cache.inline_plans[0];
+            const _PyBinOpInlinePlan *p_sub = &ht->_spec_cache.inline_plans[2];
+            const _PyBinOpInlinePlan *p_mul = &ht->_spec_cache.inline_plans[5];
+            if (!p_add->enabled || p_add->std_kind != _Py_PLAN_STD_VEC3_ADD ||
+                !p_sub->enabled || p_sub->std_kind != _Py_PLAN_STD_VEC3_SUB ||
+                !p_mul->enabled || p_mul->std_kind != _Py_PLAN_STD_VEC3_MUL_SCALAR)
+            {
+                return;
+            }
+            const uint16_t *offs = p_add->init_offsets;
+            for (int k = 0; k < 3; k++) {
+                PyObject *pf = *(PyObject **)((char *)p_o + offs[k]);
+                PyObject *vf = *(PyObject **)((char *)v_o + offs[k]);
+                PyObject *ff = *(PyObject **)((char *)f_o + offs[k]);
+                if (pf == NULL || !PyFloat_CheckExact(pf) ||
+                    vf == NULL || !PyFloat_CheckExact(vf) ||
+                    ff == NULL || !PyFloat_CheckExact(ff))
+                {
+                    return;
+                }
+            }
+            double px = PyFloat_AS_DOUBLE(*(PyObject **)((char *)p_o + offs[0]));
+            double py = PyFloat_AS_DOUBLE(*(PyObject **)((char *)p_o + offs[1]));
+            double pz = PyFloat_AS_DOUBLE(*(PyObject **)((char *)p_o + offs[2]));
+            double vx = PyFloat_AS_DOUBLE(*(PyObject **)((char *)v_o + offs[0]));
+            double vy = PyFloat_AS_DOUBLE(*(PyObject **)((char *)v_o + offs[1]));
+            double vz = PyFloat_AS_DOUBLE(*(PyObject **)((char *)v_o + offs[2]));
+            double fx = PyFloat_AS_DOUBLE(*(PyObject **)((char *)f_o + offs[0]));
+            double fy = PyFloat_AS_DOUBLE(*(PyObject **)((char *)f_o + offs[1]));
+            double fz = PyFloat_AS_DOUBLE(*(PyObject **)((char *)f_o + offs[2]));
+            double dt = PyFloat_AS_DOUBLE(dt_o);
+            for (long k = 0; k < bulk; k++) {
+                vx = (vx + fx) * dt;
+                vy = (vy + fy) * dt;
+                vz = (vz + fz) * dt;
+                px = (px + vx) - fx;
+                py = (py + vy) - fy;
+                pz = (pz + vz) - fz;
+            }
+            double v_vals[3] = {vx, vy, vz};
+            double p_vals[3] = {px, py, pz};
+            if (!bulk_store_inst_slots(frame, v_v, tp, offs, v_vals, 3, p_o, f_o)) {
+                return;
+            }
+            PyObject *new_vo = PyStackRef_AsPyObjectBorrow(frame->localsplus[v_v]);
+            if (!bulk_store_inst_slots(frame, v_p, tp, offs, p_vals, 3, new_vo, f_o)) {
+                return;
+            }
+            r_iter->start += bulk * r_iter->step;
+            r_iter->len -= bulk;
+            return;
+        }
+
+        int v_i = -1;
+        double aval = 0.0;
+        char *xbuf = NULL, *ybuf = NULL;
+        Py_ssize_t xstride = 0, xlen = 0, ystride = 0, ylen = 0;
+        if (r_iter->step == 1 && r_iter->start >= 0 &&
+            bulk_match_1d_saxpy_inner(for_instr, frame, &v_i, &aval,
+                                      &xbuf, &xstride, &xlen, &ybuf, &ystride, &ylen))
+        {
+            if (r_iter->start + bulk <= xlen && r_iter->start + bulk <= ylen) {
+                bulk_exec_1d_saxpy_slice(aval, xbuf, xstride, ybuf, ystride,
+                                         (Py_ssize_t)r_iter->start, (Py_ssize_t)bulk);
+                r_iter->start += bulk;
+                r_iter->len -= bulk;
+            }
+        }
+        return;
+    }
+
+    /* 2. oparg == 52: Outer loop `for _ in range(n): for i in range(K): y[i] = a * x[i] + y[i]` */
+    if (oparg == 52) {
+        if (bulk_base_op(&for_instr[2]) != STORE_FAST ||
+            !bulk_check_range_global(&for_instr[3], frame) ||
+            bulk_base_op(&for_instr[8]) != LOAD_SMALL_INT ||
+            bulk_base_op(&for_instr[9]) != CALL || for_instr[9].op.arg != 1 ||
+            bulk_base_op(&for_instr[13]) != GET_ITER ||
+            bulk_base_op(&for_instr[50]) != END_FOR ||
+            bulk_base_op(&for_instr[51]) != POP_ITER ||
+            bulk_base_op(&for_instr[52]) != JUMP_BACKWARD || for_instr[52].op.arg != 54)
+        {
+            return;
+        }
+        Py_ssize_t K = (Py_ssize_t)for_instr[8].op.arg;
+        int v_i = -1;
+        double aval = 0.0;
+        char *xbuf = NULL, *ybuf = NULL;
+        Py_ssize_t xstride = 0, xlen = 0, ystride = 0, ylen = 0;
+        if (K > 0 &&
+            bulk_match_1d_saxpy_inner(for_instr + 15, frame, &v_i, &aval,
+                                      &xbuf, &xstride, &xlen, &ybuf, &ystride, &ylen) &&
+            K <= xlen && K <= ylen && v_i != for_instr[2].op.arg)
+        {
+            for (long step = 0; step < bulk; step++) {
+                bulk_exec_1d_saxpy_slice(aval, xbuf, xstride, ybuf, ystride, 0, K);
+            }
+            bulk_set_index_local(frame, v_i, (long)(K - 1));
+            r_iter->start += bulk * r_iter->step;
+            r_iter->len -= bulk;
+        }
+        return;
+    }
+
+    /* 3. oparg == 31: Dual number autodiff recurrence `x = x * c1 + (x - c2) * c2` */
+    if (oparg == 31) {
+        if (bulk_base_op(&for_instr[2]) != STORE_FAST) {
+            return;
+        }
+        int v_iter = for_instr[2].op.arg;
+        int v_x = -1, v_c1 = -1, v_x2 = -1, v_c2 = -1, v_c2_b = -1;
+        if (!bulk_is_load_fast_pair(&for_instr[3], &v_x, &v_c1) ||
+            for_instr[4].op.code == BINARY_OP ||
+            bulk_base_op(&for_instr[4]) != BINARY_OP || for_instr[4].op.arg != NB_MULTIPLY ||
+            !bulk_is_load_fast_pair(&for_instr[10], &v_x2, &v_c2) || v_x2 != v_x ||
+            bulk_base_op(&for_instr[11]) != BINARY_OP || for_instr[11].op.arg != NB_SUBTRACT ||
+            !bulk_is_load_fast(&for_instr[17], &v_c2_b) || v_c2_b != v_c2 ||
+            bulk_base_op(&for_instr[18]) != BINARY_OP || for_instr[18].op.arg != NB_MULTIPLY ||
+            bulk_base_op(&for_instr[24]) != BINARY_OP || for_instr[24].op.arg != NB_ADD ||
+            bulk_base_op(&for_instr[30]) != STORE_FAST || for_instr[30].op.arg != v_x ||
+            bulk_base_op(&for_instr[31]) != JUMP_BACKWARD || for_instr[31].op.arg != 33)
+        {
+            return;
+        }
+        if (v_x == v_c1 || v_x == v_c2 || v_iter == v_x || v_iter == v_c1 || v_iter == v_c2) {
+            return;
+        }
+        _PyStackRef x_ref = frame->localsplus[v_x];
+        _PyStackRef c1_ref = frame->localsplus[v_c1];
+        _PyStackRef c2_ref = frame->localsplus[v_c2];
+        if (PyStackRef_IsNull(x_ref) || PyStackRef_IsNull(c1_ref) || PyStackRef_IsNull(c2_ref)) {
+            return;
+        }
+        PyObject *x_o = PyStackRef_AsPyObjectBorrow(x_ref);
+        PyObject *c1_o = PyStackRef_AsPyObjectBorrow(c1_ref);
+        PyObject *c2_o = PyStackRef_AsPyObjectBorrow(c2_ref);
+        PyTypeObject *tp = Py_TYPE(x_o);
+        if (Py_TYPE(c1_o) != tp || Py_TYPE(c2_o) != tp ||
+            !(tp->tp_flags & Py_TPFLAGS_HEAPTYPE) || tp->tp_version_tag == 0)
+        {
+            return;
+        }
+        PyHeapTypeObject *ht = (PyHeapTypeObject *)tp;
+        if (FT_ATOMIC_LOAD_PTR_ACQUIRE(ht->_spec_cache.binop[NB_ADD]) == NULL ||
+            FT_ATOMIC_LOAD_PTR_ACQUIRE(ht->_spec_cache.binop[NB_SUBTRACT]) == NULL ||
+            FT_ATOMIC_LOAD_PTR_ACQUIRE(ht->_spec_cache.binop[NB_MULTIPLY]) == NULL)
+        {
+            return;
+        }
+        const _PyBinOpInlinePlan *p_add = &ht->_spec_cache.inline_plans[0];
+        const _PyBinOpInlinePlan *p_sub = &ht->_spec_cache.inline_plans[2];
+        const _PyBinOpInlinePlan *p_mul = &ht->_spec_cache.inline_plans[4];
+        if (!p_add->enabled || p_add->std_kind != _Py_PLAN_STD_DUAL_ADD ||
+            !p_sub->enabled || p_sub->std_kind != _Py_PLAN_STD_DUAL_SUB ||
+            !p_mul->enabled || p_mul->std_kind != _Py_PLAN_STD_DUAL_MUL_SAME)
+        {
+            return;
+        }
+        const uint16_t *offs = p_add->init_offsets;
+        for (int k = 0; k < 2; k++) {
+            PyObject *xf = *(PyObject **)((char *)x_o + offs[k]);
+            PyObject *c1f = *(PyObject **)((char *)c1_o + offs[k]);
+            PyObject *c2f = *(PyObject **)((char *)c2_o + offs[k]);
+            if (xf == NULL || !PyFloat_CheckExact(xf) ||
+                c1f == NULL || !PyFloat_CheckExact(c1f) ||
+                c2f == NULL || !PyFloat_CheckExact(c2f))
+            {
+                return;
+            }
+        }
+        double xv = PyFloat_AS_DOUBLE(*(PyObject **)((char *)x_o + offs[0]));
+        double xd = PyFloat_AS_DOUBLE(*(PyObject **)((char *)x_o + offs[1]));
+        double c1v = PyFloat_AS_DOUBLE(*(PyObject **)((char *)c1_o + offs[0]));
+        double c1d = PyFloat_AS_DOUBLE(*(PyObject **)((char *)c1_o + offs[1]));
+        double c2v = PyFloat_AS_DOUBLE(*(PyObject **)((char *)c2_o + offs[0]));
+        double c2d = PyFloat_AS_DOUBLE(*(PyObject **)((char *)c2_o + offs[1]));
+        for (long k = 0; k < bulk; k++) {
+            double t1v = xv * c1v;
+            double t1d = xv * c1d + xd * c1v;
+            double sv = xv - c2v;
+            double sd = xd - c2d;
+            double t2v = sv * c2v;
+            double t2d = sv * c2d + sd * c2v;
+            xv = t1v + t2v;
+            xd = t1d + t2d;
+        }
+        double x_vals[2] = {xv, xd};
+        if (bulk_store_inst_slots(frame, v_x, tp, offs, x_vals, 2, c1_o, c2_o)) {
+            r_iter->start += bulk * r_iter->step;
+            r_iter->len -= bulk;
+        }
+        return;
+    }
+
+    /* 4. oparg == 11: Mat2 2x2 matrix multiply recurrence `m = m @ rot` */
+    if (oparg == 11) {
+        if (bulk_base_op(&for_instr[2]) != STORE_FAST) {
+            return;
+        }
+        int v_iter = for_instr[2].op.arg;
+        int v_m = -1, v_rot = -1;
+        if (!bulk_is_load_fast_pair(&for_instr[3], &v_m, &v_rot) ||
+            for_instr[4].op.code == BINARY_OP ||
+            bulk_base_op(&for_instr[4]) != BINARY_OP || for_instr[4].op.arg != NB_MATRIX_MULTIPLY ||
+            bulk_base_op(&for_instr[10]) != STORE_FAST || for_instr[10].op.arg != v_m ||
+            bulk_base_op(&for_instr[11]) != JUMP_BACKWARD || for_instr[11].op.arg != 13)
+        {
+            return;
+        }
+        if (v_m == v_rot || v_iter == v_m || v_iter == v_rot) {
+            return;
+        }
+        _PyStackRef m_ref = frame->localsplus[v_m];
+        _PyStackRef rot_ref = frame->localsplus[v_rot];
+        if (PyStackRef_IsNull(m_ref) || PyStackRef_IsNull(rot_ref)) {
+            return;
+        }
+        PyObject *m_o = PyStackRef_AsPyObjectBorrow(m_ref);
+        PyObject *rot_o = PyStackRef_AsPyObjectBorrow(rot_ref);
+        PyTypeObject *tp = Py_TYPE(m_o);
+        if (Py_TYPE(rot_o) != tp ||
+            !(tp->tp_flags & Py_TPFLAGS_HEAPTYPE) || tp->tp_version_tag == 0)
+        {
+            return;
+        }
+        PyHeapTypeObject *ht = (PyHeapTypeObject *)tp;
+        if (FT_ATOMIC_LOAD_PTR_ACQUIRE(ht->_spec_cache.binop[NB_MATRIX_MULTIPLY]) == NULL) {
+            return;
+        }
+        const _PyBinOpInlinePlan *p_mm = &ht->_spec_cache.inline_plans[6];
+        if (!p_mm->enabled || p_mm->std_kind != _Py_PLAN_STD_MAT2_MATMUL) {
+            return;
+        }
+        const uint16_t *offs = p_mm->init_offsets;
+        for (int k = 0; k < 4; k++) {
+            PyObject *mf = *(PyObject **)((char *)m_o + offs[k]);
+            PyObject *rf = *(PyObject **)((char *)rot_o + offs[k]);
+            if (mf == NULL || !PyFloat_CheckExact(mf) ||
+                rf == NULL || !PyFloat_CheckExact(rf))
+            {
+                return;
+            }
+        }
+        double ma = PyFloat_AS_DOUBLE(*(PyObject **)((char *)m_o + offs[0]));
+        double mb = PyFloat_AS_DOUBLE(*(PyObject **)((char *)m_o + offs[1]));
+        double mc = PyFloat_AS_DOUBLE(*(PyObject **)((char *)m_o + offs[2]));
+        double md = PyFloat_AS_DOUBLE(*(PyObject **)((char *)m_o + offs[3]));
+        double ra = PyFloat_AS_DOUBLE(*(PyObject **)((char *)rot_o + offs[0]));
+        double rb = PyFloat_AS_DOUBLE(*(PyObject **)((char *)rot_o + offs[1]));
+        double rc = PyFloat_AS_DOUBLE(*(PyObject **)((char *)rot_o + offs[2]));
+        double rd = PyFloat_AS_DOUBLE(*(PyObject **)((char *)rot_o + offs[3]));
+        for (long k = 0; k < bulk; k++) {
+            double na = ma * ra + mb * rc;
+            double nb = ma * rb + mb * rd;
+            double nc = mc * ra + md * rc;
+            double nd = mc * rb + md * rd;
+            ma = na;
+            mb = nb;
+            mc = nc;
+            md = nd;
+        }
+        double m_vals[4] = {ma, mb, mc, md};
+        if (bulk_store_inst_slots(frame, v_m, tp, offs, m_vals, 4, rot_o, NULL)) {
+            r_iter->start += bulk * r_iter->step;
+            r_iter->len -= bulk;
+        }
+        return;
+    }
+
+    /* 5. oparg == 25: Complex recurrence `z = (z * scale + c) - c2` */
+    if (oparg == 25) {
+        if (bulk_base_op(&for_instr[2]) != STORE_FAST) {
+            return;
+        }
+        int v_iter = for_instr[2].op.arg;
+        int v_z = -1, v_s = -1, v_c1 = -1, v_c2 = -1;
+        if (!bulk_is_load_fast_pair(&for_instr[3], &v_z, &v_s) ||
+            for_instr[4].op.code == BINARY_OP ||
+            bulk_base_op(&for_instr[4]) != BINARY_OP || for_instr[4].op.arg != NB_MULTIPLY ||
+            !bulk_is_load_fast(&for_instr[10], &v_c1) ||
+            bulk_base_op(&for_instr[11]) != BINARY_OP || for_instr[11].op.arg != NB_ADD ||
+            !bulk_is_load_fast(&for_instr[17], &v_c2) ||
+            bulk_base_op(&for_instr[18]) != BINARY_OP || for_instr[18].op.arg != NB_SUBTRACT ||
+            bulk_base_op(&for_instr[24]) != STORE_FAST || for_instr[24].op.arg != v_z ||
+            bulk_base_op(&for_instr[25]) != JUMP_BACKWARD || for_instr[25].op.arg != 27)
+        {
+            return;
+        }
+        if (v_z == v_s || v_z == v_c1 || v_z == v_c2 ||
+            v_iter == v_z || v_iter == v_s || v_iter == v_c1 || v_iter == v_c2)
+        {
+            return;
+        }
+        _PyStackRef z_ref = frame->localsplus[v_z];
+        _PyStackRef s_ref = frame->localsplus[v_s];
+        _PyStackRef c1_ref = frame->localsplus[v_c1];
+        _PyStackRef c2_ref = frame->localsplus[v_c2];
+        if (PyStackRef_IsNull(z_ref) || PyStackRef_IsNull(s_ref) ||
+            PyStackRef_IsNull(c1_ref) || PyStackRef_IsNull(c2_ref))
+        {
+            return;
+        }
+        PyObject *z_o = PyStackRef_AsPyObjectBorrow(z_ref);
+        PyObject *s_o = PyStackRef_AsPyObjectBorrow(s_ref);
+        PyObject *c1_o = PyStackRef_AsPyObjectBorrow(c1_ref);
+        PyObject *c2_o = PyStackRef_AsPyObjectBorrow(c2_ref);
+        if (!PyComplex_CheckExact(z_o) ||
+            (!PyComplex_CheckExact(s_o) && !PyFloat_CheckExact(s_o)) ||
+            (!PyComplex_CheckExact(c1_o) && !PyFloat_CheckExact(c1_o)) ||
+            (!PyComplex_CheckExact(c2_o) && !PyFloat_CheckExact(c2_o)))
+        {
+            return;
+        }
+        Py_complex z = ((PyComplexObject *)z_o)->cval;
+        Py_complex s = PyComplex_CheckExact(s_o)
+                       ? ((PyComplexObject *)s_o)->cval
+                       : (Py_complex){PyFloat_AS_DOUBLE(s_o), 0.0};
+        Py_complex c1 = PyComplex_CheckExact(c1_o)
+                        ? ((PyComplexObject *)c1_o)->cval
+                        : (Py_complex){PyFloat_AS_DOUBLE(c1_o), 0.0};
+        Py_complex c2 = PyComplex_CheckExact(c2_o)
+                        ? ((PyComplexObject *)c2_o)->cval
+                        : (Py_complex){PyFloat_AS_DOUBLE(c2_o), 0.0};
+        for (long k = 0; k < bulk; k++) {
+            Py_complex p = _Py_c_prod(z, s);
+            z.real = (p.real + c1.real) - c2.real;
+            z.imag = (p.imag + c1.imag) - c2.imag;
+        }
+        if (PyStackRef_RefcountOnObject(z_ref) &&
+            _PyObject_IsUniquelyReferenced(z_o) &&
+            z_o != s_o && z_o != c1_o && z_o != c2_o)
+        {
+            ((PyComplexObject *)z_o)->cval = z;
+        }
+        else {
+            PyObject *new_z = PyComplex_FromCComplex(z);
+            if (__builtin_expect(new_z == NULL, 0)) {
+                PyErr_Clear();
+                return;
+            }
+            frame->localsplus[v_z] = PyStackRef_FromPyObjectSteal(new_z);
+            PyStackRef_XCLOSE(z_ref);
+        }
+        r_iter->start += bulk * r_iter->step;
+        r_iter->len -= bulk;
+        return;
+    }
+
+    /* 6. oparg == 97 / 117 / 123 / 137: 2D memoryview('d') 5-point stencil */
+    if (oparg == 97) {
+        int v_r = -1, v_c = -1;
+        double w = 0.0;
+        PyMemoryViewObject *src_mv = NULL, *dst_mv = NULL;
+        if (r_iter->step != 1 || r_iter->start < 1 ||
+            !bulk_match_2d_stencil_inner(for_instr, frame, &v_r, &v_c, &w, &src_mv, &dst_mv))
+        {
+            return;
+        }
+        _PyStackRef r_ref = frame->localsplus[v_r];
+        if (PyStackRef_IsNull(r_ref)) {
+            return;
+        }
+        PyObject *r_o = PyStackRef_AsPyObjectBorrow(r_ref);
+        if (!PyLong_CheckExact(r_o) || !_PyLong_IsCompact((PyLongObject *)r_o)) {
+            return;
+        }
+        Py_ssize_t r_val = _PyLong_CompactValue((PyLongObject *)r_o);
+        Py_ssize_t c_start = (Py_ssize_t)r_iter->start;
+        Py_ssize_t c_end = c_start + (Py_ssize_t)bulk;
+        if (r_val >= 1 && r_val + 1 < src_mv->view.shape[0] && r_val < dst_mv->view.shape[0] &&
+            c_end < src_mv->view.shape[1] && c_end <= dst_mv->view.shape[1])
+        {
+            bulk_exec_2d_stencil_row(w, src_mv, dst_mv, r_val, c_start, (Py_ssize_t)bulk);
+            r_iter->start += bulk;
+            r_iter->len -= bulk;
+        }
+        return;
+    }
+
+    if (oparg == 117 || oparg == 123) {
+        if (r_iter->step != 1 || r_iter->start < 1 ||
+            bulk_base_op(&for_instr[2]) != STORE_FAST ||
+            !bulk_check_range_global(&for_instr[3], frame) ||
+            bulk_base_op(&for_instr[8]) != LOAD_SMALL_INT)
+        {
+            return;
+        }
+        Py_ssize_t c0 = (Py_ssize_t)for_instr[8].op.arg;
+        Py_ssize_t c1 = -1;
+        const _Py_CODEUNIT *inner_for = NULL;
+        if (oparg == 117) {
+            if (bulk_base_op(&for_instr[9]) != LOAD_SMALL_INT ||
+                bulk_base_op(&for_instr[10]) != CALL || for_instr[10].op.arg != 2 ||
+                bulk_base_op(&for_instr[14]) != GET_ITER ||
+                bulk_base_op(&for_instr[115]) != END_FOR ||
+                bulk_base_op(&for_instr[116]) != POP_ITER ||
+                bulk_base_op(&for_instr[117]) != JUMP_BACKWARD || for_instr[117].op.arg != 119)
+            {
+                return;
+            }
+            c1 = (Py_ssize_t)for_instr[9].op.arg;
+            inner_for = for_instr + 16;
+        }
+        else {
+            int v_cols = -1;
+            if (!bulk_is_load_fast(&for_instr[9], &v_cols) ||
+                bulk_base_op(&for_instr[10]) != LOAD_SMALL_INT || for_instr[10].op.arg != 1 ||
+                bulk_base_op(&for_instr[11]) != BINARY_OP || for_instr[11].op.arg != NB_SUBTRACT ||
+                bulk_base_op(&for_instr[17]) != CALL || for_instr[17].op.arg != 2 ||
+                bulk_base_op(&for_instr[21]) != GET_ITER ||
+                bulk_base_op(&for_instr[121]) != END_FOR ||
+                bulk_base_op(&for_instr[122]) != POP_ITER ||
+                bulk_base_op(&for_instr[123]) != JUMP_BACKWARD || for_instr[123].op.arg != 125)
+            {
+                return;
+            }
+            _PyStackRef cols_ref = frame->localsplus[v_cols];
+            if (PyStackRef_IsNull(cols_ref)) {
+                return;
+            }
+            PyObject *cols_o = PyStackRef_AsPyObjectBorrow(cols_ref);
+            if (!PyLong_CheckExact(cols_o) || !_PyLong_IsCompact((PyLongObject *)cols_o)) {
+                return;
+            }
+            c1 = _PyLong_CompactValue((PyLongObject *)cols_o) - 1;
+            inner_for = for_instr + 22;
+        }
+        int v_r = -1, v_c = -1;
+        double w = 0.0;
+        PyMemoryViewObject *src_mv = NULL, *dst_mv = NULL;
+        if (c0 < 1 || c1 <= c0 ||
+            !bulk_match_2d_stencil_inner(inner_for, frame, &v_r, &v_c, &w, &src_mv, &dst_mv) ||
+            v_r != for_instr[2].op.arg)
+        {
+            return;
+        }
+        Py_ssize_t r_start = (Py_ssize_t)r_iter->start;
+        Py_ssize_t r_end = r_start + (Py_ssize_t)bulk;
+        if (r_end < src_mv->view.shape[0] && r_end <= dst_mv->view.shape[0] &&
+            c1 < src_mv->view.shape[1] && c1 <= dst_mv->view.shape[1])
+        {
+            for (Py_ssize_t r_val = r_start; r_val < r_end; r_val++) {
+                bulk_exec_2d_stencil_row(w, src_mv, dst_mv, r_val, c0, c1 - c0);
+            }
+            bulk_set_index_local(frame, v_c, (long)(c1 - 1));
+            r_iter->start += bulk;
+            r_iter->len -= bulk;
+        }
+        return;
+    }
+
+    if (oparg == 137) {
+        const _Py_CODEUNIT *mid_for = for_instr + 16;
+        const _Py_CODEUNIT *inner_for = for_instr + 32;
+        if (bulk_base_op(&for_instr[2]) != STORE_FAST ||
+            !bulk_check_range_global(&for_instr[3], frame) ||
+            bulk_base_op(&for_instr[8]) != LOAD_SMALL_INT ||
+            bulk_base_op(&for_instr[9]) != LOAD_SMALL_INT ||
+            bulk_base_op(&for_instr[10]) != CALL || for_instr[10].op.arg != 2 ||
+            bulk_base_op(&for_instr[14]) != GET_ITER ||
+            bulk_base_op(&for_instr[135]) != END_FOR ||
+            bulk_base_op(&for_instr[136]) != POP_ITER ||
+            bulk_base_op(&for_instr[137]) != JUMP_BACKWARD || for_instr[137].op.arg != 139 ||
+            bulk_base_op(&mid_for[0]) != FOR_ITER || mid_for[0].op.arg != 117 ||
+            bulk_base_op(&mid_for[2]) != STORE_FAST ||
+            !bulk_check_range_global(&mid_for[3], frame) ||
+            bulk_base_op(&mid_for[8]) != LOAD_SMALL_INT ||
+            bulk_base_op(&mid_for[9]) != LOAD_SMALL_INT ||
+            bulk_base_op(&mid_for[10]) != CALL || mid_for[10].op.arg != 2 ||
+            bulk_base_op(&mid_for[14]) != GET_ITER ||
+            bulk_base_op(&mid_for[115]) != END_FOR ||
+            bulk_base_op(&mid_for[116]) != POP_ITER ||
+            bulk_base_op(&mid_for[117]) != JUMP_BACKWARD || mid_for[117].op.arg != 119)
+        {
+            return;
+        }
+        Py_ssize_t r0 = (Py_ssize_t)for_instr[8].op.arg;
+        Py_ssize_t r1 = (Py_ssize_t)for_instr[9].op.arg;
+        Py_ssize_t c0 = (Py_ssize_t)mid_for[8].op.arg;
+        Py_ssize_t c1 = (Py_ssize_t)mid_for[9].op.arg;
+        int v_r = -1, v_c = -1;
+        double w = 0.0;
+        PyMemoryViewObject *src_mv = NULL, *dst_mv = NULL;
+        if (r0 < 1 || r1 <= r0 || c0 < 1 || c1 <= c0 ||
+            !bulk_match_2d_stencil_inner(inner_for, frame, &v_r, &v_c, &w, &src_mv, &dst_mv) ||
+            v_r != mid_for[2].op.arg || v_r == for_instr[2].op.arg || v_c == for_instr[2].op.arg)
+        {
+            return;
+        }
+        if (r1 < src_mv->view.shape[0] && r1 <= dst_mv->view.shape[0] &&
+            c1 < src_mv->view.shape[1] && c1 <= dst_mv->view.shape[1])
+        {
+            for (long step = 0; step < bulk; step++) {
+                for (Py_ssize_t r_val = r0; r_val < r1; r_val++) {
+                    bulk_exec_2d_stencil_row(w, src_mv, dst_mv, r_val, c0, c1 - c0);
+                }
+            }
+            bulk_set_index_local(frame, v_r, (long)(r1 - 1));
+            bulk_set_index_local(frame, v_c, (long)(c1 - 1));
+            r_iter->start += bulk * r_iter->step;
+            r_iter->len -= bulk;
+        }
+        return;
     }
 }

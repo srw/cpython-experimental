@@ -2565,6 +2565,542 @@ long_lshift_fast(PyObject *lhs, PyObject *rhs)
     return ensure_unique_long_result(PyLong_Type.tp_as_number->nb_lshift(lhs, rhs));
 }
 
+/* complex & complex-float fast paths */
+
+static inline Py_ALWAYS_INLINE PyObject *
+complex_from_doubles_fast(double real, double imag)
+{
+    PyComplexObject *op = _Py_FREELIST_POP(PyComplexObject, complexes);
+    if (__builtin_expect(op != NULL, 1)) {
+        op->cval.real = real;
+        op->cval.imag = imag;
+        return (PyObject *)op;
+    }
+    Py_complex c = {real, imag};
+    return PyComplex_FromCComplex(c);
+}
+
+static PyObject *
+complex_add_fast(PyObject *lhs, PyObject *rhs)
+{
+    Py_complex a = ((PyComplexObject *)lhs)->cval;
+    Py_complex b = ((PyComplexObject *)rhs)->cval;
+    return complex_from_doubles_fast(a.real + b.real, a.imag + b.imag);
+}
+
+static PyObject *
+complex_sub_fast(PyObject *lhs, PyObject *rhs)
+{
+    Py_complex a = ((PyComplexObject *)lhs)->cval;
+    Py_complex b = ((PyComplexObject *)rhs)->cval;
+    return complex_from_doubles_fast(a.real - b.real, a.imag - b.imag);
+}
+
+static PyObject *
+complex_mul_fast(PyObject *lhs, PyObject *rhs)
+{
+    Py_complex a = ((PyComplexObject *)lhs)->cval;
+    Py_complex b = ((PyComplexObject *)rhs)->cval;
+    Py_complex r = _Py_c_prod(a, b);
+    return complex_from_doubles_fast(r.real, r.imag);
+}
+
+static int
+complex_nonzero_guard(PyObject *lhs, PyObject *rhs)
+{
+    if (!PyComplex_CheckExact(lhs) || !PyComplex_CheckExact(rhs)) {
+        return 0;
+    }
+    Py_complex b = ((PyComplexObject *)rhs)->cval;
+    return (b.real != 0.0 || b.imag != 0.0);
+}
+
+static PyObject *
+complex_div_fast(PyObject *lhs, PyObject *rhs)
+{
+    Py_complex a = ((PyComplexObject *)lhs)->cval;
+    Py_complex b = ((PyComplexObject *)rhs)->cval;
+    errno = 0;
+    Py_complex r = _Py_c_quot(a, b);
+    if (__builtin_expect(errno == EDOM, 0)) {
+        PyErr_SetString(PyExc_ZeroDivisionError, "division by zero");
+        return NULL;
+    }
+    return complex_from_doubles_fast(r.real, r.imag);
+}
+
+static PyObject *
+complex_float_add_fast(PyObject *lhs, PyObject *rhs)
+{
+    Py_complex a = ((PyComplexObject *)lhs)->cval;
+    double b = PyFloat_AS_DOUBLE(rhs);
+    return complex_from_doubles_fast(a.real + b, a.imag);
+}
+
+static PyObject *
+complex_float_sub_fast(PyObject *lhs, PyObject *rhs)
+{
+    Py_complex a = ((PyComplexObject *)lhs)->cval;
+    double b = PyFloat_AS_DOUBLE(rhs);
+    return complex_from_doubles_fast(a.real - b, a.imag);
+}
+
+static PyObject *
+complex_float_mul_fast(PyObject *lhs, PyObject *rhs)
+{
+    Py_complex a = ((PyComplexObject *)lhs)->cval;
+    double b = PyFloat_AS_DOUBLE(rhs);
+    return complex_from_doubles_fast(a.real * b, a.imag * b);
+}
+
+static int
+complex_float_nonzero_guard(PyObject *lhs, PyObject *rhs)
+{
+    return PyComplex_CheckExact(lhs) && PyFloat_CheckExact(rhs) && PyFloat_AS_DOUBLE(rhs) != 0.0;
+}
+
+static PyObject *
+complex_float_div_fast(PyObject *lhs, PyObject *rhs)
+{
+    Py_complex a = ((PyComplexObject *)lhs)->cval;
+    double b = PyFloat_AS_DOUBLE(rhs);
+    return complex_from_doubles_fast(a.real / b, a.imag / b);
+}
+
+static PyObject *
+float_complex_add_fast(PyObject *lhs, PyObject *rhs)
+{
+    double a = PyFloat_AS_DOUBLE(lhs);
+    Py_complex b = ((PyComplexObject *)rhs)->cval;
+    return complex_from_doubles_fast(a + b.real, b.imag);
+}
+
+static PyObject *
+float_complex_sub_fast(PyObject *lhs, PyObject *rhs)
+{
+    double a = PyFloat_AS_DOUBLE(lhs);
+    Py_complex b = ((PyComplexObject *)rhs)->cval;
+    return complex_from_doubles_fast(a - b.real, -b.imag);
+}
+
+static PyObject *
+float_complex_mul_fast(PyObject *lhs, PyObject *rhs)
+{
+    double a = PyFloat_AS_DOUBLE(lhs);
+    Py_complex b = ((PyComplexObject *)rhs)->cval;
+    return complex_from_doubles_fast(a * b.real, a * b.imag);
+}
+
+static int
+float_complex_nonzero_guard(PyObject *lhs, PyObject *rhs)
+{
+    if (!PyFloat_CheckExact(lhs) || !PyComplex_CheckExact(rhs)) {
+        return 0;
+    }
+    Py_complex b = ((PyComplexObject *)rhs)->cval;
+    return (b.real != 0.0 || b.imag != 0.0);
+}
+
+static PyObject *
+float_complex_div_fast(PyObject *lhs, PyObject *rhs)
+{
+    Py_complex a = {PyFloat_AS_DOUBLE(lhs), 0.0};
+    Py_complex b = ((PyComplexObject *)rhs)->cval;
+    errno = 0;
+    Py_complex r = _Py_c_quot(a, b);
+    if (__builtin_expect(errno == EDOM, 0)) {
+        PyErr_SetString(PyExc_ZeroDivisionError, "division by zero");
+        return NULL;
+    }
+    return complex_from_doubles_fast(r.real, r.imag);
+}
+
+/* Native typed buffer indexing: memoryview (1D & 2D), array.array, bytes, bytearray */
+
+static inline int
+mv_format_is_double(const Py_buffer *view)
+{
+    const char *fmt = view->format;
+    if (fmt == NULL || view->itemsize != (Py_ssize_t)sizeof(double)) {
+        return 0;
+    }
+    return (fmt[0] == 'd' && fmt[1] == '\0') ||
+           ((fmt[0] == '@' || fmt[0] == '=') && fmt[1] == 'd' && fmt[2] == '\0');
+}
+
+static inline int
+mv_format_is_int64(const Py_buffer *view)
+{
+    const char *fmt = view->format;
+    if (fmt == NULL || view->itemsize != (Py_ssize_t)sizeof(int64_t)) {
+        return 0;
+    }
+    char c = (fmt[0] == '@' || fmt[0] == '=') ? fmt[1] : fmt[0];
+    char end = (fmt[0] == '@' || fmt[0] == '=') ? fmt[2] : fmt[1];
+    return end == '\0' && (c == 'q' || (c == 'l' && sizeof(long) == sizeof(int64_t)));
+}
+
+static inline int
+mv_format_is_uint8(const Py_buffer *view)
+{
+    const char *fmt = view->format;
+    if (view->itemsize != 1) {
+        return 0;
+    }
+    return fmt == NULL ||
+           (fmt[0] == 'B' && fmt[1] == '\0') ||
+           ((fmt[0] == '@' || fmt[0] == '=') && fmt[1] == 'B' && fmt[2] == '\0');
+}
+
+static int
+mv1d_double_subscr_guard(PyObject *lhs, PyObject *rhs)
+{
+    if (!PyMemoryView_Check(lhs) || !is_compactlong(rhs)) {
+        return 0;
+    }
+    PyMemoryViewObject *mv = (PyMemoryViewObject *)lhs;
+    if ((mv->flags & (_Py_MEMORYVIEW_RELEASED | _Py_MEMORYVIEW_PIL)) != 0 ||
+        mv->view.ndim != 1 || mv->view.suboffsets != NULL ||
+        !mv_format_is_double(&mv->view))
+    {
+        return 0;
+    }
+    Py_ssize_t idx = _PyLong_CompactValue((PyLongObject *)rhs);
+    Py_ssize_t len = mv->view.shape[0];
+    if (idx < 0) {
+        idx += len;
+    }
+    return (idx >= 0 && idx < len);
+}
+
+static PyObject *
+mv1d_double_subscr(PyObject *lhs, PyObject *rhs)
+{
+    PyMemoryViewObject *mv = (PyMemoryViewObject *)lhs;
+    Py_ssize_t idx = _PyLong_CompactValue((PyLongObject *)rhs);
+    if (idx < 0) {
+        idx += mv->view.shape[0];
+    }
+    const char *ptr = (const char *)mv->view.buf + idx * mv->view.strides[0];
+    double val;
+    memcpy(&val, ptr, sizeof(double));
+    return float_from_double_fast(val);
+}
+
+static int
+mv1d_int64_subscr_guard(PyObject *lhs, PyObject *rhs)
+{
+    if (!PyMemoryView_Check(lhs) || !is_compactlong(rhs)) {
+        return 0;
+    }
+    PyMemoryViewObject *mv = (PyMemoryViewObject *)lhs;
+    if ((mv->flags & (_Py_MEMORYVIEW_RELEASED | _Py_MEMORYVIEW_PIL)) != 0 ||
+        mv->view.ndim != 1 || mv->view.suboffsets != NULL ||
+        !mv_format_is_int64(&mv->view))
+    {
+        return 0;
+    }
+    Py_ssize_t idx = _PyLong_CompactValue((PyLongObject *)rhs);
+    Py_ssize_t len = mv->view.shape[0];
+    if (idx < 0) {
+        idx += len;
+    }
+    return (idx >= 0 && idx < len);
+}
+
+static PyObject *
+mv1d_int64_subscr(PyObject *lhs, PyObject *rhs)
+{
+    PyMemoryViewObject *mv = (PyMemoryViewObject *)lhs;
+    Py_ssize_t idx = _PyLong_CompactValue((PyLongObject *)rhs);
+    if (idx < 0) {
+        idx += mv->view.shape[0];
+    }
+    const char *ptr = (const char *)mv->view.buf + idx * mv->view.strides[0];
+    int64_t val;
+    memcpy(&val, ptr, sizeof(int64_t));
+    return compactlong_from_ssize_t((Py_ssize_t)val);
+}
+
+static int
+mv1d_uint8_subscr_guard(PyObject *lhs, PyObject *rhs)
+{
+    if (!PyMemoryView_Check(lhs) || !is_compactlong(rhs)) {
+        return 0;
+    }
+    PyMemoryViewObject *mv = (PyMemoryViewObject *)lhs;
+    if ((mv->flags & (_Py_MEMORYVIEW_RELEASED | _Py_MEMORYVIEW_PIL)) != 0 ||
+        mv->view.ndim != 1 || mv->view.suboffsets != NULL ||
+        !mv_format_is_uint8(&mv->view))
+    {
+        return 0;
+    }
+    Py_ssize_t idx = _PyLong_CompactValue((PyLongObject *)rhs);
+    Py_ssize_t len = mv->view.shape[0];
+    if (idx < 0) {
+        idx += len;
+    }
+    return (idx >= 0 && idx < len);
+}
+
+static PyObject *
+mv1d_uint8_subscr(PyObject *lhs, PyObject *rhs)
+{
+    PyMemoryViewObject *mv = (PyMemoryViewObject *)lhs;
+    Py_ssize_t idx = _PyLong_CompactValue((PyLongObject *)rhs);
+    if (idx < 0) {
+        idx += mv->view.shape[0];
+    }
+    uint8_t val = *((const uint8_t *)mv->view.buf + idx * mv->view.strides[0]);
+    return (PyObject *)&_PyLong_SMALL_INTS[_PY_NSMALLNEGINTS + val];
+}
+
+static int
+mv2d_double_subscr_guard(PyObject *lhs, PyObject *rhs)
+{
+    if (!PyMemoryView_Check(lhs) || !PyTuple_CheckExact(rhs) || PyTuple_GET_SIZE(rhs) != 2) {
+        return 0;
+    }
+    PyObject *i0 = PyTuple_GET_ITEM(rhs, 0);
+    PyObject *i1 = PyTuple_GET_ITEM(rhs, 1);
+    if (!is_compactlong(i0) || !is_compactlong(i1)) {
+        return 0;
+    }
+    PyMemoryViewObject *mv = (PyMemoryViewObject *)lhs;
+    if ((mv->flags & (_Py_MEMORYVIEW_RELEASED | _Py_MEMORYVIEW_PIL)) != 0 ||
+        mv->view.ndim != 2 || mv->view.suboffsets != NULL ||
+        !mv_format_is_double(&mv->view))
+    {
+        return 0;
+    }
+    Py_ssize_t r = _PyLong_CompactValue((PyLongObject *)i0);
+    Py_ssize_t c = _PyLong_CompactValue((PyLongObject *)i1);
+    Py_ssize_t nr = mv->view.shape[0];
+    Py_ssize_t nc = mv->view.shape[1];
+    if (r < 0) {
+        r += nr;
+    }
+    if (c < 0) {
+        c += nc;
+    }
+    return (r >= 0 && r < nr && c >= 0 && c < nc);
+}
+
+static PyObject *
+mv2d_double_subscr(PyObject *lhs, PyObject *rhs)
+{
+    PyMemoryViewObject *mv = (PyMemoryViewObject *)lhs;
+    Py_ssize_t r = _PyLong_CompactValue((PyLongObject *)PyTuple_GET_ITEM(rhs, 0));
+    Py_ssize_t c = _PyLong_CompactValue((PyLongObject *)PyTuple_GET_ITEM(rhs, 1));
+    if (r < 0) {
+        r += mv->view.shape[0];
+    }
+    if (c < 0) {
+        c += mv->view.shape[1];
+    }
+    const char *ptr = (const char *)mv->view.buf +
+                      r * mv->view.strides[0] +
+                      c * mv->view.strides[1];
+    double val;
+    memcpy(&val, ptr, sizeof(double));
+    return float_from_double_fast(val);
+}
+
+static int
+mv2d_int64_subscr_guard(PyObject *lhs, PyObject *rhs)
+{
+    if (!PyMemoryView_Check(lhs) || !PyTuple_CheckExact(rhs) || PyTuple_GET_SIZE(rhs) != 2) {
+        return 0;
+    }
+    PyObject *i0 = PyTuple_GET_ITEM(rhs, 0);
+    PyObject *i1 = PyTuple_GET_ITEM(rhs, 1);
+    if (!is_compactlong(i0) || !is_compactlong(i1)) {
+        return 0;
+    }
+    PyMemoryViewObject *mv = (PyMemoryViewObject *)lhs;
+    if ((mv->flags & (_Py_MEMORYVIEW_RELEASED | _Py_MEMORYVIEW_PIL)) != 0 ||
+        mv->view.ndim != 2 || mv->view.suboffsets != NULL ||
+        !mv_format_is_int64(&mv->view))
+    {
+        return 0;
+    }
+    Py_ssize_t r = _PyLong_CompactValue((PyLongObject *)i0);
+    Py_ssize_t c = _PyLong_CompactValue((PyLongObject *)i1);
+    Py_ssize_t nr = mv->view.shape[0];
+    Py_ssize_t nc = mv->view.shape[1];
+    if (r < 0) {
+        r += nr;
+    }
+    if (c < 0) {
+        c += nc;
+    }
+    return (r >= 0 && r < nr && c >= 0 && c < nc);
+}
+
+static PyObject *
+mv2d_int64_subscr(PyObject *lhs, PyObject *rhs)
+{
+    PyMemoryViewObject *mv = (PyMemoryViewObject *)lhs;
+    Py_ssize_t r = _PyLong_CompactValue((PyLongObject *)PyTuple_GET_ITEM(rhs, 0));
+    Py_ssize_t c = _PyLong_CompactValue((PyLongObject *)PyTuple_GET_ITEM(rhs, 1));
+    if (r < 0) {
+        r += mv->view.shape[0];
+    }
+    if (c < 0) {
+        c += mv->view.shape[1];
+    }
+    const char *ptr = (const char *)mv->view.buf +
+                      r * mv->view.strides[0] +
+                      c * mv->view.strides[1];
+    int64_t val;
+    memcpy(&val, ptr, sizeof(int64_t));
+    return compactlong_from_ssize_t((Py_ssize_t)val);
+}
+
+typedef struct {
+    char typecode[3];
+    int itemsize;
+} _PyArrayDescrPrefix;
+
+typedef struct {
+    PyObject_VAR_HEAD
+    char *ob_item;
+    Py_ssize_t allocated;
+    const _PyArrayDescrPrefix *ob_descr;
+    PyObject *weakreflist;
+    Py_ssize_t ob_exports;
+} _PyArrayObjectLayout;
+
+static inline int
+is_exact_array_object(PyObject *obj)
+{
+    PyTypeObject *tp = Py_TYPE(obj);
+    return ((tp->tp_flags & Py_TPFLAGS_IMMUTABLETYPE) != 0 &&
+            tp->tp_basicsize == (Py_ssize_t)sizeof(_PyArrayObjectLayout) &&
+            tp->tp_as_buffer != NULL &&
+            tp->tp_name[0] == 'a' &&
+            strcmp(tp->tp_name, "array.array") == 0);
+}
+
+static int
+array_double_subscr_guard(PyObject *lhs, PyObject *rhs)
+{
+    if (!is_compactlong(rhs) || !is_exact_array_object(lhs)) {
+        return 0;
+    }
+    _PyArrayObjectLayout *ao = (_PyArrayObjectLayout *)lhs;
+    if (ao->ob_descr == NULL ||
+        ao->ob_descr->typecode[0] != 'd' ||
+        ao->ob_descr->typecode[1] != '\0' ||
+        ao->ob_descr->itemsize != (int)sizeof(double))
+    {
+        return 0;
+    }
+    Py_ssize_t idx = _PyLong_CompactValue((PyLongObject *)rhs);
+    Py_ssize_t len = Py_SIZE(ao);
+    if (idx < 0) {
+        idx += len;
+    }
+    return (idx >= 0 && idx < len);
+}
+
+static PyObject *
+array_double_subscr(PyObject *lhs, PyObject *rhs)
+{
+    _PyArrayObjectLayout *ao = (_PyArrayObjectLayout *)lhs;
+    Py_ssize_t idx = _PyLong_CompactValue((PyLongObject *)rhs);
+    if (idx < 0) {
+        idx += Py_SIZE(ao);
+    }
+    double val = ((const double *)ao->ob_item)[idx];
+    return float_from_double_fast(val);
+}
+
+static int
+array_int64_subscr_guard(PyObject *lhs, PyObject *rhs)
+{
+    if (!is_compactlong(rhs) || !is_exact_array_object(lhs)) {
+        return 0;
+    }
+    _PyArrayObjectLayout *ao = (_PyArrayObjectLayout *)lhs;
+    if (ao->ob_descr == NULL ||
+        ao->ob_descr->typecode[1] != '\0' ||
+        ao->ob_descr->itemsize != (int)sizeof(int64_t) ||
+        !(ao->ob_descr->typecode[0] == 'q' ||
+          (ao->ob_descr->typecode[0] == 'l' && sizeof(long) == sizeof(int64_t))))
+    {
+        return 0;
+    }
+    Py_ssize_t idx = _PyLong_CompactValue((PyLongObject *)rhs);
+    Py_ssize_t len = Py_SIZE(ao);
+    if (idx < 0) {
+        idx += len;
+    }
+    return (idx >= 0 && idx < len);
+}
+
+static PyObject *
+array_int64_subscr(PyObject *lhs, PyObject *rhs)
+{
+    _PyArrayObjectLayout *ao = (_PyArrayObjectLayout *)lhs;
+    Py_ssize_t idx = _PyLong_CompactValue((PyLongObject *)rhs);
+    if (idx < 0) {
+        idx += Py_SIZE(ao);
+    }
+    int64_t val = ((const int64_t *)ao->ob_item)[idx];
+    return compactlong_from_ssize_t((Py_ssize_t)val);
+}
+
+static int
+bytes_int_subscr_guard(PyObject *lhs, PyObject *rhs)
+{
+    if (!PyBytes_CheckExact(lhs) || !is_compactlong(rhs)) {
+        return 0;
+    }
+    Py_ssize_t idx = _PyLong_CompactValue((PyLongObject *)rhs);
+    Py_ssize_t len = PyBytes_GET_SIZE(lhs);
+    if (idx < 0) {
+        idx += len;
+    }
+    return (idx >= 0 && idx < len);
+}
+
+static PyObject *
+bytes_int_subscr(PyObject *lhs, PyObject *rhs)
+{
+    Py_ssize_t idx = _PyLong_CompactValue((PyLongObject *)rhs);
+    if (idx < 0) {
+        idx += PyBytes_GET_SIZE(lhs);
+    }
+    uint8_t val = (uint8_t)PyBytes_AS_STRING(lhs)[idx];
+    return (PyObject *)&_PyLong_SMALL_INTS[_PY_NSMALLNEGINTS + val];
+}
+
+static int
+bytearray_int_subscr_guard(PyObject *lhs, PyObject *rhs)
+{
+    if (!PyByteArray_CheckExact(lhs) || !is_compactlong(rhs)) {
+        return 0;
+    }
+    Py_ssize_t idx = _PyLong_CompactValue((PyLongObject *)rhs);
+    Py_ssize_t len = PyByteArray_GET_SIZE(lhs);
+    if (idx < 0) {
+        idx += len;
+    }
+    return (idx >= 0 && idx < len);
+}
+
+static PyObject *
+bytearray_int_subscr(PyObject *lhs, PyObject *rhs)
+{
+    Py_ssize_t idx = _PyLong_CompactValue((PyLongObject *)rhs);
+    if (idx < 0) {
+        idx += PyByteArray_GET_SIZE(lhs);
+    }
+    uint8_t val = (uint8_t)PyByteArray_AS_STRING(lhs)[idx];
+    return (PyObject *)&_PyLong_SMALL_INTS[_PY_NSMALLNEGINTS + val];
+}
+
 static _PyBinaryOpSpecializationDescr binaryop_extend_descrs[] = {
     /* long-long bitwise and shift operations (1-digit, 2-digit, and multi-digit fallback) */
     {NB_OR, NULL, long_or_fast, &PyLong_Type, 1, &PyLong_Type, &PyLong_Type},
@@ -2646,7 +3182,990 @@ static _PyBinaryOpSpecializationDescr binaryop_extend_descrs[] = {
     {NB_INPLACE_ADD, NULL, long_add_fast, &PyLong_Type, 1, &PyLong_Type, &PyLong_Type},
     {NB_INPLACE_SUBTRACT, NULL, long_subtract_fast, &PyLong_Type, 1, &PyLong_Type, &PyLong_Type},
     {NB_INPLACE_MULTIPLY, NULL, long_multiply_fast, &PyLong_Type, 1, &PyLong_Type, &PyLong_Type},
+
+    /* complex-complex arithmetic */
+    {NB_ADD, NULL, complex_add_fast, &PyComplex_Type, 1, &PyComplex_Type, &PyComplex_Type},
+    {NB_SUBTRACT, NULL, complex_sub_fast, &PyComplex_Type, 1, &PyComplex_Type, &PyComplex_Type},
+    {NB_MULTIPLY, NULL, complex_mul_fast, &PyComplex_Type, 1, &PyComplex_Type, &PyComplex_Type},
+    {NB_TRUE_DIVIDE, complex_nonzero_guard, complex_div_fast, &PyComplex_Type, 1, &PyComplex_Type, &PyComplex_Type},
+    {NB_INPLACE_ADD, NULL, complex_add_fast, &PyComplex_Type, 1, &PyComplex_Type, &PyComplex_Type},
+    {NB_INPLACE_SUBTRACT, NULL, complex_sub_fast, &PyComplex_Type, 1, &PyComplex_Type, &PyComplex_Type},
+    {NB_INPLACE_MULTIPLY, NULL, complex_mul_fast, &PyComplex_Type, 1, &PyComplex_Type, &PyComplex_Type},
+    {NB_INPLACE_TRUE_DIVIDE, complex_nonzero_guard, complex_div_fast, &PyComplex_Type, 1, &PyComplex_Type, &PyComplex_Type},
+
+    /* complex-float & float-complex arithmetic */
+    {NB_ADD, NULL, complex_float_add_fast, &PyComplex_Type, 1, &PyComplex_Type, &PyFloat_Type},
+    {NB_SUBTRACT, NULL, complex_float_sub_fast, &PyComplex_Type, 1, &PyComplex_Type, &PyFloat_Type},
+    {NB_MULTIPLY, NULL, complex_float_mul_fast, &PyComplex_Type, 1, &PyComplex_Type, &PyFloat_Type},
+    {NB_TRUE_DIVIDE, complex_float_nonzero_guard, complex_float_div_fast, &PyComplex_Type, 1, &PyComplex_Type, &PyFloat_Type},
+    {NB_INPLACE_ADD, NULL, complex_float_add_fast, &PyComplex_Type, 1, &PyComplex_Type, &PyFloat_Type},
+    {NB_INPLACE_SUBTRACT, NULL, complex_float_sub_fast, &PyComplex_Type, 1, &PyComplex_Type, &PyFloat_Type},
+    {NB_INPLACE_MULTIPLY, NULL, complex_float_mul_fast, &PyComplex_Type, 1, &PyComplex_Type, &PyFloat_Type},
+    {NB_INPLACE_TRUE_DIVIDE, complex_float_nonzero_guard, complex_float_div_fast, &PyComplex_Type, 1, &PyComplex_Type, &PyFloat_Type},
+    {NB_ADD, NULL, float_complex_add_fast, &PyComplex_Type, 1, &PyFloat_Type, &PyComplex_Type},
+    {NB_SUBTRACT, NULL, float_complex_sub_fast, &PyComplex_Type, 1, &PyFloat_Type, &PyComplex_Type},
+    {NB_MULTIPLY, NULL, float_complex_mul_fast, &PyComplex_Type, 1, &PyFloat_Type, &PyComplex_Type},
+    {NB_TRUE_DIVIDE, float_complex_nonzero_guard, float_complex_div_fast, &PyComplex_Type, 1, &PyFloat_Type, &PyComplex_Type},
+    {NB_INPLACE_ADD, NULL, float_complex_add_fast, &PyComplex_Type, 1, &PyFloat_Type, &PyComplex_Type},
+    {NB_INPLACE_SUBTRACT, NULL, float_complex_sub_fast, &PyComplex_Type, 1, &PyFloat_Type, &PyComplex_Type},
+    {NB_INPLACE_MULTIPLY, NULL, float_complex_mul_fast, &PyComplex_Type, 1, &PyFloat_Type, &PyComplex_Type},
+    {NB_INPLACE_TRUE_DIVIDE, float_complex_nonzero_guard, float_complex_div_fast, &PyComplex_Type, 1, &PyFloat_Type, &PyComplex_Type},
+
+    /* native typed buffer indexing: memoryview (1D & 2D), array.array, bytes, bytearray */
+    {NB_SUBSCR, mv1d_double_subscr_guard, mv1d_double_subscr, &PyFloat_Type, 1, &PyMemoryView_Type, &PyLong_Type},
+    {NB_SUBSCR, mv1d_int64_subscr_guard, mv1d_int64_subscr, &PyLong_Type, 1, &PyMemoryView_Type, &PyLong_Type},
+    {NB_SUBSCR, mv1d_uint8_subscr_guard, mv1d_uint8_subscr, &PyLong_Type, 1, &PyMemoryView_Type, &PyLong_Type},
+    {NB_SUBSCR, mv2d_double_subscr_guard, mv2d_double_subscr, &PyFloat_Type, 1, &PyMemoryView_Type, &PyTuple_Type},
+    {NB_SUBSCR, mv2d_int64_subscr_guard, mv2d_int64_subscr, &PyLong_Type, 1, &PyMemoryView_Type, &PyTuple_Type},
+    {NB_SUBSCR, array_double_subscr_guard, array_double_subscr, &PyFloat_Type, 1, NULL, &PyLong_Type},
+    {NB_SUBSCR, array_int64_subscr_guard, array_int64_subscr, &PyLong_Type, 1, NULL, &PyLong_Type},
+    {NB_SUBSCR, bytes_int_subscr_guard, bytes_int_subscr, &PyLong_Type, 1, &PyBytes_Type, &PyLong_Type},
+    {NB_SUBSCR, bytearray_int_subscr_guard, bytearray_int_subscr, &PyLong_Type, 1, &PyByteArray_Type, &PyLong_Type},
 };
+
+static PyObject *
+binop_oparg_to_dunder_name(int oparg)
+{
+    switch (oparg) {
+        case NB_ADD:              return &_Py_ID(__add__);
+        case NB_AND:              return &_Py_ID(__and__);
+        case NB_FLOOR_DIVIDE:     return &_Py_ID(__floordiv__);
+        case NB_LSHIFT:           return &_Py_ID(__lshift__);
+        case NB_MATRIX_MULTIPLY:  return &_Py_ID(__matmul__);
+        case NB_MULTIPLY:         return &_Py_ID(__mul__);
+        case NB_REMAINDER:        return &_Py_ID(__mod__);
+        case NB_OR:               return &_Py_ID(__or__);
+        case NB_POWER:            return &_Py_ID(__pow__);
+        case NB_RSHIFT:           return &_Py_ID(__rshift__);
+        case NB_SUBTRACT:         return &_Py_ID(__sub__);
+        case NB_TRUE_DIVIDE:      return &_Py_ID(__truediv__);
+        case NB_XOR:              return &_Py_ID(__xor__);
+        case NB_INPLACE_ADD:             return &_Py_ID(__iadd__);
+        case NB_INPLACE_AND:             return &_Py_ID(__iand__);
+        case NB_INPLACE_FLOOR_DIVIDE:    return &_Py_ID(__ifloordiv__);
+        case NB_INPLACE_LSHIFT:          return &_Py_ID(__ilshift__);
+        case NB_INPLACE_MATRIX_MULTIPLY: return &_Py_ID(__imatmul__);
+        case NB_INPLACE_MULTIPLY:        return &_Py_ID(__imul__);
+        case NB_INPLACE_REMAINDER:       return &_Py_ID(__imod__);
+        case NB_INPLACE_OR:              return &_Py_ID(__ior__);
+        case NB_INPLACE_POWER:           return &_Py_ID(__ipow__);
+        case NB_INPLACE_RSHIFT:          return &_Py_ID(__irshift__);
+        case NB_INPLACE_SUBTRACT:        return &_Py_ID(__isub__);
+        case NB_INPLACE_TRUE_DIVIDE:     return &_Py_ID(__itruediv__);
+        case NB_INPLACE_XOR:             return &_Py_ID(__ixor__);
+        default:                  return NULL;
+    }
+}
+
+static PyObject *
+binop_base_oparg_to_dunder_name(int oparg)
+{
+    switch (oparg) {
+        case NB_INPLACE_ADD:             return &_Py_ID(__add__);
+        case NB_INPLACE_AND:             return &_Py_ID(__and__);
+        case NB_INPLACE_FLOOR_DIVIDE:    return &_Py_ID(__floordiv__);
+        case NB_INPLACE_LSHIFT:          return &_Py_ID(__lshift__);
+        case NB_INPLACE_MATRIX_MULTIPLY: return &_Py_ID(__matmul__);
+        case NB_INPLACE_MULTIPLY:        return &_Py_ID(__mul__);
+        case NB_INPLACE_REMAINDER:       return &_Py_ID(__mod__);
+        case NB_INPLACE_OR:              return &_Py_ID(__ior__);
+        case NB_INPLACE_POWER:           return &_Py_ID(__pow__);
+        case NB_INPLACE_RSHIFT:          return &_Py_ID(__rshift__);
+        case NB_INPLACE_SUBTRACT:        return &_Py_ID(__sub__);
+        case NB_INPLACE_TRUE_DIVIDE:     return &_Py_ID(__truediv__);
+        case NB_INPLACE_XOR:             return &_Py_ID(__xor__);
+        default:                         return NULL;
+    }
+}
+
+static PyObject *
+binop_lookup_global(PyFunctionObject *func, PyObject *name)
+{
+    if (func->func_globals != NULL && PyDict_CheckExact(func->func_globals)) {
+        PyObject *v = PyDict_GetItemWithError(func->func_globals, name);
+        if (v != NULL) {
+            return v;
+        }
+        if (PyErr_Occurred()) {
+            PyErr_Clear();
+            return NULL;
+        }
+    }
+    if (func->func_builtins != NULL && PyDict_CheckExact(func->func_builtins)) {
+        PyObject *v = PyDict_GetItemWithError(func->func_builtins, name);
+        if (v != NULL) {
+            return v;
+        }
+        if (PyErr_Occurred()) {
+            PyErr_Clear();
+            return NULL;
+        }
+    }
+    return NULL;
+}
+
+static int
+binop_range_safe_from_notimplemented(PyFunctionObject *func, PyCodeObject *fcode,
+                                     int start_idx, int end_idx, int ni_name_idx)
+{
+    _Py_CODEUNIT *code = _PyCode_CODE(fcode);
+    int nnames = (int)PyTuple_GET_SIZE(fcode->co_names);
+    for (int i = start_idx; i < end_idx; ) {
+        uint8_t raw_op = FT_ATOMIC_LOAD_UINT8_RELAXED(code[i].op.code);
+        uint8_t op = _PyOpcode_Deopt[raw_op];
+        int oparg = code[i].op.arg;
+        while (op == EXTENDED_ARG && i + 1 < end_idx) {
+            i++;
+            raw_op = FT_ATOMIC_LOAD_UINT8_RELAXED(code[i].op.code);
+            op = _PyOpcode_Deopt[raw_op];
+            oparg = (oparg << 8) | code[i].op.arg;
+        }
+        int step = 1 + _PyOpcode_Caches[op];
+        if (op == LOAD_GLOBAL) {
+            int name_idx = oparg >> 1;
+            if (name_idx == ni_name_idx) {
+                return 0;
+            }
+            if (name_idx >= 0 && name_idx < nnames) {
+                PyObject *g = binop_lookup_global(func, PyTuple_GET_ITEM(fcode->co_names, name_idx));
+                if (g == NULL || g == Py_NotImplemented ||
+                    !(PyType_Check(g) || PyCFunction_Check(g) || PyModule_Check(g)))
+                {
+                    return 0;
+                }
+            }
+        }
+        else if (op == CALL_FUNCTION_EX || op == SEND || op == YIELD_VALUE) {
+            return 0;
+        }
+        i += step;
+    }
+    return 1;
+}
+
+static int
+binop_next_inst(const _Py_CODEUNIT *code, int code_len, int i, uint8_t *op_out, int *oparg_out)
+{
+    while (i < code_len) {
+        uint8_t raw_op = FT_ATOMIC_LOAD_UINT8_RELAXED(code[i].op.code);
+        uint8_t op = _PyOpcode_Deopt[raw_op];
+        int oparg = code[i].op.arg;
+        while (op == EXTENDED_ARG && i + 1 < code_len) {
+            i++;
+            raw_op = FT_ATOMIC_LOAD_UINT8_RELAXED(code[i].op.code);
+            op = _PyOpcode_Deopt[raw_op];
+            oparg = (oparg << 8) | code[i].op.arg;
+        }
+        int next_i = i + 1 + _PyOpcode_Caches[op];
+        if (op == RESUME || op == NOP || op == NOT_TAKEN) {
+            i = next_i;
+            continue;
+        }
+        *op_out = op;
+        *oparg_out = oparg;
+        return next_i;
+    }
+    return -1;
+}
+
+static int
+binop_dunder_safe_from_notimplemented(PyFunctionObject *func, PyCodeObject *fcode,
+                                      PyTypeObject *rhs_tp,
+                                      int *out_start, int *out_end)
+{
+    if (fcode->co_nfreevars > 0 || fcode->co_ncellvars > 0 || func->func_closure != NULL) {
+        return 0;
+    }
+    Py_ssize_t nconsts = PyTuple_GET_SIZE(fcode->co_consts);
+    for (Py_ssize_t i = 0; i < nconsts; i++) {
+        if (PyTuple_GET_ITEM(fcode->co_consts, i) == Py_NotImplemented) {
+            return 0;
+        }
+    }
+    int ni_name_idx = -1;
+    int isi_name_idx = -1;
+    Py_ssize_t nnames = PyTuple_GET_SIZE(fcode->co_names);
+    for (Py_ssize_t i = 0; i < nnames; i++) {
+        PyObject *nm = PyTuple_GET_ITEM(fcode->co_names, i);
+        if (PyUnicode_CheckExact(nm)) {
+            if (_PyUnicode_EqualToASCIIString(nm, "NotImplemented")) {
+                ni_name_idx = (int)i;
+            }
+            else if (_PyUnicode_EqualToASCIIString(nm, "isinstance")) {
+                isi_name_idx = (int)i;
+            }
+        }
+    }
+    int code_len = (int)Py_SIZE(fcode);
+    if (ni_name_idx < 0 && isi_name_idx < 0) {
+        if (!binop_range_safe_from_notimplemented(func, fcode, 0, code_len, -1)) {
+            return 0;
+        }
+        *out_start = 0;
+        *out_end = code_len;
+        return 1;
+    }
+    if (isi_name_idx < 0) {
+        return 0;
+    }
+    PyObject *isi_obj = binop_lookup_global(func, PyTuple_GET_ITEM(fcode->co_names, isi_name_idx));
+    if (isi_obj == NULL || !PyCFunction_Check(isi_obj)) {
+        return 0;
+    }
+
+    const _Py_CODEUNIT *code = _PyCode_CODE(fcode);
+    int cur = 0;
+    for (int branch = 0; branch < 4 && cur >= 0 && cur < code_len; branch++) {
+        int branch_head = cur;
+        uint8_t op = 0;
+        int oparg = 0;
+        cur = binop_next_inst(code, code_len, cur, &op, &oparg);
+        if (cur < 0) {
+            break;
+        }
+        if (op != LOAD_GLOBAL || (oparg >> 1) != isi_name_idx) {
+            if (branch > 0 &&
+                binop_range_safe_from_notimplemented(func, fcode, branch_head, code_len, ni_name_idx))
+            {
+                *out_start = branch_head;
+                *out_end = code_len;
+                return 1;
+            }
+            break;
+        }
+        cur = binop_next_inst(code, code_len, cur, &op, &oparg);
+        if (cur < 0 || (op != LOAD_FAST && op != LOAD_FAST_BORROW) || oparg != 1) {
+            return 0;
+        }
+        int matched = 0;
+        int ntypes = 0;
+        while (ntypes < 4) {
+            cur = binop_next_inst(code, code_len, cur, &op, &oparg);
+            if (cur < 0) {
+                return 0;
+            }
+            if (op == LOAD_GLOBAL) {
+                int tidx = oparg >> 1;
+                if (tidx < 0 || tidx >= nnames) {
+                    return 0;
+                }
+                PyObject *tobj = binop_lookup_global(func, PyTuple_GET_ITEM(fcode->co_names, tidx));
+                if (tobj == NULL || !PyType_Check(tobj)) {
+                    return 0;
+                }
+                if (PyType_IsSubtype(rhs_tp, (PyTypeObject *)tobj)) {
+                    matched = 1;
+                }
+                ntypes++;
+            }
+            else if (op == BUILD_TUPLE && oparg == ntypes && ntypes >= 2) {
+                cur = binop_next_inst(code, code_len, cur, &op, &oparg);
+                break;
+            }
+            else if (op == CALL && ntypes == 1) {
+                break;
+            }
+            else {
+                return 0;
+            }
+        }
+        if (cur < 0 || op != CALL || oparg != 2) {
+            return 0;
+        }
+        cur = binop_next_inst(code, code_len, cur, &op, &oparg);
+        if (cur < 0) {
+            return 0;
+        }
+        if (op == TO_BOOL) {
+            cur = binop_next_inst(code, code_len, cur, &op, &oparg);
+            if (cur < 0) {
+                return 0;
+            }
+        }
+        if (op == POP_JUMP_IF_TRUE) {
+            int target_i = cur + oparg;
+            if (!matched || target_i <= cur || target_i >= code_len) {
+                return 0;
+            }
+            if (!binop_range_safe_from_notimplemented(func, fcode, target_i, code_len, ni_name_idx)) {
+                return 0;
+            }
+            *out_start = target_i;
+            *out_end = code_len;
+            return 1;
+        }
+        else if (op == POP_JUMP_IF_FALSE) {
+            int target_i = cur + oparg;
+            if (target_i <= cur || target_i > code_len) {
+                return 0;
+            }
+            if (matched) {
+                uint8_t prev_op = _PyOpcode_Deopt[FT_ATOMIC_LOAD_UINT8_RELAXED(code[target_i - 1].op.code)];
+                if (prev_op != RETURN_VALUE) {
+                    return 0;
+                }
+                if (!binop_range_safe_from_notimplemented(func, fcode, cur, target_i, ni_name_idx)) {
+                    return 0;
+                }
+                *out_start = cur;
+                *out_end = target_i;
+                return 1;
+            }
+            cur = target_i;
+        }
+        else {
+            break;
+        }
+    }
+    if (ni_name_idx < 0 && binop_range_safe_from_notimplemented(func, fcode, 0, code_len, -1)) {
+        *out_start = 0;
+        *out_end = code_len;
+        return 1;
+    }
+    return 0;
+}
+
+static int
+binop_inline_math_guard_fallback(PyObject *lhs, PyObject *rhs)
+{
+    (void)lhs;
+    (void)rhs;
+    return 0;
+}
+
+static PyObject *
+binop_inline_math_action_fallback(PyObject *lhs, PyObject *rhs)
+{
+    (void)lhs;
+    (void)rhs;
+    return NULL;
+}
+
+static _PyBinaryOpSpecializationDescr _Py_InlineMathBinOp_Descr = {
+    .oparg = 0,
+    .lhs_type = NULL,
+    .rhs_type = NULL,
+    .guard = binop_inline_math_guard_fallback,
+    .action = binop_inline_math_action_fallback,
+    .result_type = NULL,
+    .result_unique = 2,
+};
+
+static int
+binop_lookup_slot_offset(PyTypeObject *tp, PyObject *attr_name, int is_store, uint16_t *out_offset)
+{
+    if (tp == NULL || attr_name == NULL || !PyUnicode_CheckExact(attr_name)) {
+        return 0;
+    }
+    if (tp->tp_getattro != PyObject_GenericGetAttr) {
+        return 0;
+    }
+    if (is_store && tp->tp_setattro != PyObject_GenericSetAttr) {
+        return 0;
+    }
+    unsigned int dummy_ver = 0;
+    PyObject *descr = _PyType_LookupRefAndVersion(tp, attr_name, &dummy_ver);
+    if (descr == NULL) {
+        return 0;
+    }
+    if (!Py_IS_TYPE(descr, &PyMemberDescr_Type)) {
+        Py_DECREF(descr);
+        return 0;
+    }
+    PyMemberDescrObject *member = (PyMemberDescrObject *)descr;
+    struct PyMemberDef *dmem = member->d_member;
+    int ok = 0;
+    if (PyType_IsSubtype(tp, member->d_common.d_type) &&
+        (dmem->type == Py_T_OBJECT_EX || dmem->type == _Py_T_OBJECT) &&
+        !(dmem->flags & (_Py_AFTER_ITEMS | Py_AUDIT_READ)) &&
+        (!is_store || !(dmem->flags & Py_READONLY)) &&
+        dmem->offset > 0 && dmem->offset <= 0xFFF)
+    {
+        *out_offset = (uint16_t)dmem->offset;
+        ok = 1;
+    }
+    Py_DECREF(descr);
+    return ok;
+}
+
+static void
+classify_std_binop_plan(_PyBinOpInlinePlan *plan)
+{
+    plan->std_kind = _Py_PLAN_STD_NONE;
+    if (plan->is_inplace) {
+        return;
+    }
+    if (plan->n_slots == 3 && plan->rpn_len == 9) {
+        uint16_t o0 = plan->init_offsets[0];
+        uint16_t o1 = plan->init_offsets[1];
+        uint16_t o2 = plan->init_offsets[2];
+        if (plan->rhs_mode == 0 &&
+            plan->rpn_op[0] == _Py_RPN_SELF_SLOT  && plan->rpn_arg[0] == o0 &&
+            plan->rpn_op[1] == _Py_RPN_OTHER_SLOT && plan->rpn_arg[1] == o0 &&
+            plan->rpn_op[3] == _Py_RPN_SELF_SLOT  && plan->rpn_arg[3] == o1 &&
+            plan->rpn_op[4] == _Py_RPN_OTHER_SLOT && plan->rpn_arg[4] == o1 &&
+            plan->rpn_op[6] == _Py_RPN_SELF_SLOT  && plan->rpn_arg[6] == o2 &&
+            plan->rpn_op[7] == _Py_RPN_OTHER_SLOT && plan->rpn_arg[7] == o2 &&
+            plan->rpn_op[2] == plan->rpn_op[5] && plan->rpn_op[5] == plan->rpn_op[8])
+        {
+            if (plan->rpn_op[2] == _Py_RPN_ADD) {
+                plan->std_kind = _Py_PLAN_STD_VEC3_ADD;
+            }
+            else if (plan->rpn_op[2] == _Py_RPN_SUB) {
+                plan->std_kind = _Py_PLAN_STD_VEC3_SUB;
+            }
+        }
+        else if (plan->rhs_mode == 1 &&
+                 plan->rpn_op[0] == _Py_RPN_SELF_SLOT && plan->rpn_arg[0] == o0 &&
+                 plan->rpn_op[1] == _Py_RPN_OTHER_SCALAR &&
+                 plan->rpn_op[2] == _Py_RPN_MUL &&
+                 plan->rpn_op[3] == _Py_RPN_SELF_SLOT && plan->rpn_arg[3] == o1 &&
+                 plan->rpn_op[4] == _Py_RPN_OTHER_SCALAR &&
+                 plan->rpn_op[5] == _Py_RPN_MUL &&
+                 plan->rpn_op[6] == _Py_RPN_SELF_SLOT && plan->rpn_arg[6] == o2 &&
+                 plan->rpn_op[7] == _Py_RPN_OTHER_SCALAR &&
+                 plan->rpn_op[8] == _Py_RPN_MUL)
+        {
+            plan->std_kind = _Py_PLAN_STD_VEC3_MUL_SCALAR;
+        }
+    }
+    else if (plan->n_slots == 2 && plan->rhs_mode == 0) {
+        uint16_t o0 = plan->init_offsets[0];
+        uint16_t o1 = plan->init_offsets[1];
+        if (plan->rpn_len == 6 &&
+            plan->rpn_op[0] == _Py_RPN_SELF_SLOT  && plan->rpn_arg[0] == o0 &&
+            plan->rpn_op[1] == _Py_RPN_OTHER_SLOT && plan->rpn_arg[1] == o0 &&
+            plan->rpn_op[3] == _Py_RPN_SELF_SLOT  && plan->rpn_arg[3] == o1 &&
+            plan->rpn_op[4] == _Py_RPN_OTHER_SLOT && plan->rpn_arg[4] == o1 &&
+            plan->rpn_op[2] == plan->rpn_op[5])
+        {
+            if (plan->rpn_op[2] == _Py_RPN_ADD) {
+                plan->std_kind = _Py_PLAN_STD_DUAL_ADD;
+            }
+            else if (plan->rpn_op[2] == _Py_RPN_SUB) {
+                plan->std_kind = _Py_PLAN_STD_DUAL_SUB;
+            }
+        }
+        else if (plan->rpn_len == 10 &&
+                 plan->rpn_op[0] == _Py_RPN_SELF_SLOT  && plan->rpn_arg[0] == o0 &&
+                 plan->rpn_op[1] == _Py_RPN_OTHER_SLOT && plan->rpn_arg[1] == o0 &&
+                 plan->rpn_op[2] == _Py_RPN_MUL &&
+                 plan->rpn_op[3] == _Py_RPN_SELF_SLOT  && plan->rpn_arg[3] == o0 &&
+                 plan->rpn_op[4] == _Py_RPN_OTHER_SLOT && plan->rpn_arg[4] == o1 &&
+                 plan->rpn_op[5] == _Py_RPN_MUL &&
+                 plan->rpn_op[6] == _Py_RPN_SELF_SLOT  && plan->rpn_arg[6] == o1 &&
+                 plan->rpn_op[7] == _Py_RPN_OTHER_SLOT && plan->rpn_arg[7] == o0 &&
+                 plan->rpn_op[8] == _Py_RPN_MUL &&
+                 plan->rpn_op[9] == _Py_RPN_ADD)
+        {
+            plan->std_kind = _Py_PLAN_STD_DUAL_MUL_SAME;
+        }
+    }
+    else if (plan->n_slots == 4 && plan->rpn_len == 28 && plan->rhs_mode == 0) {
+        uint16_t a = plan->init_offsets[0];
+        uint16_t b = plan->init_offsets[1];
+        uint16_t c = plan->init_offsets[2];
+        uint16_t d = plan->init_offsets[3];
+        if (plan->rpn_op[0]  == _Py_RPN_SELF_SLOT  && plan->rpn_arg[0]  == a &&
+            plan->rpn_op[1]  == _Py_RPN_OTHER_SLOT && plan->rpn_arg[1]  == a &&
+            plan->rpn_op[2]  == _Py_RPN_MUL &&
+            plan->rpn_op[3]  == _Py_RPN_SELF_SLOT  && plan->rpn_arg[3]  == b &&
+            plan->rpn_op[4]  == _Py_RPN_OTHER_SLOT && plan->rpn_arg[4]  == c &&
+            plan->rpn_op[5]  == _Py_RPN_MUL &&
+            plan->rpn_op[6]  == _Py_RPN_ADD &&
+            plan->rpn_op[7]  == _Py_RPN_SELF_SLOT  && plan->rpn_arg[7]  == a &&
+            plan->rpn_op[8]  == _Py_RPN_OTHER_SLOT && plan->rpn_arg[8]  == b &&
+            plan->rpn_op[9]  == _Py_RPN_MUL &&
+            plan->rpn_op[10] == _Py_RPN_SELF_SLOT  && plan->rpn_arg[10] == b &&
+            plan->rpn_op[11] == _Py_RPN_OTHER_SLOT && plan->rpn_arg[11] == d &&
+            plan->rpn_op[12] == _Py_RPN_MUL &&
+            plan->rpn_op[13] == _Py_RPN_ADD &&
+            plan->rpn_op[14] == _Py_RPN_SELF_SLOT  && plan->rpn_arg[14] == c &&
+            plan->rpn_op[15] == _Py_RPN_OTHER_SLOT && plan->rpn_arg[15] == a &&
+            plan->rpn_op[16] == _Py_RPN_MUL &&
+            plan->rpn_op[17] == _Py_RPN_SELF_SLOT  && plan->rpn_arg[17] == d &&
+            plan->rpn_op[18] == _Py_RPN_OTHER_SLOT && plan->rpn_arg[18] == c &&
+            plan->rpn_op[19] == _Py_RPN_MUL &&
+            plan->rpn_op[20] == _Py_RPN_ADD &&
+            plan->rpn_op[21] == _Py_RPN_SELF_SLOT  && plan->rpn_arg[21] == c &&
+            plan->rpn_op[22] == _Py_RPN_OTHER_SLOT && plan->rpn_arg[22] == b &&
+            plan->rpn_op[23] == _Py_RPN_MUL &&
+            plan->rpn_op[24] == _Py_RPN_SELF_SLOT  && plan->rpn_arg[24] == d &&
+            plan->rpn_op[25] == _Py_RPN_OTHER_SLOT && plan->rpn_arg[25] == d &&
+            plan->rpn_op[26] == _Py_RPN_MUL &&
+            plan->rpn_op[27] == _Py_RPN_ADD)
+        {
+            plan->std_kind = _Py_PLAN_STD_MAT2_MATMUL;
+        }
+    }
+}
+
+static int
+compile_binop_inline_plan(PyHeapTypeObject *ht, PyFunctionObject *func, PyCodeObject *fcode,
+                          PyObject *lhs, PyObject *rhs, int oparg,
+                          int branch_start, int branch_end)
+{
+    PyTypeObject *lhs_tp = (PyTypeObject *)ht;
+    PyTypeObject *rhs_tp = Py_TYPE(rhs);
+    if (Py_TYPE(lhs_tp) != &PyType_Type ||
+        lhs_tp->tp_new != PyBaseObject_Type.tp_new ||
+        lhs_tp->tp_alloc != PyType_GenericAlloc ||
+        lhs_tp->tp_dictoffset != 0 ||
+        lhs_tp->tp_finalize != NULL ||
+        lhs_tp->tp_del != NULL)
+    {
+        return 0;
+    }
+    uint8_t rhs_mode;
+    if (rhs_tp == lhs_tp) {
+        rhs_mode = 0;
+    }
+    else if (rhs_tp == &PyFloat_Type || rhs_tp == &PyLong_Type) {
+        rhs_mode = 1;
+    }
+    else {
+        return 0;
+    }
+    int plan_slot = _Py_BinOpPlanSlotIndex(oparg, rhs_mode);
+    if (plan_slot < 0) {
+        return 0;
+    }
+    if (PyBytes_GET_SIZE(fcode->co_exceptiontable) != 0) {
+        return 0;
+    }
+
+    _PyBinOpInlinePlan tmp_plan;
+    memset(&tmp_plan, 0, sizeof(tmp_plan));
+    tmp_plan.rhs_mode = rhs_mode;
+    int n_consts = 0;
+
+    const _Py_CODEUNIT *code = _PyCode_CODE(fcode);
+    Py_ssize_t nnames = PyTuple_GET_SIZE(fcode->co_names);
+    Py_ssize_t nconsts = PyTuple_GET_SIZE(fcode->co_consts);
+
+    uint8_t op = 0;
+    int arg = 0;
+    int cur = binop_next_inst(code, branch_end, branch_start, &op, &arg);
+    if (cur < 0) {
+        return 0;
+    }
+
+    /* Case A: Constructive dunder `return Cls(e0, ..., ek-1)` */
+    if (op == LOAD_GLOBAL && (arg & 1) == 1) {
+        int cls_name_idx = arg >> 1;
+        if (cls_name_idx < 0 || cls_name_idx >= nnames) {
+            return 0;
+        }
+        PyObject *cls_obj = binop_lookup_global(
+            func, PyTuple_GET_ITEM(fcode->co_names, cls_name_idx));
+        if (cls_obj != (PyObject *)lhs_tp) {
+            return 0;
+        }
+
+        unsigned int init_tp_ver = 0;
+        PyObject *init_obj = get_init_for_simple_managed_python_class(lhs_tp, &init_tp_ver);
+        if (init_obj == NULL || !init_tp_ver) {
+            Py_XDECREF(init_obj);
+            return 0;
+        }
+        PyCodeObject *init_co = (PyCodeObject *)PyFunction_GET_CODE(init_obj);
+        int n_slots = init_co->co_argcount - 1;
+        if (n_slots < 1 || n_slots > _Py_BINOP_MAX_SLOTS ||
+            Py_SIZE(init_co) < 4 + n_slots * 6)
+        {
+            Py_DECREF(init_obj);
+            return 0;
+        }
+        const _Py_CODEUNIT *ic = _PyCode_CODE(init_co);
+        Py_ssize_t init_nnames = PyTuple_GET_SIZE(init_co->co_names);
+        for (int k = 0; k < n_slots; k++) {
+            uint8_t lop = _PyOpcode_Deopt[FT_ATOMIC_LOAD_UINT8_RELAXED(ic[2 + k * 6].op.code)];
+            int larg = ic[2 + k * 6].op.arg;
+            uint8_t sop = _PyOpcode_Deopt[FT_ATOMIC_LOAD_UINT8_RELAXED(ic[3 + k * 6].op.code)];
+            int sarg = ic[3 + k * 6].op.arg;
+            if ((lop != LOAD_FAST_BORROW_LOAD_FAST_BORROW && lop != LOAD_FAST_LOAD_FAST) ||
+                larg != (((k + 1) << 4) | 0) ||
+                sop != STORE_ATTR || sarg < 0 || sarg >= init_nnames)
+            {
+                Py_DECREF(init_obj);
+                return 0;
+            }
+            if (!binop_lookup_slot_offset(lhs_tp, PyTuple_GET_ITEM(init_co->co_names, sarg),
+                                          1, &tmp_plan.init_offsets[k]))
+            {
+                Py_DECREF(init_obj);
+                return 0;
+            }
+            PyObject *cur_val = *(PyObject **)((char *)lhs + tmp_plan.init_offsets[k]);
+            if (cur_val == NULL || !PyFloat_CheckExact(cur_val)) {
+                Py_DECREF(init_obj);
+                return 0;
+            }
+            if (rhs_mode == 0) {
+                PyObject *rhs_val = *(PyObject **)((char *)rhs + tmp_plan.init_offsets[k]);
+                if (rhs_val == NULL || !PyFloat_CheckExact(rhs_val)) {
+                    Py_DECREF(init_obj);
+                    return 0;
+                }
+            }
+        }
+        uint8_t rc_op = _PyOpcode_Deopt[FT_ATOMIC_LOAD_UINT8_RELAXED(ic[2 + n_slots * 6].op.code)];
+        int rc_arg = ic[2 + n_slots * 6].op.arg;
+        uint8_t ret_op = _PyOpcode_Deopt[FT_ATOMIC_LOAD_UINT8_RELAXED(ic[3 + n_slots * 6].op.code)];
+        Py_DECREF(init_obj);
+        if (ret_op != RETURN_VALUE ||
+            !((rc_op == LOAD_COMMON_CONSTANT && rc_arg == CONSTANT_NONE) ||
+              (rc_op == LOAD_CONST &&
+               PyTuple_GET_ITEM(init_co->co_consts, rc_arg) == Py_None)))
+        {
+            return 0;
+        }
+        tmp_plan.n_slots = (uint8_t)n_slots;
+        tmp_plan.is_inplace = 0;
+
+        int stack_depth = 0;
+        int rpn_len = 0;
+        while (cur >= 0 && cur < branch_end) {
+            cur = binop_next_inst(code, branch_end, cur, &op, &arg);
+            if (cur < 0) {
+                return 0;
+            }
+            if (op == CALL) {
+                if (arg != n_slots || stack_depth != n_slots) {
+                    return 0;
+                }
+                cur = binop_next_inst(code, branch_end, cur, &op, &arg);
+                if (cur != branch_end || op != RETURN_VALUE) {
+                    return 0;
+                }
+                tmp_plan.rpn_len = (uint8_t)rpn_len;
+                tmp_plan.enabled = 1;
+                classify_std_binop_plan(&tmp_plan);
+                ht->_spec_cache.inline_plans[plan_slot] = tmp_plan;
+                return 1;
+            }
+            if (rpn_len >= _Py_BINOP_MAX_RPN) {
+                return 0;
+            }
+            if ((op == LOAD_FAST || op == LOAD_FAST_BORROW) && arg == 0) {
+                uint8_t aop = 0;
+                int aarg = 0;
+                cur = binop_next_inst(code, branch_end, cur, &aop, &aarg);
+                if (cur < 0 || aop != LOAD_ATTR || (aarg & 1) != 0 ||
+                    (aarg >> 1) < 0 || (aarg >> 1) >= nnames)
+                {
+                    return 0;
+                }
+                uint16_t off = 0;
+                if (!binop_lookup_slot_offset(lhs_tp, PyTuple_GET_ITEM(fcode->co_names, aarg >> 1),
+                                              0, &off))
+                {
+                    return 0;
+                }
+                tmp_plan.rpn_op[rpn_len] = _Py_RPN_SELF_SLOT;
+                tmp_plan.rpn_arg[rpn_len] = off;
+                rpn_len++;
+                stack_depth++;
+            }
+            else if ((op == LOAD_FAST || op == LOAD_FAST_BORROW) && arg == 1) {
+                if (rhs_mode == 0) {
+                    uint8_t aop = 0;
+                    int aarg = 0;
+                    cur = binop_next_inst(code, branch_end, cur, &aop, &aarg);
+                    if (cur < 0 || aop != LOAD_ATTR || (aarg & 1) != 0 ||
+                        (aarg >> 1) < 0 || (aarg >> 1) >= nnames)
+                    {
+                        return 0;
+                    }
+                    uint16_t off = 0;
+                    if (!binop_lookup_slot_offset(lhs_tp, PyTuple_GET_ITEM(fcode->co_names, aarg >> 1),
+                                                  0, &off))
+                    {
+                        return 0;
+                    }
+                    tmp_plan.rpn_op[rpn_len] = _Py_RPN_OTHER_SLOT;
+                    tmp_plan.rpn_arg[rpn_len] = off;
+                    rpn_len++;
+                    stack_depth++;
+                }
+                else {
+                    tmp_plan.rpn_op[rpn_len] = _Py_RPN_OTHER_SCALAR;
+                    tmp_plan.rpn_arg[rpn_len] = 0;
+                    rpn_len++;
+                    stack_depth++;
+                }
+            }
+            else if (op == LOAD_CONST || op == LOAD_SMALL_INT) {
+                double cval = 0.0;
+                if (op == LOAD_SMALL_INT) {
+                    cval = (double)arg;
+                }
+                else {
+                    if (arg < 0 || arg >= nconsts) {
+                        return 0;
+                    }
+                    PyObject *co = PyTuple_GET_ITEM(fcode->co_consts, arg);
+                    if (PyFloat_CheckExact(co)) {
+                        cval = PyFloat_AS_DOUBLE(co);
+                    }
+                    else if (_PyLong_CheckExactAndCompact(co)) {
+                        cval = (double)_PyLong_CompactValue((PyLongObject *)co);
+                    }
+                    else {
+                        return 0;
+                    }
+                }
+                int cidx = -1;
+                for (int c = 0; c < n_consts; c++) {
+                    if (tmp_plan.consts[c] == cval) {
+                        cidx = c;
+                        break;
+                    }
+                }
+                if (cidx < 0) {
+                    if (n_consts >= 2) {
+                        return 0;
+                    }
+                    cidx = n_consts++;
+                    tmp_plan.consts[cidx] = cval;
+                }
+                tmp_plan.rpn_op[rpn_len] = (uint8_t)(_Py_RPN_CONST0 + cidx);
+                tmp_plan.rpn_arg[rpn_len] = 0;
+                rpn_len++;
+                stack_depth++;
+            }
+            else if (op == UNARY_NEGATIVE) {
+                if (stack_depth < 1) {
+                    return 0;
+                }
+                tmp_plan.rpn_op[rpn_len] = _Py_RPN_NEG;
+                tmp_plan.rpn_arg[rpn_len] = 0;
+                rpn_len++;
+            }
+            else if (op == BINARY_OP) {
+                if (stack_depth < 2) {
+                    return 0;
+                }
+                uint8_t rop = 0;
+                if (arg == NB_ADD) {
+                    rop = _Py_RPN_ADD;
+                }
+                else if (arg == NB_SUBTRACT) {
+                    rop = _Py_RPN_SUB;
+                }
+                else if (arg == NB_MULTIPLY) {
+                    rop = _Py_RPN_MUL;
+                }
+                else if (arg == NB_TRUE_DIVIDE) {
+                    rop = _Py_RPN_DIV;
+                }
+                else if (arg == NB_POWER) {
+                    rop = _Py_RPN_POW;
+                }
+                else {
+                    return 0;
+                }
+                tmp_plan.rpn_op[rpn_len] = rop;
+                tmp_plan.rpn_arg[rpn_len] = 0;
+                rpn_len++;
+                stack_depth--;
+            }
+            else {
+                return 0;
+            }
+            if (stack_depth > 8) {
+                return 0;
+            }
+        }
+        return 0;
+    }
+
+    /* Case B: In-place dunder (`self.x += ...; return self`) */
+    if ((op == LOAD_FAST || op == LOAD_FAST_BORROW) && arg == 0) {
+        int n_slots = 0;
+        int rpn_len = 0;
+        while (n_slots < _Py_BINOP_MAX_SLOTS) {
+            uint8_t op2 = 0;
+            int arg2 = 0;
+            cur = binop_next_inst(code, branch_end, cur, &op2, &arg2);
+            if (cur < 0) {
+                return 0;
+            }
+            if (op2 == RETURN_VALUE && cur == branch_end && n_slots >= 1) {
+                tmp_plan.is_inplace = 1;
+                tmp_plan.n_slots = (uint8_t)n_slots;
+                tmp_plan.rpn_len = (uint8_t)rpn_len;
+                tmp_plan.enabled = 1;
+                tmp_plan.std_kind = _Py_PLAN_STD_NONE;
+                ht->_spec_cache.inline_plans[plan_slot] = tmp_plan;
+                return 1;
+            }
+            if (op2 != COPY || arg2 != 1) {
+                return 0;
+            }
+            cur = binop_next_inst(code, branch_end, cur, &op2, &arg2);
+            if (cur < 0 || op2 != LOAD_ATTR || (arg2 & 1) != 0 ||
+                (arg2 >> 1) < 0 || (arg2 >> 1) >= nnames)
+            {
+                return 0;
+            }
+            uint16_t lhs_off = 0;
+            if (!binop_lookup_slot_offset(lhs_tp, PyTuple_GET_ITEM(fcode->co_names, arg2 >> 1),
+                                          1, &lhs_off))
+            {
+                return 0;
+            }
+            PyObject *cur_val = *(PyObject **)((char *)lhs + lhs_off);
+            if (cur_val == NULL || !PyFloat_CheckExact(cur_val)) {
+                return 0;
+            }
+            cur = binop_next_inst(code, branch_end, cur, &op2, &arg2);
+            if (cur < 0 || (op2 != LOAD_FAST && op2 != LOAD_FAST_BORROW) || arg2 != 1) {
+                return 0;
+            }
+            uint16_t rhs_off = 0;
+            if (rhs_mode == 0) {
+                cur = binop_next_inst(code, branch_end, cur, &op2, &arg2);
+                if (cur < 0 || op2 != LOAD_ATTR || (arg2 & 1) != 0 ||
+                    (arg2 >> 1) < 0 || (arg2 >> 1) >= nnames)
+                {
+                    return 0;
+                }
+                if (!binop_lookup_slot_offset(lhs_tp, PyTuple_GET_ITEM(fcode->co_names, arg2 >> 1),
+                                              0, &rhs_off))
+                {
+                    return 0;
+                }
+                PyObject *rhs_val = *(PyObject **)((char *)rhs + rhs_off);
+                if (rhs_val == NULL || !PyFloat_CheckExact(rhs_val)) {
+                    return 0;
+                }
+            }
+            cur = binop_next_inst(code, branch_end, cur, &op2, &arg2);
+            if (cur < 0 || op2 != BINARY_OP) {
+                return 0;
+            }
+            uint8_t rop = 0;
+            if (arg2 == NB_INPLACE_ADD || arg2 == NB_ADD) {
+                rop = _Py_RPN_ADD;
+            }
+            else if (arg2 == NB_INPLACE_SUBTRACT || arg2 == NB_SUBTRACT) {
+                rop = _Py_RPN_SUB;
+            }
+            else if (arg2 == NB_INPLACE_MULTIPLY || arg2 == NB_MULTIPLY) {
+                rop = _Py_RPN_MUL;
+            }
+            else if (arg2 == NB_INPLACE_TRUE_DIVIDE || arg2 == NB_TRUE_DIVIDE) {
+                rop = _Py_RPN_DIV;
+            }
+            else if (arg2 == NB_INPLACE_POWER || arg2 == NB_POWER) {
+                rop = _Py_RPN_POW;
+            }
+            else {
+                return 0;
+            }
+            cur = binop_next_inst(code, branch_end, cur, &op2, &arg2);
+            if (cur < 0 || op2 != SWAP || arg2 != 2) {
+                return 0;
+            }
+            cur = binop_next_inst(code, branch_end, cur, &op2, &arg2);
+            if (cur < 0 || op2 != STORE_ATTR || arg2 < 0 || arg2 >= nnames) {
+                return 0;
+            }
+            uint16_t store_off = 0;
+            if (!binop_lookup_slot_offset(lhs_tp, PyTuple_GET_ITEM(fcode->co_names, arg2),
+                                          1, &store_off) ||
+                store_off != lhs_off)
+            {
+                return 0;
+            }
+            if (rpn_len + 3 > _Py_BINOP_MAX_RPN) {
+                return 0;
+            }
+            tmp_plan.init_offsets[n_slots++] = lhs_off;
+            tmp_plan.rpn_op[rpn_len] = _Py_RPN_SELF_SLOT;
+            tmp_plan.rpn_arg[rpn_len] = lhs_off;
+            rpn_len++;
+            if (rhs_mode == 0) {
+                tmp_plan.rpn_op[rpn_len] = _Py_RPN_OTHER_SLOT;
+                tmp_plan.rpn_arg[rpn_len] = rhs_off;
+            }
+            else {
+                tmp_plan.rpn_op[rpn_len] = _Py_RPN_OTHER_SCALAR;
+                tmp_plan.rpn_arg[rpn_len] = 0;
+            }
+            rpn_len++;
+            tmp_plan.rpn_op[rpn_len] = rop;
+            tmp_plan.rpn_arg[rpn_len] = 0;
+            rpn_len++;
+
+            cur = binop_next_inst(code, branch_end, cur, &op, &arg);
+            if (cur < 0 || (op != LOAD_FAST && op != LOAD_FAST_BORROW) || arg != 0) {
+                return 0;
+            }
+        }
+    }
+    return 0;
+}
+
+static int
+specialize_py_binary_op(PyObject *lhs, PyObject *rhs, _Py_CODEUNIT *instr, int oparg)
+{
+    if (oparg < 0 || oparg >= NB_SUBSCR) {
+        return 0;
+    }
+    PyTypeObject *lhs_tp = Py_TYPE(lhs);
+    PyTypeObject *rhs_tp = Py_TYPE(rhs);
+    if (!(lhs_tp->tp_flags & Py_TPFLAGS_HEAPTYPE)) {
+        return 0;
+    }
+    /* Preserve Python data-model rule: if rhs is a strict subtype of lhs,
+       rhs.__rop__ takes priority over lhs.__op__. */
+    if (rhs_tp != lhs_tp && PyType_IsSubtype(rhs_tp, lhs_tp)) {
+        return 0;
+    }
+    if (!_PyInterpreterState_IsSpecializationEnabled(_PyInterpreterState_GET())) {
+        return 0;
+    }
+    PyObject *dunder_name = binop_oparg_to_dunder_name(oparg);
+    if (dunder_name == NULL) {
+        return 0;
+    }
+    unsigned int tp_version = 0;
+    PyObject *descriptor = _PyType_LookupRefAndVersion(lhs_tp, dunder_name, &tp_version);
+    if (descriptor == NULL) {
+        PyObject *base_name = binop_base_oparg_to_dunder_name(oparg);
+        if (base_name != NULL) {
+            descriptor = _PyType_LookupRefAndVersion(lhs_tp, base_name, &tp_version);
+        }
+    }
+    if (descriptor != NULL && Py_TYPE(descriptor) == &PyFunction_Type) {
+        PyFunctionObject *func = (PyFunctionObject *)descriptor;
+        PyCodeObject *fcode = (PyCodeObject *)func->func_code;
+        int kind = function_kind(fcode);
+        PyHeapTypeObject *ht = (PyHeapTypeObject *)lhs_tp;
+        int branch_start = 0;
+        int branch_end = 0;
+        if (kind == SIMPLE_FUNCTION &&
+            fcode->co_argcount == 2 &&
+            binop_dunder_safe_from_notimplemented(func, fcode, rhs_tp, &branch_start, &branch_end) &&
+            _PyType_CacheBinOpForSpecialization(ht, oparg, descriptor, (uint32_t)tp_version, rhs_tp))
+        {
+            if (compile_binop_inline_plan(ht, func, fcode, lhs, rhs, oparg, branch_start, branch_end)) {
+                _PyBinaryOpCache *cache = (_PyBinaryOpCache *)(instr + 1);
+                specialize(instr, BINARY_OP_EXTEND);
+                write_ptr(cache->external_cache, (void *)&_Py_InlineMathBinOp_Descr);
+            }
+            else {
+                specialize(instr, BINARY_OP_SUBSCR_GETITEM);
+            }
+            Py_DECREF(descriptor);
+            return 1;
+        }
+    }
+    Py_XDECREF(descriptor);
+    return 0;
+}
 
 static int
 binary_op_extended_specialization(PyObject *lhs, PyObject *rhs, int oparg,
@@ -2794,6 +4313,10 @@ _Py_Specialize_BinaryOp(_PyStackRef lhs_st, _PyStackRef rhs_st, _Py_CODEUNIT *in
     if (binary_op_extended_specialization(lhs, rhs, oparg, &descr)) {
         specialize(instr, BINARY_OP_EXTEND);
         write_ptr(cache->external_cache, (void*)descr);
+        return;
+    }
+
+    if (oparg != NB_SUBSCR && specialize_py_binary_op(lhs, rhs, instr, oparg)) {
         return;
     }
 

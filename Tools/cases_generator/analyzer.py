@@ -702,8 +702,13 @@ NON_ESCAPING_FUNCTIONS = (
     "_PyErr_ExceptionMatches",
     "_PyCode_GetStrictSig",
     "_PyEval_Tier1FloatInPlace",
+    "_PyEval_LoadAttrSlotTier1",
+    "_PyEval_IsJitTracing",
     "_PyDict_GetItemCompactInt_Borrowed",
     "_PyFloat_ExactDealloc_Fast",
+    "_PyEval_TryRecycleBinOpLocal",
+    "_PyEval_BulkMathRangeLoop",
+    "_PyRangeIter_BulkStepLocal",
 )
 
 

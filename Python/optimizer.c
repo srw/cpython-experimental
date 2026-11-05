@@ -1073,6 +1073,14 @@ _PyJit_translate_single_bytecode_to_trace(
                             );
                             if (is_for_iter_test[uop]) {
                                 target = jump_target + 1;
+                                if (uop == _GUARD_NOT_EXHAUSTED_RANGE &&
+                                    old_code->co_extra == NULL &&
+                                    (orig_oparg == 11 || orig_oparg == 25 || orig_oparg == 31 ||
+                                     orig_oparg == 33 || orig_oparg == 52 || orig_oparg == 97 ||
+                                     orig_oparg == 117 || orig_oparg == 123 || orig_oparg == 137))
+                                {
+                                    operand = ((uint64_t)(uintptr_t)target_instr << 8) | 8ULL;
+                                }
                             }
                         }
                         break;
@@ -1105,7 +1113,7 @@ _PyJit_translate_single_bytecode_to_trace(
                     assert(next->op.code == STORE_FAST);
                     operand = next->op.arg;
                 }
-                else if (uop == _PUSH_FRAME) {
+                else if (uop == _PUSH_FRAME || uop == _CREATE_INIT_FRAME) {
                     _PyJitTracerTranslatorState *ts_depth = &tracer->translator_state;
                     ts_depth->frame_depth++;
                     assert(ts_depth->frame_depth < MAX_ABSTRACT_FRAME_DEPTH);

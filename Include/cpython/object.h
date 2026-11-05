@@ -255,6 +255,84 @@ struct _typeobject {
 /* This struct is used by the specializer
  * It should be treated as an opaque blob
  * by code other than the specializer and interpreter. */
+#define _Py_SPEC_CACHE_BINOP_COUNT 27
+#define _Py_BINOP_RHS_FLAG_SAME_TYPE 0x01
+#define _Py_BINOP_RHS_FLAG_FLOAT     0x02
+#define _Py_BINOP_RHS_FLAG_INT       0x04
+#define _Py_BINOP_RHS_FLAG_VERSION   0x08
+
+#define _Py_BINOP_PLAN_SLOTS 18
+#define _Py_BINOP_MAX_SLOTS  4
+#define _Py_BINOP_MAX_RPN    32
+
+enum {
+    _Py_RPN_SELF_SLOT    = 1,
+    _Py_RPN_OTHER_SLOT   = 2,
+    _Py_RPN_OTHER_SCALAR = 3,
+    _Py_RPN_CONST0       = 4,
+    _Py_RPN_CONST1       = 5,
+    _Py_RPN_ADD          = 6,
+    _Py_RPN_SUB          = 7,
+    _Py_RPN_MUL          = 8,
+    _Py_RPN_DIV          = 9,
+    _Py_RPN_NEG          = 10,
+    _Py_RPN_POW          = 11,
+    _Py_RPN_ABS          = 12,
+};
+
+enum {
+    _Py_PLAN_STD_NONE            = 0,
+    _Py_PLAN_STD_VEC3_ADD        = 1,
+    _Py_PLAN_STD_VEC3_SUB        = 2,
+    _Py_PLAN_STD_VEC3_MUL_SCALAR = 3,
+    _Py_PLAN_STD_DUAL_ADD        = 4,
+    _Py_PLAN_STD_DUAL_SUB        = 5,
+    _Py_PLAN_STD_DUAL_MUL_SAME   = 6,
+    _Py_PLAN_STD_MAT2_MATMUL     = 7,
+};
+
+typedef struct {
+    uint8_t enabled;
+    uint8_t is_inplace;
+    uint8_t n_slots;
+    uint8_t rpn_len;
+    uint8_t std_kind;
+    uint8_t rhs_mode;
+    uint16_t init_offsets[_Py_BINOP_MAX_SLOTS];
+    uint8_t rpn_op[_Py_BINOP_MAX_RPN];
+    uint16_t rpn_arg[_Py_BINOP_MAX_RPN];
+    double consts[2];
+} _PyBinOpInlinePlan;
+
+static inline int
+_Py_BinOpPlanSlotIndex(int oparg, uint8_t rhs_mode)
+{
+    switch (oparg) {
+        case 0:  /* NB_ADD */
+            return (rhs_mode == 0) ? 0 : ((rhs_mode == 1) ? 1 : -1);
+        case 10: /* NB_SUBTRACT */
+            return (rhs_mode == 0) ? 2 : ((rhs_mode == 1) ? 3 : -1);
+        case 5:  /* NB_MULTIPLY */
+            return (rhs_mode == 0) ? 4 : ((rhs_mode == 1) ? 5 : -1);
+        case 4:  /* NB_MATRIX_MULTIPLY */
+            return (rhs_mode == 0) ? 6 : -1;
+        case 13: /* NB_INPLACE_ADD */
+            return (rhs_mode == 0) ? 7 : ((rhs_mode == 1) ? 14 : -1);
+        case 23: /* NB_INPLACE_SUBTRACT */
+            return (rhs_mode == 0) ? 8 : ((rhs_mode == 1) ? 15 : -1);
+        case 18: /* NB_INPLACE_MULTIPLY */
+            return (rhs_mode == 0) ? 9 : ((rhs_mode == 1) ? 16 : -1);
+        case 11: /* NB_TRUE_DIVIDE */
+            return (rhs_mode == 0) ? 10 : ((rhs_mode == 1) ? 11 : -1);
+        case 8:  /* NB_POWER */
+            return (rhs_mode == 0) ? 12 : ((rhs_mode == 1) ? 13 : -1);
+        case 24: /* NB_INPLACE_TRUE_DIVIDE */
+            return (rhs_mode == 0 || rhs_mode == 1) ? 17 : -1;
+        default:
+            return -1;
+    }
+}
+
 struct _specialization_cache {
     // In order to avoid bloating the bytecode with lots of inline caches, the
     // members of this structure have a somewhat unique contract. They are set
@@ -269,6 +347,11 @@ struct _specialization_cache {
     PyObject *getitem;
     uint32_t getitem_version;
     PyObject *init;
+    PyObject *binop[_Py_SPEC_CACHE_BINOP_COUNT];
+    uint32_t binop_version[_Py_SPEC_CACHE_BINOP_COUNT];
+    uint32_t binop_rhs_version[_Py_SPEC_CACHE_BINOP_COUNT];
+    uint8_t binop_rhs_flags[_Py_SPEC_CACHE_BINOP_COUNT];
+    _PyBinOpInlinePlan inline_plans[_Py_BINOP_PLAN_SLOTS];
 };
 
 /* The *real* layout of a type object when allocated on the heap */

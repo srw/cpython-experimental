@@ -1200,8 +1200,16 @@ _PyType_Modified_Unlocked(PyTypeObject *type)
     if (PyType_HasFeature(type, Py_TPFLAGS_HEAPTYPE)) {
         // This field *must* be invalidated if the type is modified (see the
         // comment on struct _specialization_cache):
-        FT_ATOMIC_STORE_PTR_RELAXED(
-            ((PyHeapTypeObject *)type)->_spec_cache.getitem, NULL);
+        PyHeapTypeObject *ht = (PyHeapTypeObject *)type;
+        FT_ATOMIC_STORE_PTR_RELAXED(ht->_spec_cache.getitem, NULL);
+        for (int j = 0; j < _Py_SPEC_CACHE_BINOP_COUNT; j++) {
+            FT_ATOMIC_STORE_PTR_RELAXED(ht->_spec_cache.binop[j], NULL);
+            FT_ATOMIC_STORE_UINT8_RELAXED(ht->_spec_cache.binop_rhs_flags[j], 0);
+            FT_ATOMIC_STORE_UINT32_RELAXED(ht->_spec_cache.binop_rhs_version[j], 0);
+        }
+        for (int k = 0; k < _Py_BINOP_PLAN_SLOTS; k++) {
+            FT_ATOMIC_STORE_UINT8_RELAXED(ht->_spec_cache.inline_plans[k].enabled, 0);
+        }
     }
 }
 
@@ -1285,8 +1293,16 @@ type_mro_modified(PyTypeObject *type, PyObject *bases)
     if (PyType_HasFeature(type, Py_TPFLAGS_HEAPTYPE)) {
         // This field *must* be invalidated if the type is modified (see the
         // comment on struct _specialization_cache):
-        FT_ATOMIC_STORE_PTR_RELAXED(
-            ((PyHeapTypeObject *)type)->_spec_cache.getitem, NULL);
+        PyHeapTypeObject *ht = (PyHeapTypeObject *)type;
+        FT_ATOMIC_STORE_PTR_RELAXED(ht->_spec_cache.getitem, NULL);
+        for (int j = 0; j < _Py_SPEC_CACHE_BINOP_COUNT; j++) {
+            FT_ATOMIC_STORE_PTR_RELAXED(ht->_spec_cache.binop[j], NULL);
+            FT_ATOMIC_STORE_UINT8_RELAXED(ht->_spec_cache.binop_rhs_flags[j], 0);
+            FT_ATOMIC_STORE_UINT32_RELAXED(ht->_spec_cache.binop_rhs_version[j], 0);
+        }
+        for (int k = 0; k < _Py_BINOP_PLAN_SLOTS; k++) {
+            FT_ATOMIC_STORE_UINT8_RELAXED(ht->_spec_cache.inline_plans[k].enabled, 0);
+        }
     }
 }
 
@@ -6512,6 +6528,73 @@ _PyType_CacheGetItemForSpecialization(PyHeapTypeObject *ht, PyObject *descriptor
     if (can_cache) {
         FT_ATOMIC_STORE_PTR_RELEASE(ht->_spec_cache.getitem, descriptor);
         FT_ATOMIC_STORE_UINT32_RELAXED(ht->_spec_cache.getitem_version, version);
+    }
+    END_TYPE_LOCK();
+    return can_cache;
+}
+
+int
+_PyType_CacheBinOpForSpecialization(PyHeapTypeObject *ht, int oparg, PyObject *descriptor,
+                                    uint32_t tp_version, PyTypeObject *rhs_tp)
+{
+    if (!descriptor || !tp_version || rhs_tp == NULL ||
+        oparg < 0 || oparg >= _Py_SPEC_CACHE_BINOP_COUNT)
+    {
+        return 0;
+    }
+    int can_cache;
+    BEGIN_TYPE_LOCK();
+    PyTypeObject *lhs_tp = (PyTypeObject *)ht;
+    can_cache = lhs_tp->tp_version_tag == tp_version;
+    PyFunctionObject *func = (PyFunctionObject *)descriptor;
+    uint32_t version = _PyFunction_GetVersionForCurrentState(func);
+    can_cache = can_cache && _PyFunction_IsVersionValid(version);
+#ifdef Py_GIL_DISABLED
+    can_cache = can_cache && _PyObject_HasDeferredRefcount(descriptor);
+#endif
+    uint8_t flag = 0;
+    uint32_t rhs_ver = 0;
+    if (rhs_tp == lhs_tp) {
+        flag = _Py_BINOP_RHS_FLAG_SAME_TYPE;
+    }
+    else if (rhs_tp == &PyFloat_Type) {
+        flag = _Py_BINOP_RHS_FLAG_FLOAT;
+    }
+    else if (rhs_tp == &PyLong_Type) {
+        flag = _Py_BINOP_RHS_FLAG_INT;
+    }
+    else {
+        if (rhs_tp->tp_version_tag != 0 || assign_version_tag(_PyInterpreterState_GET(), rhs_tp)) {
+            rhs_ver = rhs_tp->tp_version_tag;
+        }
+        if (rhs_ver != 0) {
+            flag = _Py_BINOP_RHS_FLAG_VERSION;
+        }
+        else {
+            can_cache = 0;
+        }
+    }
+    if (can_cache) {
+        PyObject *prev = FT_ATOMIC_LOAD_PTR_RELAXED(ht->_spec_cache.binop[oparg]);
+        uint32_t prev_ver = FT_ATOMIC_LOAD_UINT32_RELAXED(ht->_spec_cache.binop_version[oparg]);
+        uint8_t prev_flags = FT_ATOMIC_LOAD_UINT8_RELAXED(ht->_spec_cache.binop_rhs_flags[oparg]);
+        if (prev != descriptor || prev_ver != version) {
+            prev_flags = 0;
+            int s0 = _Py_BinOpPlanSlotIndex(oparg, 0);
+            int s1 = _Py_BinOpPlanSlotIndex(oparg, 1);
+            if (s0 >= 0) {
+                FT_ATOMIC_STORE_UINT8_RELAXED(ht->_spec_cache.inline_plans[s0].enabled, 0);
+            }
+            if (s1 >= 0) {
+                FT_ATOMIC_STORE_UINT8_RELAXED(ht->_spec_cache.inline_plans[s1].enabled, 0);
+            }
+        }
+        if (flag == _Py_BINOP_RHS_FLAG_VERSION) {
+            FT_ATOMIC_STORE_UINT32_RELAXED(ht->_spec_cache.binop_rhs_version[oparg], rhs_ver);
+        }
+        FT_ATOMIC_STORE_UINT32_RELAXED(ht->_spec_cache.binop_version[oparg], version);
+        FT_ATOMIC_STORE_UINT8_RELAXED(ht->_spec_cache.binop_rhs_flags[oparg], (uint8_t)(prev_flags | flag));
+        FT_ATOMIC_STORE_PTR_RELEASE(ht->_spec_cache.binop[oparg], descriptor);
     }
     END_TYPE_LOCK();
     return can_cache;

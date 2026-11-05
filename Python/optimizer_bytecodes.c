@@ -825,10 +825,11 @@ dummy_func(void) {
                 res = PyJitRef_MakeUnique(sym_new_type(ctx, &PyFloat_Type));
             }
             else if (d->result_type == &PyLong_Type &&
-                     sym_is_compact_int(left) && sym_is_compact_int(right) &&
-                     (oparg == NB_RSHIFT || oparg == NB_FLOOR_DIVIDE || oparg == NB_REMAINDER ||
-                      oparg == NB_INPLACE_RSHIFT || oparg == NB_INPLACE_FLOOR_DIVIDE ||
-                      oparg == NB_INPLACE_REMAINDER))
+                     (oparg == NB_SUBSCR ||
+                      (sym_is_compact_int(left) && sym_is_compact_int(right) &&
+                       (oparg == NB_RSHIFT || oparg == NB_FLOOR_DIVIDE || oparg == NB_REMAINDER ||
+                        oparg == NB_INPLACE_RSHIFT || oparg == NB_INPLACE_FLOOR_DIVIDE ||
+                        oparg == NB_INPLACE_REMAINDER))))
             {
                 res = sym_new_compact_int(ctx);
                 if (d->result_unique) {
@@ -841,6 +842,9 @@ dummy_func(void) {
                     res = PyJitRef_MakeUnique(res);
                 }
             }
+        }
+        else if (d != NULL && d->result_unique == 2 && sym_get_type(left) != NULL) {
+            res = sym_new_type(ctx, sym_get_type(left));
         }
         else {
             res = sym_new_not_null(ctx);
@@ -878,7 +882,7 @@ dummy_func(void) {
         GETLOCAL(this_instr->operand0) = sym_new_null(ctx);
     }
 
-    op(_BINARY_OP_SUBSCR_CHECK_FUNC, (container, unused -- container, unused, getitem)) {
+    op(_BINARY_OP_SUBSCR_CHECK_FUNC, (container, sub -- container, sub, getitem)) {
         getitem = sym_new_not_null(ctx);
         PyTypeObject *tp = sym_get_type(container);
         if (tp == NULL) {
@@ -887,9 +891,37 @@ dummy_func(void) {
                 tp = Py_TYPE(c);
             }
         }
-        if (tp != NULL) {
-            PyObject *getitem_o = ((PyHeapTypeObject *)tp)->_spec_cache.getitem;
-            sym_set_recorded_value(getitem, getitem_o);
+        if (tp != NULL && PyType_HasFeature(tp, Py_TPFLAGS_HEAPTYPE)) {
+            PyHeapTypeObject *ht = (PyHeapTypeObject *)tp;
+            PyObject *getitem_o = NULL;
+            uint8_t rhs_flags = 0;
+            if (oparg == NB_SUBSCR) {
+                getitem_o = ht->_spec_cache.getitem;
+            }
+            else if ((unsigned)oparg < _Py_SPEC_CACHE_BINOP_COUNT) {
+                getitem_o = ht->_spec_cache.binop[oparg];
+                rhs_flags = ht->_spec_cache.binop_rhs_flags[oparg];
+                if (rhs_flags == _Py_BINOP_RHS_FLAG_SAME_TYPE) {
+                    sym_set_type(sub, tp);
+                }
+                else if (rhs_flags == _Py_BINOP_RHS_FLAG_FLOAT) {
+                    sym_set_type(sub, &PyFloat_Type);
+                }
+                else if (rhs_flags == _Py_BINOP_RHS_FLAG_INT) {
+                    sym_set_type(sub, &PyLong_Type);
+                }
+            }
+            sym_set_type(container, tp);
+            if (tp->tp_version_tag != 0) {
+                watch_type(tp, dependencies);
+                sym_set_type_version(container, tp->tp_version_tag);
+                if (rhs_flags == _Py_BINOP_RHS_FLAG_SAME_TYPE) {
+                    sym_set_type_version(sub, tp->tp_version_tag);
+                }
+            }
+            if (getitem_o != NULL) {
+                sym_set_recorded_value(getitem, getitem_o);
+            }
         }
     }
 

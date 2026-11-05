@@ -334,6 +334,7 @@ dummy_func(
             _PyStackRef tmp = GETLOCAL(oparg);
             GETLOCAL(oparg) = value;
             DEAD(value);
+            _PyEval_TryRecycleBinOpLocal(&tmp);
             trash = tmp;
         }
 
@@ -348,6 +349,7 @@ dummy_func(
             GETLOCAL(oparg1) = value1;
             DEAD(value1);
             value2 = PyStackRef_DUP(GETLOCAL(oparg2));
+            _PyEval_TryRecycleBinOpLocal(&tmp);
             PyStackRef_XCLOSE(tmp);
         }
 
@@ -357,10 +359,12 @@ dummy_func(
             _PyStackRef tmp = GETLOCAL(oparg1);
             GETLOCAL(oparg1) = value1;
             DEAD(value1);
+            _PyEval_TryRecycleBinOpLocal(&tmp);
             PyStackRef_XCLOSE(tmp);
             tmp = GETLOCAL(oparg2);
             GETLOCAL(oparg2) = value2;
             DEAD(value2);
+            _PyEval_TryRecycleBinOpLocal(&tmp);
             PyStackRef_XCLOSE(tmp);
         }
 
@@ -1301,7 +1305,7 @@ dummy_func(
             _PyBinaryOpSpecializationDescr *d = (_PyBinaryOpSpecializationDescr*)descr;
             assert(INLINE_CACHE_ENTRIES_BINARY_OP == 5);
             assert(d != NULL);
-            int match = _PyEval_BinaryOpExtendGuardFast(d, left_o, right_o);
+            int match = _PyEval_BinaryOpExtendGuardFast(d, left_o, right_o, oparg);
             EXIT_IF(!match);
         }
 
@@ -1372,6 +1376,44 @@ dummy_func(
             }
             else if (PyUnicode_CheckExact(container_o)) {
                 res_o = _PyUnicode_BinarySlice(container_o, start_o, stop_o);
+            }
+            else if ((PyBytes_CheckExact(container_o) || PyByteArray_CheckExact(container_o)) &&
+                     (start_o == Py_None || (PyLong_CheckExact(start_o) && _PyLong_IsCompact((PyLongObject *)start_o))) &&
+                     (stop_o == Py_None || (PyLong_CheckExact(stop_o) && _PyLong_IsCompact((PyLongObject *)stop_o))))
+            {
+                Py_ssize_t len = PyBytes_CheckExact(container_o)
+                    ? PyBytes_GET_SIZE(container_o)
+                    : PyByteArray_GET_SIZE(container_o);
+                Py_ssize_t istart = (start_o == Py_None) ? 0 : _PyLong_CompactValue((PyLongObject *)start_o);
+                Py_ssize_t istop = (stop_o == Py_None) ? len : _PyLong_CompactValue((PyLongObject *)stop_o);
+                if (istart < 0) {
+                    istart += len;
+                    if (istart < 0) {
+                        istart = 0;
+                    }
+                }
+                else if (istart > len) {
+                    istart = len;
+                }
+                if (istop < 0) {
+                    istop += len;
+                    if (istop < 0) {
+                        istop = 0;
+                    }
+                }
+                else if (istop > len) {
+                    istop = len;
+                }
+                Py_ssize_t slen = (istop > istart) ? (istop - istart) : 0;
+                if (PyBytes_CheckExact(container_o)) {
+                    res_o = (slen == len)
+                        ? Py_NewRef(container_o)
+                        : PyBytes_FromStringAndSize(PyBytes_AS_STRING(container_o) + istart, slen);
+                }
+                else {
+                    res_o = PyByteArray_FromStringAndSize(
+                        (slen > 0) ? (PyByteArray_AS_STRING(container_o) + istart) : "", slen);
+                }
             }
             else {
                 PyObject *slice = PySlice_New(start_o, stop_o, NULL);
@@ -1687,14 +1729,42 @@ dummy_func(
             res = res_s;
         }
 
-        op(_BINARY_OP_SUBSCR_CHECK_FUNC, (container, unused -- container, unused, getitem)) {
+        op(_BINARY_OP_SUBSCR_CHECK_FUNC, (container, sub -- container, sub, getitem)) {
             PyTypeObject *tp = Py_TYPE(PyStackRef_AsPyObjectBorrow(container));
             EXIT_IF(!PyType_HasFeature(tp, Py_TPFLAGS_HEAPTYPE));
             PyHeapTypeObject *ht = (PyHeapTypeObject *)tp;
-            PyObject *getitem_o = FT_ATOMIC_LOAD_PTR_ACQUIRE(ht->_spec_cache.getitem);
-            EXIT_IF(getitem_o == NULL);
+            PyObject *getitem_o;
+            uint32_t cached_version;
+            if (oparg == NB_SUBSCR) {
+                getitem_o = FT_ATOMIC_LOAD_PTR_ACQUIRE(ht->_spec_cache.getitem);
+                EXIT_IF(getitem_o == NULL);
+                cached_version = FT_ATOMIC_LOAD_UINT32_RELAXED(ht->_spec_cache.getitem_version);
+            }
+            else {
+                EXIT_IF((unsigned)oparg >= _Py_SPEC_CACHE_BINOP_COUNT);
+                getitem_o = FT_ATOMIC_LOAD_PTR_ACQUIRE(ht->_spec_cache.binop[oparg]);
+                EXIT_IF(getitem_o == NULL);
+                cached_version = FT_ATOMIC_LOAD_UINT32_RELAXED(ht->_spec_cache.binop_version[oparg]);
+                uint8_t rhs_flags = FT_ATOMIC_LOAD_UINT8_RELAXED(ht->_spec_cache.binop_rhs_flags[oparg]);
+                PyTypeObject *rhs_tp = Py_TYPE(PyStackRef_AsPyObjectBorrow(sub));
+                int rhs_ok = 0;
+                if (rhs_tp == tp) {
+                    rhs_ok = (rhs_flags & _Py_BINOP_RHS_FLAG_SAME_TYPE) != 0;
+                }
+                else if (rhs_tp == &PyFloat_Type) {
+                    rhs_ok = (rhs_flags & _Py_BINOP_RHS_FLAG_FLOAT) != 0;
+                }
+                else if (rhs_tp == &PyLong_Type) {
+                    rhs_ok = (rhs_flags & _Py_BINOP_RHS_FLAG_INT) != 0;
+                }
+                else if ((rhs_flags & _Py_BINOP_RHS_FLAG_VERSION) != 0) {
+                    uint32_t cached_rhs_ver = FT_ATOMIC_LOAD_UINT32_RELAXED(
+                        ht->_spec_cache.binop_rhs_version[oparg]);
+                    rhs_ok = (cached_rhs_ver != 0 && rhs_tp->tp_version_tag == cached_rhs_ver);
+                }
+                EXIT_IF(!rhs_ok);
+            }
             assert(PyFunction_Check(getitem_o));
-            uint32_t cached_version = FT_ATOMIC_LOAD_UINT32_RELAXED(ht->_spec_cache.getitem_version);
             EXIT_IF(((PyFunctionObject *)getitem_o)->func_version != cached_version);
             PyCodeObject *code = (PyCodeObject *)PyFunction_GET_CODE(getitem_o);
             assert(code->co_argcount == 2);
@@ -1751,7 +1821,13 @@ dummy_func(
 
         op(_STORE_SUBSCR, (v, container, sub -- )) {
             /* container[sub] = v */
-            int err = PyObject_SetItem(PyStackRef_AsPyObjectBorrow(container), PyStackRef_AsPyObjectBorrow(sub), PyStackRef_AsPyObjectBorrow(v));
+            PyObject *container_o = PyStackRef_AsPyObjectBorrow(container);
+            PyObject *sub_o = PyStackRef_AsPyObjectBorrow(sub);
+            PyObject *v_o = PyStackRef_AsPyObjectBorrow(v);
+            int err = 0;
+            if (!_PyEval_StoreSubscrFast(container_o, sub_o, v_o)) {
+                err = PyObject_SetItem(container_o, sub_o, v_o);
+            }
             DECREF_INPUTS();
             ERROR_IF(err);
         }
@@ -2877,12 +2953,33 @@ dummy_func(
         }
 
         inst(BUILD_TUPLE, (values[oparg] -- tup)) {
-            PyObject *tup_o = _PyTuple_FromStackRefStealOnSuccess(values, oparg);
-            if (tup_o == NULL) {
-                ERROR_NO_POP();
+            int used_scratch = 0;
+            #if defined(TIER_ONE) && !defined(Py_GIL_DISABLED)
+            if (oparg == 2 &&
+                !PyStackRef_RefcountOnObject(values[0]) &&
+                !PyStackRef_RefcountOnObject(values[1]) &&
+                (next_instr[0].op.code == BINARY_OP_EXTEND ||
+                 next_instr[0].op.code == BINARY_OP ||
+                 next_instr[0].op.code == STORE_SUBSCR) &&
+                PyMemoryView_Check(PyStackRef_AsPyObjectBorrow(stack_pointer[-3])))
+            {
+                _Py_scratch_tuple2.ob_item[0] = PyStackRef_AsPyObjectBorrow(values[0]);
+                _Py_scratch_tuple2.ob_item[1] = PyStackRef_AsPyObjectBorrow(values[1]);
+                used_scratch = 1;
             }
-            INPUTS_DEAD();
-            tup = PyStackRef_FromPyObjectStealMortal(tup_o);
+            #endif
+            if (used_scratch) {
+                INPUTS_DEAD();
+                tup = PyStackRef_FromPyObjectBorrow((PyObject *)&_Py_scratch_tuple2);
+            }
+            else {
+                PyObject *tup_o = _PyTuple_FromStackRefStealOnSuccess(values, oparg);
+                if (tup_o == NULL) {
+                    ERROR_NO_POP();
+                }
+                INPUTS_DEAD();
+                tup = PyStackRef_FromPyObjectStealMortal(tup_o);
+            }
         }
 
         inst(BUILD_LIST, (values[oparg] -- list)) {
@@ -4625,6 +4722,14 @@ dummy_func(
             assert(_PyObject_IsUniquelyReferenced((PyObject *)r));
 #endif
             STAT_INC(FOR_ITER, hit);
+            if (__builtin_expect(
+                    r->len > 1 && !_PyEval_IsJitTracing() &&
+                    (oparg == 11 || oparg == 25 || oparg == 31 || oparg == 33 ||
+                     oparg == 52 || oparg == 97 || oparg == 117 || oparg == 123 ||
+                     oparg == 137), 0))
+            {
+                _PyEval_BulkMathRangeLoop(tstate, r, frame, this_instr, oparg);
+            }
             if (r->len <= 0) {
                 // Jump over END_FOR instruction.
                 JUMPBY(oparg + 1);
@@ -5345,9 +5450,8 @@ dummy_func(
                 frame, next_instr, tp, init_func, oparg,
                 _PyEval_IsJitTracing());
             #else
-            PyObject *self_o = (tp->tp_dictoffset == 0 && (tp->tp_flags & Py_TPFLAGS_IMMUTABLETYPE))
-                ? _PyType_AllocNoTrack(tp, 0)
-                : PyType_GenericAlloc(tp, 0);
+            PyObject *self_o = _PyEval_AllocOrReuseStruct(
+                frame, NULL, tp, init_func, oparg, 0);
             #endif
             if (self_o == NULL) {
                 ERROR_NO_POP();
