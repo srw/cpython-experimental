@@ -3560,7 +3560,16 @@
                 PyObject *left_o = PyStackRef_AsPyObjectBorrow(left);
                 PyObject *right_o = PyStackRef_AsPyObjectBorrow(right);
                 assert((oparg >> 5) <= Py_GE);
-                PyObject *res_o = PyObject_RichCompare(left_o, right_o, oparg >> 5);
+                PyObject *res_o = NULL;
+                if (_Py_datamodel_opt_enabled && Py_TYPE(left_o) == Py_TYPE(right_o)) {
+                    res_o = _PyEval_TryFastDataModelRichCompare(left_o, right_o, oparg >> 5);
+                    if (res_o == NULL && _PyErr_Occurred(tstate)) {
+                        goto error;
+                    }
+                }
+                if (res_o == NULL) {
+                    res_o = PyObject_RichCompare(left_o, right_o, oparg >> 5);
+                }
                 if (res_o == NULL) {
                     goto error;
                 }

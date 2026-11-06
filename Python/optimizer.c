@@ -838,7 +838,11 @@ _PyJit_translate_single_bytecode_to_trace(
         assert(!OPCODE_HAS_DEOPT(opcode));
     }
 
-    bool needs_guard_ip = OPCODE_HAS_NEEDS_GUARD_IP(opcode);
+    bool fast_inlined_py_call =
+        (opcode == CALL_PY_GENERAL || opcode == CALL_KW_PY ||
+         opcode == CALL_ALLOC_AND_ENTER_INIT) &&
+        frame == tracer->prev_state.instr_frame;
+    bool needs_guard_ip = OPCODE_HAS_NEEDS_GUARD_IP(opcode) && !fast_inlined_py_call;
     if (has_dynamic_jump_taken && !needs_guard_ip) {
         DPRINTF(2, "Unsupported: dynamic jump taken %s\n", _PyOpcode_OpName[opcode]);
         goto unsupported;
@@ -1019,6 +1023,20 @@ _PyJit_translate_single_bytecode_to_trace(
                 oparg = orig_oparg;
                 target = orig_target;
                 uint32_t uop = expansion->uops[i].uop;
+                if (fast_inlined_py_call) {
+                    if (uop == _PY_FRAME_GENERAL || uop == _ALLOCATE_OBJECT) {
+                        uop = _CALL_NON_PY_GENERAL;
+                    }
+                    else if (uop == _PY_FRAME_KW) {
+                        uop = _CALL_KW_NON_PY;
+                    }
+                    else if (uop == _SAVE_RETURN_OFFSET || uop == _PUSH_FRAME ||
+                             uop == _RECORD_CALLABLE || uop == _CHECK_OBJECT ||
+                             uop == _CHECK_RECURSION_REMAINING || uop == _CREATE_INIT_FRAME)
+                    {
+                        continue;
+                    }
+                }
                 uint64_t operand = 0;
                 // Add one to account for the actual opcode/oparg pair:
                 int offset = expansion->uops[i].offset + 1;

@@ -1212,6 +1212,7 @@ _PyType_Modified_Unlocked(PyTypeObject *type)
         }
         FT_ATOMIC_STORE_UINT8_RELAXED(ht->_spec_cache.getitem_plan.enabled, 0);
         FT_ATOMIC_STORE_UINT8_RELAXED(ht->_spec_cache.iter_enabled, 0);
+        FT_ATOMIC_STORE_UINT32_RELAXED(ht->_spec_cache.dm_plan.tp_version_tag, 0);
     }
 }
 
@@ -1307,6 +1308,7 @@ type_mro_modified(PyTypeObject *type, PyObject *bases)
         }
         FT_ATOMIC_STORE_UINT8_RELAXED(ht->_spec_cache.getitem_plan.enabled, 0);
         FT_ATOMIC_STORE_UINT8_RELAXED(ht->_spec_cache.iter_enabled, 0);
+        FT_ATOMIC_STORE_UINT32_RELAXED(ht->_spec_cache.dm_plan.tp_version_tag, 0);
     }
 }
 
@@ -2458,6 +2460,13 @@ type_call(PyObject *self, PyObject *args, PyObject *kwds)
         _PyErr_Format(tstate, PyExc_TypeError,
                       "cannot create '%s' instances", type->tp_name);
         return NULL;
+    }
+
+    if (_Py_datamodel_opt_enabled && !tstate->c_tracefunc && !tstate->c_profilefunc) {
+        obj = _PyEval_TryFastTypeCall(type, args, kwds);
+        if (obj != NULL || _PyErr_Occurred(tstate)) {
+            return obj;
+        }
     }
 
     obj = type->tp_new(type, args, kwds);
@@ -11115,6 +11124,13 @@ SLOT0(slot_tp_str, __str__)
 static Py_hash_t
 slot_tp_hash(PyObject *self)
 {
+    if (_Py_datamodel_opt_enabled) {
+        Py_hash_t fast_h;
+        int status = _PyEval_TryFastDataModelHash(self, &fast_h);
+        if (status != 0) {
+            return fast_h;
+        }
+    }
     PyObject *res;
     int attr_is_none = 0;
     res  = maybe_call_special_no_args(self, &_Py_ID(__hash__), &attr_is_none);
@@ -11283,6 +11299,12 @@ static PyObject *name_op[] = {
 static PyObject *
 slot_tp_richcompare(PyObject *self, PyObject *other, int op)
 {
+    if (_Py_datamodel_opt_enabled) {
+        PyObject *fast_res = _PyEval_TryFastDataModelRichCompare(self, other, op);
+        if (fast_res != NULL || PyErr_Occurred()) {
+            return fast_res;
+        }
+    }
     PyObject *res = _PyObject_MaybeCallSpecialOneArg(self, name_op[op], other);
     if (res == NULL) {
         if (PyErr_Occurred()) {

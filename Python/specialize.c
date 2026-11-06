@@ -1160,8 +1160,11 @@ _Py_Specialize_StoreAttr(_PyStackRef owner_st, _Py_CODEUNIT *instr, PyObject *na
             SPECIALIZATION_FAIL(STORE_ATTR, SPEC_FAIL_ATTR_CLASS_ATTR_DESCRIPTOR);
             goto fail;
         case NON_DESCRIPTOR:
-            SPECIALIZATION_FAIL(STORE_ATTR, SPEC_FAIL_ATTR_CLASS_ATTR_SIMPLE);
-            goto fail;
+            if (!_Py_datamodel_opt_enabled) {
+                SPECIALIZATION_FAIL(STORE_ATTR, SPEC_FAIL_ATTR_CLASS_ATTR_SIMPLE);
+                goto fail;
+            }
+            _Py_FALLTHROUGH;
         case ABSENT:
             if (specialize_dict_access(owner, instr, type, kind, name, tp_version,
                                        STORE_ATTR, STORE_ATTR_INSTANCE_VALUE,
@@ -5648,3 +5651,1782 @@ const struct _PyCode8 _Py_InitCleanup = {
         CACHE, 0, /* RESUME's cache */
     }
 };
+
+/* =========================================================================
+ * Ecosystem #2: Data Models, Validation & Schemas (dataclasses & attrs)
+ * ========================================================================= */
+
+int _Py_datamodel_opt_enabled = 1;
+
+typedef struct {
+    PyObject_HEAD
+    PyWrapperDescrObject *descr;
+    PyObject *self;
+} _PyMethodWrapperObjectLocal;
+
+static inline int
+dm_base_op(const _Py_CODEUNIT *code, Py_ssize_t idx)
+{
+    uint8_t op = code[idx].op.code;
+    return _PyOpcode_Deopt[op];
+}
+
+static inline Py_ssize_t
+dm_step_op(const _Py_CODEUNIT *code, Py_ssize_t idx)
+{
+    int base = dm_base_op(code, idx);
+    return idx + 1 + _PyOpcode_Caches[base];
+}
+
+static inline Py_ssize_t
+dm_skip_preamble(const _Py_CODEUNIT *code, Py_ssize_t len)
+{
+    Py_ssize_t idx = 0;
+    while (idx < len) {
+        int op = dm_base_op(code, idx);
+        if (op == COPY_FREE_VARS || op == RESUME || op == NOP) {
+            idx = dm_step_op(code, idx);
+        }
+        else {
+            break;
+        }
+    }
+    return idx;
+}
+
+static inline int
+dm_is_return_none(PyCodeObject *co, const _Py_CODEUNIT *code, Py_ssize_t idx, Py_ssize_t len)
+{
+    if (idx >= len) {
+        return 0;
+    }
+    int op = dm_base_op(code, idx);
+    int arg = code[idx].op.arg;
+    if (op == LOAD_COMMON_CONSTANT && arg == CONSTANT_NONE) {
+        idx = dm_step_op(code, idx);
+        if (idx < len && dm_base_op(code, idx) == RETURN_VALUE) {
+            return dm_step_op(code, idx) == len;
+        }
+        return 0;
+    }
+    if (op == LOAD_CONST && arg < PyTuple_GET_SIZE(co->co_consts) &&
+        PyTuple_GET_ITEM(co->co_consts, arg) == Py_None)
+    {
+        idx = dm_step_op(code, idx);
+        if (idx < len && dm_base_op(code, idx) == RETURN_VALUE) {
+            return dm_step_op(code, idx) == len;
+        }
+    }
+    return 0;
+}
+
+static inline int
+dm_match_load_self_attr(PyCodeObject *co, const _Py_CODEUNIT *code, Py_ssize_t *p_idx,
+                        Py_ssize_t len, int expected_local, PyObject **out_name)
+{
+    Py_ssize_t idx = *p_idx;
+    if (idx >= len) {
+        return 0;
+    }
+    int op = dm_base_op(code, idx);
+    if ((op != LOAD_FAST && op != LOAD_FAST_BORROW) || code[idx].op.arg != expected_local) {
+        return 0;
+    }
+    idx = dm_step_op(code, idx);
+    if (idx >= len || dm_base_op(code, idx) != LOAD_ATTR) {
+        return 0;
+    }
+    int name_arg = code[idx].op.arg;
+    if ((name_arg & 1) != 0) {
+        return 0;
+    }
+    int name_idx = name_arg >> 1;
+    if (name_idx < 0 || name_idx >= PyTuple_GET_SIZE(co->co_names)) {
+        return 0;
+    }
+    *out_name = PyTuple_GET_ITEM(co->co_names, name_idx);
+    *p_idx = dm_step_op(code, idx);
+    return 1;
+}
+
+static inline int
+dm_find_field_index(const _PyDataModelPlan *plan, PyObject *name)
+{
+    for (int i = 0; i < plan->n_fields; i++) {
+        if (plan->field_names[i] == name ||
+            PyUnicode_Compare(plan->field_names[i], name) == 0)
+        {
+            return i;
+        }
+    }
+    return -1;
+}
+
+static int
+dm_parse_eq_method(PyTypeObject *tp, _PyDataModelPlan *plan)
+{
+    PyObject *eq = _PyType_Lookup(tp, &_Py_ID(__eq__));
+    if (eq == NULL || !PyFunction_Check(eq)) {
+        return 0;
+    }
+    PyFunctionObject *fn = (PyFunctionObject *)eq;
+    if (fn->vectorcall != _PyFunction_Vectorcall) {
+        return 0;
+    }
+    uint32_t eq_ver = _PyFunction_GetVersionForCurrentState(fn);
+    if (!_PyFunction_IsVersionValid(eq_ver)) {
+        return 0;
+    }
+    PyObject *ne = _PyType_Lookup(tp, &_Py_ID(__ne__));
+    uint32_t ne_ver = 0;
+    if (ne != NULL) {
+        if (Py_IS_TYPE(ne, &PyWrapperDescr_Type)) {
+            ne_ver = 0;
+        }
+        else if (PyFunction_Check(ne)) {
+            PyFunctionObject *ne_fn = (PyFunctionObject *)ne;
+            PyCodeObject *ne_co = (PyCodeObject *)ne_fn->func_code;
+            if (ne_fn->vectorcall != _PyFunction_Vectorcall ||
+                ne_co->co_argcount != 2 ||
+                PyUnicode_CompareWithASCIIString(ne_co->co_name, "__ne__") != 0)
+            {
+                return 0;
+            }
+            ne_ver = _PyFunction_GetVersionForCurrentState(ne_fn);
+            if (!_PyFunction_IsVersionValid(ne_ver)) {
+                return 0;
+            }
+        }
+        else {
+            return 0;
+        }
+    }
+
+    PyCodeObject *co = (PyCodeObject *)fn->func_code;
+    if (co->co_argcount != 2 || co->co_kwonlyargcount != 0 ||
+        (co->co_flags & (CO_VARARGS | CO_VARKEYWORDS | CO_GENERATOR | CO_COROUTINE | CO_ASYNC_GENERATOR)) != 0)
+    {
+        return 0;
+    }
+    const _Py_CODEUNIT *code = _PyCode_CODE(co);
+    Py_ssize_t len = Py_SIZE(co);
+    Py_ssize_t idx = dm_skip_preamble(code, len);
+    uint8_t self_is_other = 0;
+
+    /* Optional dataclass prefix:
+     * LOAD_FAST_BORROW_LOAD_FAST_BORROW 0x01 (self, other)
+     * IS_OP 0 (is)
+     * POP_JUMP_IF_FALSE ...
+     * NOT_TAKEN
+     * LOAD_COMMON_CONSTANT 9 (True) / RETURN_CONST True
+     * RETURN_VALUE
+     */
+    if (idx < len) {
+        int op = dm_base_op(code, idx);
+        Py_ssize_t save_idx = idx;
+        int matched_self_other = 0;
+        if ((op == LOAD_FAST_LOAD_FAST || op == LOAD_FAST_BORROW_LOAD_FAST_BORROW) &&
+            (code[idx].op.arg == 0x01 || code[idx].op.arg == 0x10))
+        {
+            idx = dm_step_op(code, idx);
+            matched_self_other = 1;
+        }
+        else if ((op == LOAD_FAST || op == LOAD_FAST_BORROW) && code[idx].op.arg == 0) {
+            idx = dm_step_op(code, idx);
+            if (idx < len && (dm_base_op(code, idx) == LOAD_FAST || dm_base_op(code, idx) == LOAD_FAST_BORROW) &&
+                code[idx].op.arg == 1)
+            {
+                idx = dm_step_op(code, idx);
+                matched_self_other = 1;
+            }
+        }
+        if (matched_self_other && idx < len && dm_base_op(code, idx) == IS_OP && code[idx].op.arg == 0) {
+            idx = dm_step_op(code, idx);
+            if (idx < len && dm_base_op(code, idx) == POP_JUMP_IF_FALSE) {
+                idx = dm_step_op(code, idx);
+                if (idx < len && dm_base_op(code, idx) == NOT_TAKEN) {
+                    idx = dm_step_op(code, idx);
+                }
+                if (idx < len && dm_base_op(code, idx) == LOAD_COMMON_CONSTANT &&
+                    code[idx].op.arg == CONSTANT_TRUE)
+                {
+                    idx = dm_step_op(code, idx);
+                    if (idx < len && dm_base_op(code, idx) == RETURN_VALUE) {
+                        idx = dm_step_op(code, idx);
+                        self_is_other = 1;
+                    }
+                }
+                else if (idx < len && dm_base_op(code, idx) == LOAD_CONST &&
+                         code[idx].op.arg < PyTuple_GET_SIZE(co->co_consts) &&
+                         PyTuple_GET_ITEM(co->co_consts, code[idx].op.arg) == Py_True)
+                {
+                    idx = dm_step_op(code, idx);
+                    if (idx < len && dm_base_op(code, idx) == RETURN_VALUE) {
+                        idx = dm_step_op(code, idx);
+                        self_is_other = 1;
+                    }
+                }
+            }
+        }
+        if (!self_is_other) {
+            idx = save_idx;
+        }
+    }
+
+    /* Next: other.__class__ is self.__class__ (or is not) */
+    PyObject *attr_cls1 = NULL, *attr_cls2 = NULL;
+    if (!dm_match_load_self_attr(co, code, &idx, len, 1, &attr_cls1) ||
+        !dm_match_load_self_attr(co, code, &idx, len, 0, &attr_cls2))
+    {
+        return 0;
+    }
+    if (PyUnicode_CompareWithASCIIString(attr_cls1, "__class__") != 0 ||
+        PyUnicode_CompareWithASCIIString(attr_cls2, "__class__") != 0)
+    {
+        return 0;
+    }
+    if (idx >= len || dm_base_op(code, idx) != IS_OP) {
+        return 0;
+    }
+    int is_not_branch = code[idx].op.arg;
+    idx = dm_step_op(code, idx);
+    if (idx >= len || dm_base_op(code, idx) != POP_JUMP_IF_FALSE) {
+        return 0;
+    }
+    idx = dm_step_op(code, idx);
+    if (idx < len && dm_base_op(code, idx) == NOT_TAKEN) {
+        idx = dm_step_op(code, idx);
+    }
+    if (is_not_branch == 1) {
+        /* attrs pattern:
+         * LOAD_GLOBAL NotImplemented
+         * RETURN_VALUE
+         */
+        if (idx >= len || dm_base_op(code, idx) != LOAD_GLOBAL) {
+            return 0;
+        }
+        int g_idx = code[idx].op.arg >> 1;
+        if (g_idx >= PyTuple_GET_SIZE(co->co_names) ||
+            PyUnicode_CompareWithASCIIString(PyTuple_GET_ITEM(co->co_names, g_idx), "NotImplemented") != 0)
+        {
+            return 0;
+        }
+        idx = dm_step_op(code, idx);
+        if (idx >= len || dm_base_op(code, idx) != RETURN_VALUE) {
+            return 0;
+        }
+        idx = dm_step_op(code, idx);
+    }
+
+    /* Now parse field comparisons:
+     * self.f_k == other.f_k [COPY 1, TO_BOOL, POP_JUMP_IF_FALSE, NOT_TAKEN, POP_TOP]* RETURN_VALUE
+     */
+    int n_cmp = 0;
+    while (idx < len && n_cmp < _PY_DATAMODEL_MAX_FIELDS) {
+        PyObject *f_self = NULL, *f_other = NULL;
+        if (!dm_match_load_self_attr(co, code, &idx, len, 0, &f_self) ||
+            !dm_match_load_self_attr(co, code, &idx, len, 1, &f_other))
+        {
+            return 0;
+        }
+        if (f_self != f_other && PyUnicode_Compare(f_self, f_other) != 0) {
+            return 0;
+        }
+        int f_idx = dm_find_field_index(plan, f_self);
+        if (f_idx < 0) {
+            return 0;
+        }
+        if (idx >= len || dm_base_op(code, idx) != COMPARE_OP ||
+            (code[idx].op.arg >> 5) != Py_EQ)
+        {
+            return 0;
+        }
+        idx = dm_step_op(code, idx);
+        plan->cmp_indices[n_cmp++] = (uint8_t)f_idx;
+
+        if (idx < len && dm_base_op(code, idx) == RETURN_VALUE) {
+            plan->n_cmp_fields = (uint8_t)n_cmp;
+            plan->eq_func_version = eq_ver;
+            plan->ne_func_version = ne_ver;
+            plan->eq_self_is_other = self_is_other;
+            plan->eq_valid = 1;
+            return 1;
+        }
+        /* Otherwise expect COPY 1, TO_BOOL, POP_JUMP_IF_FALSE, [NOT_TAKEN], POP_TOP */
+        if (idx >= len || dm_base_op(code, idx) != COPY || code[idx].op.arg != 1) {
+            return 0;
+        }
+        idx = dm_step_op(code, idx);
+        if (idx >= len || dm_base_op(code, idx) != TO_BOOL) {
+            return 0;
+        }
+        idx = dm_step_op(code, idx);
+        if (idx >= len || dm_base_op(code, idx) != POP_JUMP_IF_FALSE) {
+            return 0;
+        }
+        idx = dm_step_op(code, idx);
+        if (idx < len && dm_base_op(code, idx) == NOT_TAKEN) {
+            idx = dm_step_op(code, idx);
+        }
+        if (idx >= len || dm_base_op(code, idx) != POP_TOP) {
+            return 0;
+        }
+        idx = dm_step_op(code, idx);
+    }
+    return 0;
+}
+
+static int
+dm_parse_one_order_method(PyTypeObject *tp, const _PyDataModelPlan *plan,
+                          PyObject *dunder_id, int expected_op, uint32_t *out_ver)
+{
+    PyObject *meth = _PyType_Lookup(tp, dunder_id);
+    if (meth == NULL || !PyFunction_Check(meth)) {
+        return 0;
+    }
+    PyFunctionObject *fn = (PyFunctionObject *)meth;
+    if (fn->vectorcall != _PyFunction_Vectorcall) {
+        return 0;
+    }
+    uint32_t ver = _PyFunction_GetVersionForCurrentState(fn);
+    if (!_PyFunction_IsVersionValid(ver)) {
+        return 0;
+    }
+    PyCodeObject *co = (PyCodeObject *)fn->func_code;
+    if (co->co_argcount != 2 || co->co_kwonlyargcount != 0 ||
+        (co->co_flags & (CO_VARARGS | CO_VARKEYWORDS | CO_GENERATOR | CO_COROUTINE | CO_ASYNC_GENERATOR)) != 0)
+    {
+        return 0;
+    }
+    const _Py_CODEUNIT *code = _PyCode_CODE(co);
+    Py_ssize_t len = Py_SIZE(co);
+    Py_ssize_t idx = dm_skip_preamble(code, len);
+
+    /* other.__class__ is self.__class__ */
+    PyObject *attr_cls1 = NULL, *attr_cls2 = NULL;
+    if (!dm_match_load_self_attr(co, code, &idx, len, 1, &attr_cls1) ||
+        !dm_match_load_self_attr(co, code, &idx, len, 0, &attr_cls2))
+    {
+        return 0;
+    }
+    if (PyUnicode_CompareWithASCIIString(attr_cls1, "__class__") != 0 ||
+        PyUnicode_CompareWithASCIIString(attr_cls2, "__class__") != 0)
+    {
+        return 0;
+    }
+    if (idx >= len || dm_base_op(code, idx) != IS_OP || code[idx].op.arg != 0) {
+        return 0;
+    }
+    idx = dm_step_op(code, idx);
+    if (idx >= len || dm_base_op(code, idx) != POP_JUMP_IF_FALSE) {
+        return 0;
+    }
+    idx = dm_step_op(code, idx);
+    if (idx < len && dm_base_op(code, idx) == NOT_TAKEN) {
+        idx = dm_step_op(code, idx);
+    }
+
+    /* Pattern 1: dataclasses tuple comparison:
+     * (self.f0, ...) <op> (other.f0, ...)
+     */
+    Py_ssize_t save_idx = idx;
+    int matched_dc = 1;
+    for (int i = 0; i < plan->n_cmp_fields; i++) {
+        PyObject *fname = NULL;
+        if (!dm_match_load_self_attr(co, code, &idx, len, 0, &fname) ||
+            dm_find_field_index(plan, fname) != plan->cmp_indices[i])
+        {
+            matched_dc = 0;
+            break;
+        }
+    }
+    if (matched_dc) {
+        if (idx >= len || dm_base_op(code, idx) != BUILD_TUPLE ||
+            code[idx].op.arg != plan->n_cmp_fields)
+        {
+            matched_dc = 0;
+        }
+        else {
+            idx = dm_step_op(code, idx);
+            for (int i = 0; i < plan->n_cmp_fields; i++) {
+                PyObject *fname = NULL;
+                if (!dm_match_load_self_attr(co, code, &idx, len, 1, &fname) ||
+                    dm_find_field_index(plan, fname) != plan->cmp_indices[i])
+                {
+                    matched_dc = 0;
+                    break;
+                }
+            }
+        }
+    }
+    if (matched_dc) {
+        if (idx < len && dm_base_op(code, idx) == BUILD_TUPLE &&
+            code[idx].op.arg == plan->n_cmp_fields)
+        {
+            idx = dm_step_op(code, idx);
+            if (idx < len && dm_base_op(code, idx) == COMPARE_OP &&
+                (code[idx].op.arg >> 5) == expected_op)
+            {
+                idx = dm_step_op(code, idx);
+                if (idx < len && dm_base_op(code, idx) == RETURN_VALUE) {
+                    *out_ver = ver;
+                    return 1;
+                }
+            }
+        }
+    }
+
+    /* Pattern 2: attrs _make_order closure pattern:
+     * LOAD_DEREF 2 (attrs_to_tuple), PUSH_NULL, LOAD_FAST_BORROW 0, CALL 1,
+     * LOAD_DEREF 2 (attrs_to_tuple), PUSH_NULL, LOAD_FAST_BORROW 1, CALL 1,
+     * COMPARE_OP expected_op, RETURN_VALUE
+     */
+    idx = save_idx;
+    if (fn->func_closure != NULL && PyTuple_CheckExact(fn->func_closure) &&
+        PyTuple_GET_SIZE(fn->func_closure) == 1)
+    {
+        PyObject *cell = PyTuple_GET_ITEM(fn->func_closure, 0);
+        if (PyCell_Check(cell) && PyCell_GET(cell) != NULL && PyFunction_Check(PyCell_GET(cell))) {
+            PyFunctionObject *a2t = (PyFunctionObject *)PyCell_GET(cell);
+            PyCodeObject *a2t_co = (PyCodeObject *)a2t->func_code;
+            if (PyUnicode_CompareWithASCIIString(a2t_co->co_name, "attrs_to_tuple") == 0 &&
+                a2t->func_closure != NULL && PyTuple_CheckExact(a2t->func_closure) &&
+                PyTuple_GET_SIZE(a2t->func_closure) == 1)
+            {
+                PyObject *acell = PyTuple_GET_ITEM(a2t->func_closure, 0);
+                if (PyCell_Check(acell) && PyCell_GET(acell) != NULL &&
+                    PyList_CheckExact(PyCell_GET(acell)))
+                {
+                    PyObject *alist = PyCell_GET(acell);
+                    if (PyList_GET_SIZE(alist) == plan->n_cmp_fields) {
+                        int all_ok = 1;
+                        for (int i = 0; i < plan->n_cmp_fields; i++) {
+                            PyObject *attr_item = PyList_GET_ITEM(alist, i);
+                            PyObject *aname = PyObject_GetAttr(attr_item, &_Py_ID(name));
+                            PyObject *okey = PyObject_GetAttrString(attr_item, "order_key");
+                            if (aname == NULL || okey == NULL) {
+                                PyErr_Clear();
+                                Py_XDECREF(aname);
+                                Py_XDECREF(okey);
+                                all_ok = 0;
+                                break;
+                            }
+                            int match = (okey == Py_None &&
+                                         dm_find_field_index(plan, aname) == plan->cmp_indices[i]);
+                            Py_DECREF(aname);
+                            Py_DECREF(okey);
+                            if (!match) {
+                                all_ok = 0;
+                                break;
+                            }
+                        }
+                        if (all_ok) {
+                            /* Verify bytecode calls LOAD_DEREF ... COMPARE_OP expected_op */
+                            if (idx < len && dm_base_op(code, idx) == LOAD_DEREF) {
+                                idx = dm_step_op(code, idx);
+                                if (idx < len && dm_base_op(code, idx) == PUSH_NULL) {
+                                    idx = dm_step_op(code, idx);
+                                }
+                                if (idx < len && (dm_base_op(code, idx) == LOAD_FAST || dm_base_op(code, idx) == LOAD_FAST_BORROW) &&
+                                    code[idx].op.arg == 0)
+                                {
+                                    idx = dm_step_op(code, idx);
+                                    if (idx < len && dm_base_op(code, idx) == CALL && code[idx].op.arg == 1) {
+                                        idx = dm_step_op(code, idx);
+                                        if (idx < len && dm_base_op(code, idx) == LOAD_DEREF) {
+                                            idx = dm_step_op(code, idx);
+                                            if (idx < len && dm_base_op(code, idx) == PUSH_NULL) {
+                                                idx = dm_step_op(code, idx);
+                                            }
+                                            if (idx < len && (dm_base_op(code, idx) == LOAD_FAST || dm_base_op(code, idx) == LOAD_FAST_BORROW) &&
+                                                code[idx].op.arg == 1)
+                                            {
+                                                idx = dm_step_op(code, idx);
+                                                if (idx < len && dm_base_op(code, idx) == CALL && code[idx].op.arg == 1) {
+                                                    idx = dm_step_op(code, idx);
+                                                    if (idx < len && dm_base_op(code, idx) == COMPARE_OP &&
+                                                        (code[idx].op.arg >> 5) == expected_op)
+                                                    {
+                                                        *out_ver = ver;
+                                                        return 1;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+static int
+dm_parse_hash_method(PyTypeObject *tp, _PyDataModelPlan *plan)
+{
+    PyObject *hash_fn_obj = _PyType_Lookup(tp, &_Py_ID(__hash__));
+    if (hash_fn_obj == NULL || !PyFunction_Check(hash_fn_obj)) {
+        return 0;
+    }
+    PyFunctionObject *fn = (PyFunctionObject *)hash_fn_obj;
+    if (fn->vectorcall != _PyFunction_Vectorcall) {
+        return 0;
+    }
+    uint32_t ver = _PyFunction_GetVersionForCurrentState(fn);
+    if (!_PyFunction_IsVersionValid(ver)) {
+        return 0;
+    }
+    /* Verify 'hash' is not shadowed in fn->func_globals */
+    if (!PyDict_CheckExact(fn->func_globals) ||
+        PyDict_GetItemString(fn->func_globals, "hash") != NULL)
+    {
+        if (PyErr_Occurred()) {
+            PyErr_Clear();
+        }
+        return 0;
+    }
+    PyCodeObject *co = (PyCodeObject *)fn->func_code;
+    if (co->co_argcount != 1 || co->co_kwonlyargcount != 0 ||
+        (co->co_flags & (CO_VARARGS | CO_VARKEYWORDS | CO_GENERATOR | CO_COROUTINE | CO_ASYNC_GENERATOR)) != 0)
+    {
+        return 0;
+    }
+    const _Py_CODEUNIT *code = _PyCode_CODE(co);
+    Py_ssize_t len = Py_SIZE(co);
+    Py_ssize_t idx = dm_skip_preamble(code, len);
+
+    if (idx >= len || dm_base_op(code, idx) != LOAD_GLOBAL) {
+        return 0;
+    }
+    int g_idx = code[idx].op.arg >> 1;
+    if (g_idx >= PyTuple_GET_SIZE(co->co_names) ||
+        PyUnicode_CompareWithASCIIString(PyTuple_GET_ITEM(co->co_names, g_idx), "hash") != 0)
+    {
+        return 0;
+    }
+    idx = dm_step_op(code, idx);
+
+    PyObject *salt = NULL;
+    if (idx < len && dm_base_op(code, idx) == LOAD_CONST) {
+        int c_idx = code[idx].op.arg;
+        if (c_idx < PyTuple_GET_SIZE(co->co_consts)) {
+            PyObject *c_val = PyTuple_GET_ITEM(co->co_consts, c_idx);
+            if (PyLong_CheckExact(c_val)) {
+                salt = c_val;
+                idx = dm_step_op(code, idx);
+            }
+        }
+    }
+
+    int n_hash = 0;
+    while (idx < len && dm_base_op(code, idx) != BUILD_TUPLE && n_hash < _PY_DATAMODEL_MAX_FIELDS) {
+        PyObject *fname = NULL;
+        if (!dm_match_load_self_attr(co, code, &idx, len, 0, &fname)) {
+            return 0;
+        }
+        int f_idx = dm_find_field_index(plan, fname);
+        if (f_idx < 0) {
+            return 0;
+        }
+        plan->hash_indices[n_hash++] = (uint8_t)f_idx;
+    }
+
+    int expected_tuple_len = n_hash + (salt != NULL ? 1 : 0);
+    if (idx >= len || dm_base_op(code, idx) != BUILD_TUPLE ||
+        code[idx].op.arg != expected_tuple_len)
+    {
+        return 0;
+    }
+    idx = dm_step_op(code, idx);
+    if (idx >= len || dm_base_op(code, idx) != CALL || code[idx].op.arg != 1) {
+        return 0;
+    }
+    idx = dm_step_op(code, idx);
+    if (idx >= len || dm_base_op(code, idx) != RETURN_VALUE) {
+        return 0;
+    }
+
+    plan->hash_salt = salt;
+    plan->n_hash_fields = (uint8_t)n_hash;
+    plan->hash_func_version = ver;
+    plan->hash_valid = 1;
+    return 1;
+}
+
+const _PyDataModelPlan *
+_PyEval_GetOrCompileDataModelPlan(PyTypeObject *tp)
+{
+    if (!_Py_datamodel_opt_enabled ||
+        !_PyType_HasFeature(tp, Py_TPFLAGS_HEAPTYPE) ||
+        tp->tp_version_tag == 0)
+    {
+        return NULL;
+    }
+    PyHeapTypeObject *ht = (PyHeapTypeObject *)tp;
+    _PyDataModelPlan *plan = &ht->_spec_cache.dm_plan;
+    if (plan->tp_version_tag == tp->tp_version_tag) {
+        if (plan->n_fields == 0) {
+            return NULL;
+        }
+        if (plan->storage_kind == _PY_DATAMODEL_STORAGE_INLINE &&
+            ht->ht_cached_keys != plan->cached_keys)
+        {
+            plan->tp_version_tag = 0;
+        }
+        else {
+            return plan;
+        }
+    }
+
+    memset(plan, 0, sizeof(*plan));
+
+    if (Py_TYPE(tp) != &PyType_Type ||
+        tp->tp_new != PyBaseObject_Type.tp_new ||
+        tp->tp_alloc != PyType_GenericAlloc ||
+        tp->tp_getattro != PyObject_GenericGetAttr ||
+        tp->tp_getattr != NULL ||
+        tp->tp_itemsize != 0)
+    {
+        plan->tp_version_tag = tp->tp_version_tag;
+        return NULL;
+    }
+
+    uint8_t storage_kind = _PY_DATAMODEL_STORAGE_NONE;
+    if ((tp->tp_flags & Py_TPFLAGS_MANAGED_DICT) == 0 && tp->tp_dictoffset == 0) {
+        storage_kind = _PY_DATAMODEL_STORAGE_SLOT;
+    }
+    else if ((tp->tp_flags & (Py_TPFLAGS_MANAGED_DICT | Py_TPFLAGS_INLINE_VALUES)) ==
+             (Py_TPFLAGS_MANAGED_DICT | Py_TPFLAGS_INLINE_VALUES) &&
+             ht->ht_cached_keys != NULL)
+    {
+        storage_kind = _PY_DATAMODEL_STORAGE_INLINE;
+    }
+    else {
+        plan->tp_version_tag = tp->tp_version_tag;
+        return NULL;
+    }
+
+    PyObject *init = _PyType_Lookup(tp, &_Py_ID(__init__));
+    if (init == NULL || !PyFunction_Check(init)) {
+        plan->tp_version_tag = tp->tp_version_tag;
+        return NULL;
+    }
+    PyFunctionObject *init_fn = (PyFunctionObject *)init;
+    if (init_fn->vectorcall != _PyFunction_Vectorcall || init_fn->func_kwdefaults != NULL) {
+        plan->tp_version_tag = tp->tp_version_tag;
+        return NULL;
+    }
+    uint32_t init_ver = _PyFunction_GetVersionForCurrentState(init_fn);
+    if (!_PyFunction_IsVersionValid(init_ver)) {
+        plan->tp_version_tag = tp->tp_version_tag;
+        return NULL;
+    }
+    PyCodeObject *co = (PyCodeObject *)init_fn->func_code;
+    if ((co->co_flags & (CO_VARARGS | CO_VARKEYWORDS | CO_GENERATOR | CO_COROUTINE | CO_ASYNC_GENERATOR)) != 0 ||
+        co->co_kwonlyargcount != 0)
+    {
+        plan->tp_version_tag = tp->tp_version_tag;
+        return NULL;
+    }
+    int n_fields = co->co_argcount - 1;
+    if (n_fields <= 0 || n_fields > _PY_DATAMODEL_MAX_FIELDS) {
+        plan->tp_version_tag = tp->tp_version_tag;
+        return NULL;
+    }
+    PyObject *defs = init_fn->func_defaults;
+    int ndefaults = 0;
+    if (defs != NULL) {
+        if (!PyTuple_CheckExact(defs) || PyTuple_GET_SIZE(defs) > n_fields) {
+            plan->tp_version_tag = tp->tp_version_tag;
+            return NULL;
+        }
+        ndefaults = (int)PyTuple_GET_SIZE(defs);
+    }
+
+    const _Py_CODEUNIT *code = _PyCode_CODE(co);
+    Py_ssize_t len = Py_SIZE(co);
+    Py_ssize_t idx = dm_skip_preamble(code, len);
+    int parsed_init = 0;
+    uint8_t is_frozen = 0;
+
+    /* Pattern 1: Standard/Slotted STORE_ATTR */
+    if (tp->tp_setattro == PyObject_GenericSetAttr) {
+        Py_ssize_t p_idx = idx;
+        int ok = 1;
+        for (int i = 0; i < n_fields; i++) {
+            if (p_idx >= len) {
+                ok = 0;
+                break;
+            }
+            int op = dm_base_op(code, p_idx);
+            if ((op == LOAD_FAST_LOAD_FAST || op == LOAD_FAST_BORROW_LOAD_FAST_BORROW) &&
+                (i + 1) < 16 && code[p_idx].op.arg == (((i + 1) << 4) | 0))
+            {
+                p_idx = dm_step_op(code, p_idx);
+            }
+            else if ((op == LOAD_FAST || op == LOAD_FAST_BORROW) && code[p_idx].op.arg == (i + 1)) {
+                p_idx = dm_step_op(code, p_idx);
+                if (p_idx >= len ||
+                    (dm_base_op(code, p_idx) != LOAD_FAST && dm_base_op(code, p_idx) != LOAD_FAST_BORROW) ||
+                    code[p_idx].op.arg != 0)
+                {
+                    ok = 0;
+                    break;
+                }
+                p_idx = dm_step_op(code, p_idx);
+            }
+            else {
+                ok = 0;
+                break;
+            }
+            if (p_idx >= len || dm_base_op(code, p_idx) != STORE_ATTR) {
+                ok = 0;
+                break;
+            }
+            int name_idx = code[p_idx].op.arg;
+            if (name_idx < 0 || name_idx >= PyTuple_GET_SIZE(co->co_names)) {
+                ok = 0;
+                break;
+            }
+            plan->field_names[i] = PyTuple_GET_ITEM(co->co_names, name_idx);
+            p_idx = dm_step_op(code, p_idx);
+        }
+        if (ok && dm_is_return_none(co, code, p_idx, len)) {
+            parsed_init = 1;
+            is_frozen = 0;
+        }
+    }
+
+    /* Pattern 2: @dataclass(frozen=True) __init__ */
+    if (!parsed_init && init_fn->func_closure != NULL &&
+        PyTuple_CheckExact(init_fn->func_closure) &&
+        PyTuple_GET_SIZE(init_fn->func_closure) == 1)
+    {
+        PyObject *cell = PyTuple_GET_ITEM(init_fn->func_closure, 0);
+        if (PyCell_Check(cell) && PyCell_GET(cell) == (PyObject *)&PyBaseObject_Type) {
+            Py_ssize_t p_idx = idx;
+            int ok = 1;
+            for (int i = 0; i < n_fields; i++) {
+                if (p_idx >= len || dm_base_op(code, p_idx) != LOAD_DEREF) {
+                    ok = 0;
+                    break;
+                }
+                p_idx = dm_step_op(code, p_idx);
+                if (p_idx >= len || dm_base_op(code, p_idx) != LOAD_ATTR) {
+                    ok = 0;
+                    break;
+                }
+                int sa_arg = code[p_idx].op.arg;
+                if ((sa_arg & 1) == 0 || (sa_arg >> 1) >= PyTuple_GET_SIZE(co->co_names) ||
+                    PyUnicode_CompareWithASCIIString(PyTuple_GET_ITEM(co->co_names, sa_arg >> 1), "__setattr__") != 0)
+                {
+                    ok = 0;
+                    break;
+                }
+                p_idx = dm_step_op(code, p_idx);
+                if (p_idx >= len ||
+                    (dm_base_op(code, p_idx) != LOAD_FAST && dm_base_op(code, p_idx) != LOAD_FAST_BORROW) ||
+                    code[p_idx].op.arg != 0)
+                {
+                    ok = 0;
+                    break;
+                }
+                p_idx = dm_step_op(code, p_idx);
+                if (p_idx >= len || dm_base_op(code, p_idx) != LOAD_CONST ||
+                    code[p_idx].op.arg >= PyTuple_GET_SIZE(co->co_consts))
+                {
+                    ok = 0;
+                    break;
+                }
+                plan->field_names[i] = PyTuple_GET_ITEM(co->co_consts, code[p_idx].op.arg);
+                p_idx = dm_step_op(code, p_idx);
+                if (p_idx >= len ||
+                    (dm_base_op(code, p_idx) != LOAD_FAST && dm_base_op(code, p_idx) != LOAD_FAST_BORROW) ||
+                    code[p_idx].op.arg != (i + 1))
+                {
+                    ok = 0;
+                    break;
+                }
+                p_idx = dm_step_op(code, p_idx);
+                if (p_idx >= len || dm_base_op(code, p_idx) != CALL || code[p_idx].op.arg != 3) {
+                    ok = 0;
+                    break;
+                }
+                p_idx = dm_step_op(code, p_idx);
+                if (p_idx >= len || dm_base_op(code, p_idx) != POP_TOP) {
+                    ok = 0;
+                    break;
+                }
+                p_idx = dm_step_op(code, p_idx);
+            }
+            if (ok && dm_is_return_none(co, code, p_idx, len)) {
+                parsed_init = 1;
+                is_frozen = 1;
+            }
+        }
+    }
+
+    /* Pattern 3: @attrs.frozen __init__ */
+    if (!parsed_init) {
+        Py_ssize_t p_idx = idx;
+        if (p_idx < len && dm_base_op(code, p_idx) == LOAD_GLOBAL) {
+            int g_arg = code[p_idx].op.arg;
+            if ((g_arg >> 1) < PyTuple_GET_SIZE(co->co_names) &&
+                PyUnicode_CompareWithASCIIString(PyTuple_GET_ITEM(co->co_names, g_arg >> 1), "_cached_setattr_get") == 0)
+            {
+                p_idx = dm_step_op(code, p_idx);
+                if (p_idx < len && (dm_base_op(code, p_idx) == LOAD_FAST || dm_base_op(code, p_idx) == LOAD_FAST_BORROW) &&
+                    code[p_idx].op.arg == 0)
+                {
+                    p_idx = dm_step_op(code, p_idx);
+                    if (p_idx < len && dm_base_op(code, p_idx) == CALL && code[p_idx].op.arg == 1) {
+                        p_idx = dm_step_op(code, p_idx);
+                        if (p_idx < len && dm_base_op(code, p_idx) == STORE_FAST) {
+                            int sa_local = code[p_idx].op.arg;
+                            p_idx = dm_step_op(code, p_idx);
+                            int ok = 1;
+                            for (int i = 0; i < n_fields; i++) {
+                                if (p_idx >= len ||
+                                    (dm_base_op(code, p_idx) != LOAD_FAST && dm_base_op(code, p_idx) != LOAD_FAST_BORROW) ||
+                                    code[p_idx].op.arg != sa_local)
+                                {
+                                    ok = 0;
+                                    break;
+                                }
+                                p_idx = dm_step_op(code, p_idx);
+                                if (p_idx < len && dm_base_op(code, p_idx) == PUSH_NULL) {
+                                    p_idx = dm_step_op(code, p_idx);
+                                }
+                                if (p_idx >= len || dm_base_op(code, p_idx) != LOAD_CONST ||
+                                    code[p_idx].op.arg >= PyTuple_GET_SIZE(co->co_consts))
+                                {
+                                    ok = 0;
+                                    break;
+                                }
+                                plan->field_names[i] = PyTuple_GET_ITEM(co->co_consts, code[p_idx].op.arg);
+                                p_idx = dm_step_op(code, p_idx);
+                                if (p_idx >= len ||
+                                    (dm_base_op(code, p_idx) != LOAD_FAST && dm_base_op(code, p_idx) != LOAD_FAST_BORROW) ||
+                                    code[p_idx].op.arg != (i + 1))
+                                {
+                                    ok = 0;
+                                    break;
+                                }
+                                p_idx = dm_step_op(code, p_idx);
+                                if (p_idx >= len || dm_base_op(code, p_idx) != CALL || code[p_idx].op.arg != 2) {
+                                    ok = 0;
+                                    break;
+                                }
+                                p_idx = dm_step_op(code, p_idx);
+                                if (p_idx >= len || dm_base_op(code, p_idx) != POP_TOP) {
+                                    ok = 0;
+                                    break;
+                                }
+                                p_idx = dm_step_op(code, p_idx);
+                            }
+                            if (ok && dm_is_return_none(co, code, p_idx, len)) {
+                                parsed_init = 1;
+                                is_frozen = 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (!parsed_init) {
+        plan->tp_version_tag = tp->tp_version_tag;
+        return NULL;
+    }
+
+    /* Validate field names & resolve offsets */
+    for (int i = 0; i < n_fields; i++) {
+        PyObject *fname = plan->field_names[i];
+        if (!PyUnicode_CheckExact(fname)) {
+            plan->tp_version_tag = tp->tp_version_tag;
+            return NULL;
+        }
+        /* Ensure parameter name matches attribute name */
+        PyObject *param_name = PyTuple_GET_ITEM(co->co_localsplusnames, i + 1);
+        if (param_name != fname && PyUnicode_Compare(param_name, fname) != 0) {
+            plan->tp_version_tag = tp->tp_version_tag;
+            return NULL;
+        }
+        if (PyUnicode_CompareWithASCIIString(fname, "__dataclass_fields__") == 0 ||
+            PyUnicode_CompareWithASCIIString(fname, "__attrs_attrs__") == 0)
+        {
+            plan->tp_version_tag = tp->tp_version_tag;
+            return NULL;
+        }
+        for (int j = 0; j < i; j++) {
+            if (plan->field_names[j] == fname ||
+                PyUnicode_Compare(plan->field_names[j], fname) == 0)
+            {
+                plan->tp_version_tag = tp->tp_version_tag;
+                return NULL;
+            }
+        }
+
+        if (storage_kind == _PY_DATAMODEL_STORAGE_SLOT) {
+            PyObject *descr = NULL;
+            unsigned int ver = 0;
+            DescriptorClassification kind = analyze_descriptor_load(tp, fname, &descr, &ver);
+            if (kind != OBJECT_SLOT || descr == NULL || !Py_IS_TYPE(descr, &PyMemberDescr_Type)) {
+                Py_XDECREF(descr);
+                plan->tp_version_tag = tp->tp_version_tag;
+                return NULL;
+            }
+            PyMemberDescrObject *member = (PyMemberDescrObject *)descr;
+            struct PyMemberDef *dmem = member->d_member;
+            Py_ssize_t offset = dmem->offset;
+            int flags = dmem->flags;
+            int mtype = dmem->type;
+            Py_DECREF(descr);
+            if ((mtype != Py_T_OBJECT_EX && mtype != _Py_T_OBJECT) ||
+                (flags & (Py_READONLY | _Py_AFTER_ITEMS | Py_AUDIT_READ)) != 0 ||
+                offset <= 0 || offset >= 0x2000)
+            {
+                plan->tp_version_tag = tp->tp_version_tag;
+                return NULL;
+            }
+            plan->field_offsets[i] = (uint16_t)offset;
+        }
+        else {
+            PyObject *descr = NULL;
+            unsigned int ver = 0;
+            DescriptorClassification lkind = analyze_descriptor_load(tp, fname, &descr, &ver);
+            Py_XDECREF(descr);
+            if (lkind != ABSENT && lkind != NON_DESCRIPTOR) {
+                plan->tp_version_tag = tp->tp_version_tag;
+                return NULL;
+            }
+            Py_ssize_t ix = _PyDictKeys_StringLookupSplit(ht->ht_cached_keys, fname);
+            if (ix < 0) {
+                if (ht->ht_cached_keys->dk_usable > 0) {
+                    /* First instance has not yet populated ht_cached_keys; wait for 1st __init__ */
+                    memset(plan, 0, sizeof(*plan));
+                    return NULL;
+                }
+                plan->tp_version_tag = tp->tp_version_tag;
+                return NULL;
+            }
+            Py_ssize_t offset = tp->tp_basicsize + offsetof(PyDictValues, values) + ix * sizeof(PyObject *);
+            if (offset <= 0 || offset >= 0x2000 || ix >= SHARED_KEYS_MAX_SIZE) {
+                plan->tp_version_tag = tp->tp_version_tag;
+                return NULL;
+            }
+            plan->field_inline_idx[i] = (uint8_t)ix;
+            plan->field_offsets[i] = (uint16_t)offset;
+        }
+    }
+
+    plan->n_fields = (uint8_t)n_fields;
+    plan->min_args = (uint8_t)(n_fields - ndefaults);
+    plan->storage_kind = storage_kind;
+    plan->init_func = init;
+    plan->init_func_version = init_ver;
+    plan->defaults_tuple = defs;
+    plan->cached_keys = (storage_kind == _PY_DATAMODEL_STORAGE_INLINE) ? (void *)ht->ht_cached_keys : NULL;
+    plan->init_valid = 1;
+    plan->is_frozen = is_frozen;
+
+    /* Parse __eq__, ordering dunders, and __hash__ */
+    if (dm_parse_eq_method(tp, plan)) {
+        uint32_t lt_v = 0, le_v = 0, gt_v = 0, ge_v = 0;
+        if (dm_parse_one_order_method(tp, plan, &_Py_ID(__lt__), Py_LT, &lt_v) &&
+            dm_parse_one_order_method(tp, plan, &_Py_ID(__le__), Py_LE, &le_v) &&
+            dm_parse_one_order_method(tp, plan, &_Py_ID(__gt__), Py_GT, &gt_v) &&
+            dm_parse_one_order_method(tp, plan, &_Py_ID(__ge__), Py_GE, &ge_v))
+        {
+            plan->lt_func_version = lt_v;
+            plan->le_func_version = le_v;
+            plan->gt_func_version = gt_v;
+            plan->ge_func_version = ge_v;
+            plan->order_valid = 1;
+        }
+    }
+    dm_parse_hash_method(tp, plan);
+
+    /* Check __dataclass_fields__ and __attrs_attrs__ for schema helper eligibility */
+    PyObject *tp_dict = _PyType_GetDict(tp);
+    PyObject *dc_fields = (tp_dict != NULL && PyDict_CheckExact(tp_dict))
+                          ? PyDict_GetItemString(tp_dict, "__dataclass_fields__")
+                          : NULL;
+    PyObject *str_post_init = PyUnicode_InternFromString("__post_init__");
+    PyObject *post_init = (str_post_init != NULL) ? _PyType_Lookup(tp, str_post_init) : Py_None;
+    Py_XDECREF(str_post_init);
+    if (dc_fields != NULL && PyDict_CheckExact(dc_fields) &&
+        PyDict_GET_SIZE(dc_fields) == n_fields &&
+        post_init == NULL)
+    {
+        Py_ssize_t pos = 0;
+        PyObject *k, *v;
+        int idx_f = 0;
+        int dc_ok = 1;
+        while (PyDict_Next(dc_fields, &pos, &k, &v)) {
+            if (idx_f >= n_fields ||
+                (k != plan->field_names[idx_f] && PyUnicode_Compare(k, plan->field_names[idx_f]) != 0))
+            {
+                dc_ok = 0;
+                break;
+            }
+            PyObject *f_init = PyObject_GetAttrString(v, "init");
+            if (f_init != Py_True) {
+                PyErr_Clear();
+                Py_XDECREF(f_init);
+                dc_ok = 0;
+                break;
+            }
+            Py_DECREF(f_init);
+            idx_f++;
+        }
+        if (dc_ok && idx_f == n_fields) {
+            plan->is_dataclass = 1;
+        }
+    }
+
+    PyObject *attrs_tup = (tp_dict != NULL && PyDict_CheckExact(tp_dict))
+                          ? PyDict_GetItemString(tp_dict, "__attrs_attrs__")
+                          : NULL;
+    if (attrs_tup != NULL && PyTuple_Check(attrs_tup) &&
+        PyTuple_GET_SIZE(attrs_tup) == n_fields)
+    {
+        int aa_ok = 1;
+        for (int i = 0; i < n_fields; i++) {
+            PyObject *a_item = PyTuple_GET_ITEM(attrs_tup, i);
+            PyObject *a_name = PyObject_GetAttr(a_item, &_Py_ID(name));
+            PyObject *a_init = PyObject_GetAttrString(a_item, "init");
+            if (a_name == NULL || a_init == NULL) {
+                PyErr_Clear();
+                Py_XDECREF(a_name);
+                Py_XDECREF(a_init);
+                aa_ok = 0;
+                break;
+            }
+            int match = (a_init == Py_True &&
+                         (a_name == plan->field_names[i] ||
+                          PyUnicode_Compare(a_name, plan->field_names[i]) == 0));
+            Py_DECREF(a_name);
+            Py_DECREF(a_init);
+            if (!match) {
+                aa_ok = 0;
+                break;
+            }
+        }
+        if (aa_ok) {
+            plan->is_attrs = 1;
+        }
+    }
+
+    plan->tp_version_tag = tp->tp_version_tag;
+    return plan;
+}
+
+static inline int
+dm_check_instance_storage(PyObject *obj, const _PyDataModelPlan *plan)
+{
+    if (plan->storage_kind == _PY_DATAMODEL_STORAGE_INLINE) {
+        if (_PyObject_GetManagedDict(obj) != NULL) {
+            return 0;
+        }
+        PyDictValues *vals = _PyObject_InlineValues(obj);
+        if (!FT_ATOMIC_LOAD_UINT8(vals->valid) || vals->size != plan->n_fields) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+PyObject *
+_PyEval_TryFastDataModelRichCompare(PyObject *left, PyObject *right, int op)
+{
+    PyTypeObject *tp = Py_TYPE(left);
+    if (tp != Py_TYPE(right)) {
+        return NULL;
+    }
+    const _PyDataModelPlan *plan = _PyEval_GetOrCompileDataModelPlan(tp);
+    if (plan == NULL) {
+        return NULL;
+    }
+    if (op == Py_EQ || op == Py_NE) {
+        if (!plan->eq_valid) {
+            return NULL;
+        }
+    }
+    else {
+        if (!plan->order_valid) {
+            return NULL;
+        }
+    }
+    if (!dm_check_instance_storage(left, plan) || !dm_check_instance_storage(right, plan)) {
+        return NULL;
+    }
+
+    /* Verify all compared fields are non-NULL (not deleted) before running comparisons */
+    int n_cmp = plan->n_cmp_fields;
+    PyObject *l_vals[_PY_DATAMODEL_MAX_FIELDS];
+    PyObject *r_vals[_PY_DATAMODEL_MAX_FIELDS];
+    for (int i = 0; i < n_cmp; i++) {
+        uint16_t off = plan->field_offsets[plan->cmp_indices[i]];
+        PyObject *lv = *(PyObject **)((char *)left + off);
+        PyObject *rv = *(PyObject **)((char *)right + off);
+        if (lv == NULL || rv == NULL) {
+            return NULL;
+        }
+        l_vals[i] = lv;
+        r_vals[i] = rv;
+    }
+
+    if (op == Py_EQ || op == Py_NE) {
+        if (left == right && plan->eq_self_is_other) {
+            return Py_NewRef(op == Py_EQ ? Py_True : Py_False);
+        }
+        for (int i = 0; i < n_cmp; i++) {
+            PyObject *lv = l_vals[i];
+            PyObject *rv = r_vals[i];
+            int eq_res;
+            if (PyLong_CheckExact(lv) && PyLong_CheckExact(rv)) {
+                if (lv == rv) {
+                    eq_res = 1;
+                }
+                else if (_PyLong_IsCompact((PyLongObject *)lv) && _PyLong_IsCompact((PyLongObject *)rv)) {
+                    eq_res = (_PyLong_CompactValue((PyLongObject *)lv) == _PyLong_CompactValue((PyLongObject *)rv));
+                }
+                else {
+                    PyObject *cmp_o = PyLong_Type.tp_richcompare(lv, rv, Py_EQ);
+                    if (cmp_o == NULL) {
+                        return NULL;
+                    }
+                    eq_res = (cmp_o == Py_True);
+                    Py_DECREF(cmp_o);
+                }
+            }
+            else if (PyUnicode_CheckExact(lv) && PyUnicode_CheckExact(rv)) {
+                eq_res = (lv == rv) ? 1 : _PyUnicode_Equal(lv, rv);
+                if (eq_res < 0) {
+                    return NULL;
+                }
+            }
+            else if (PyFloat_CheckExact(lv) && PyFloat_CheckExact(rv)) {
+                eq_res = (PyFloat_AS_DOUBLE(lv) == PyFloat_AS_DOUBLE(rv));
+            }
+            else if (lv == rv && (lv == Py_None || PyBool_Check(lv) || PyBytes_CheckExact(lv))) {
+                eq_res = 1;
+            }
+            else {
+                Py_INCREF(lv);
+                Py_INCREF(rv);
+                PyObject *cmp_o = PyObject_RichCompare(lv, rv, Py_EQ);
+                Py_DECREF(lv);
+                Py_DECREF(rv);
+                if (cmp_o == NULL) {
+                    return NULL;
+                }
+                if (i == n_cmp - 1 && op == Py_EQ) {
+                    return cmp_o;
+                }
+                eq_res = PyObject_IsTrue(cmp_o);
+                Py_DECREF(cmp_o);
+                if (eq_res < 0) {
+                    return NULL;
+                }
+            }
+            if (!eq_res) {
+                return Py_NewRef(op == Py_EQ ? Py_False : Py_True);
+            }
+        }
+        return Py_NewRef(op == Py_EQ ? Py_True : Py_False);
+    }
+
+    /* Ordering: Py_LT, Py_LE, Py_GT, Py_GE (tuple comparison semantics) */
+    for (int i = 0; i < n_cmp; i++) {
+        PyObject *lv = l_vals[i];
+        PyObject *rv = r_vals[i];
+        if (lv == rv) {
+            continue;
+        }
+        if (PyLong_CheckExact(lv) && PyLong_CheckExact(rv) &&
+            _PyLong_IsCompact((PyLongObject *)lv) && _PyLong_IsCompact((PyLongObject *)rv))
+        {
+            Py_ssize_t li = _PyLong_CompactValue((PyLongObject *)lv);
+            Py_ssize_t ri = _PyLong_CompactValue((PyLongObject *)rv);
+            if (li == ri) {
+                continue;
+            }
+            int res = (op == Py_LT) ? (li < ri) :
+                      (op == Py_LE) ? (li <= ri) :
+                      (op == Py_GT) ? (li > ri) : (li >= ri);
+            return Py_NewRef(res ? Py_True : Py_False);
+        }
+        if (PyFloat_CheckExact(lv) && PyFloat_CheckExact(rv)) {
+            double ld = PyFloat_AS_DOUBLE(lv);
+            double rd = PyFloat_AS_DOUBLE(rv);
+            if (ld == rd) {
+                continue;
+            }
+            int res = (op == Py_LT) ? (ld < rd) :
+                      (op == Py_LE) ? (ld <= rd) :
+                      (op == Py_GT) ? (ld > rd) : (ld >= rd);
+            return Py_NewRef(res ? Py_True : Py_False);
+        }
+        if (PyUnicode_CheckExact(lv) && PyUnicode_CheckExact(rv)) {
+            int eq = _PyUnicode_Equal(lv, rv);
+            if (eq < 0) {
+                return NULL;
+            }
+            if (eq) {
+                continue;
+            }
+            return PyUnicode_RichCompare(lv, rv, op);
+        }
+        Py_INCREF(lv);
+        Py_INCREF(rv);
+        int k = PyObject_RichCompareBool(lv, rv, Py_EQ);
+        if (k < 0) {
+            Py_DECREF(lv);
+            Py_DECREF(rv);
+            return NULL;
+        }
+        if (!k) {
+            PyObject *res = PyObject_RichCompare(lv, rv, op);
+            Py_DECREF(lv);
+            Py_DECREF(rv);
+            return res;
+        }
+        Py_DECREF(lv);
+        Py_DECREF(rv);
+    }
+    return Py_NewRef((op == Py_LE || op == Py_GE) ? Py_True : Py_False);
+}
+
+int
+_PyEval_TryFastDataModelHash(PyObject *self, Py_hash_t *out_hash)
+{
+    PyTypeObject *tp = Py_TYPE(self);
+    const _PyDataModelPlan *plan = _PyEval_GetOrCompileDataModelPlan(tp);
+    if (plan == NULL || !plan->hash_valid || !dm_check_instance_storage(self, plan)) {
+        return 0;
+    }
+    int n_hash = plan->n_hash_fields;
+    PyObject *vals[_PY_DATAMODEL_MAX_FIELDS];
+    for (int i = 0; i < n_hash; i++) {
+        uint16_t off = plan->field_offsets[plan->hash_indices[i]];
+        PyObject *v = *(PyObject **)((char *)self + off);
+        if (v == NULL) {
+            return 0;
+        }
+        vals[i] = v;
+    }
+
+    if (Py_EnterRecursiveCall(" while hashing a tuple")) {
+        *out_hash = -1;
+        return -1;
+    }
+
+    Py_uhash_t acc = _PyTuple_HASH_XXPRIME_5;
+    Py_ssize_t tuple_len = n_hash;
+    if (plan->hash_salt != NULL) {
+        Py_uhash_t salt_lane = (Py_uhash_t)PyObject_Hash(plan->hash_salt);
+        if (salt_lane == (Py_uhash_t)-1) {
+            Py_LeaveRecursiveCall();
+            *out_hash = -1;
+            return -1;
+        }
+        acc += salt_lane * _PyTuple_HASH_XXPRIME_2;
+        acc = _PyTuple_HASH_XXROTATE(acc);
+        acc *= _PyTuple_HASH_XXPRIME_1;
+        tuple_len++;
+    }
+
+    for (int i = 0; i < n_hash; i++) {
+        PyObject *v = vals[i];
+        Py_uhash_t lane;
+        if (PyUnicode_CheckExact(v) && ((PyASCIIObject *)v)->hash != -1) {
+            lane = (Py_uhash_t)((PyASCIIObject *)v)->hash;
+        }
+        else if (PyLong_CheckExact(v)) {
+            lane = (Py_uhash_t)PyLong_Type.tp_hash(v);
+        }
+        else {
+            Py_INCREF(v);
+            lane = (Py_uhash_t)PyObject_Hash(v);
+            Py_DECREF(v);
+            if (lane == (Py_uhash_t)-1) {
+                Py_LeaveRecursiveCall();
+                *out_hash = -1;
+                return -1;
+            }
+        }
+        acc += lane * _PyTuple_HASH_XXPRIME_2;
+        acc = _PyTuple_HASH_XXROTATE(acc);
+        acc *= _PyTuple_HASH_XXPRIME_1;
+    }
+    Py_LeaveRecursiveCall();
+
+    acc += (Py_uhash_t)tuple_len ^ (_PyTuple_HASH_XXPRIME_5 ^ 3527539UL);
+    if (acc == (Py_uhash_t)-1) {
+        acc = 1546275796;
+    }
+    *out_hash = (Py_hash_t)acc;
+    return 1;
+}
+
+static inline PyObject *
+dm_alloc_and_store_fields(PyTypeObject *tp, const _PyDataModelPlan *plan, PyObject *const *field_vals)
+{
+    PyObject *obj = tp->tp_alloc(tp, 0);
+    if (obj == NULL) {
+        return NULL;
+    }
+    int n_fields = plan->n_fields;
+    if (plan->storage_kind == _PY_DATAMODEL_STORAGE_SLOT) {
+        for (int i = 0; i < n_fields; i++) {
+            PyObject *v = field_vals[i];
+            *(PyObject **)((char *)obj + plan->field_offsets[i]) = Py_NewRef(v);
+        }
+    }
+    else {
+        PyDictValues *vals = _PyObject_InlineValues(obj);
+        for (int i = 0; i < n_fields; i++) {
+            PyObject *v = field_vals[i];
+            *(PyObject **)((char *)obj + plan->field_offsets[i]) = Py_NewRef(v);
+            _PyDictValues_AddToInsertionOrder(vals, plan->field_inline_idx[i]);
+        }
+    }
+    return obj;
+}
+
+PyObject *
+_PyEval_TryFastTypeCall(PyTypeObject *tp, PyObject *args, PyObject *kwds)
+{
+    const _PyDataModelPlan *plan = _PyEval_GetOrCompileDataModelPlan(tp);
+    if (plan == NULL || !plan->init_valid) {
+        return NULL;
+    }
+    PyFunctionObject *init_fn = (PyFunctionObject *)plan->init_func;
+    if (init_fn->func_version != plan->init_func_version ||
+        init_fn->func_defaults != plan->defaults_tuple)
+    {
+        return NULL;
+    }
+
+    int n_fields = plan->n_fields;
+    Py_ssize_t nargs = (args != NULL) ? PyTuple_GET_SIZE(args) : 0;
+    if (nargs > n_fields) {
+        return NULL;
+    }
+
+    PyObject *field_vals[_PY_DATAMODEL_MAX_FIELDS];
+    for (int i = 0; i < nargs; i++) {
+        field_vals[i] = PyTuple_GET_ITEM(args, i);
+    }
+    for (int i = (int)nargs; i < n_fields; i++) {
+        field_vals[i] = NULL;
+    }
+
+    if (kwds != NULL && PyDict_CheckExact(kwds) && PyDict_GET_SIZE(kwds) > 0) {
+        Py_ssize_t pos = 0;
+        PyObject *k, *v;
+        while (PyDict_Next(kwds, &pos, &k, &v)) {
+            if (!PyUnicode_CheckExact(k)) {
+                return NULL;
+            }
+            int f_idx = dm_find_field_index(plan, k);
+            if (f_idx < 0 || field_vals[f_idx] != NULL) {
+                return NULL;
+            }
+            field_vals[f_idx] = v;
+        }
+    }
+    else if (kwds != NULL && (!PyDict_CheckExact(kwds) || PyDict_GET_SIZE(kwds) != 0)) {
+        return NULL;
+    }
+
+    PyObject *defs = plan->defaults_tuple;
+    int min_args = plan->min_args;
+    for (int i = 0; i < n_fields; i++) {
+        if (field_vals[i] == NULL) {
+            if (i >= min_args && defs != NULL) {
+                field_vals[i] = PyTuple_GET_ITEM(defs, i - min_args);
+            }
+            else {
+                return NULL;
+            }
+        }
+    }
+
+    return dm_alloc_and_store_fields(tp, plan, field_vals);
+}
+
+PyObject *
+_PyEval_TryFastTypePosCall(PyTypeObject *tp, PyObject *const *args, Py_ssize_t nargs)
+{
+    const _PyDataModelPlan *plan = _PyEval_GetOrCompileDataModelPlan(tp);
+    if (plan == NULL || !plan->init_valid) {
+        return NULL;
+    }
+    PyFunctionObject *init_fn = (PyFunctionObject *)plan->init_func;
+    if (init_fn->func_version != plan->init_func_version ||
+        init_fn->func_defaults != plan->defaults_tuple)
+    {
+        return NULL;
+    }
+    int n_fields = plan->n_fields;
+    int min_args = plan->min_args;
+    if (nargs < min_args || nargs > n_fields) {
+        return NULL;
+    }
+    PyCodeObject *co = (PyCodeObject *)init_fn->func_code;
+    if ((uintptr_t)co->co_extra > 0x1F) {
+        return NULL;
+    }
+    if (nargs == n_fields) {
+        return dm_alloc_and_store_fields(tp, plan, args);
+    }
+    PyObject *field_vals[_PY_DATAMODEL_MAX_FIELDS];
+    for (Py_ssize_t i = 0; i < nargs; i++) {
+        field_vals[i] = args[i];
+    }
+    PyObject *defs = plan->defaults_tuple;
+    for (int i = (int)nargs; i < n_fields; i++) {
+        field_vals[i] = PyTuple_GET_ITEM(defs, i - min_args);
+    }
+    return dm_alloc_and_store_fields(tp, plan, field_vals);
+}
+
+PyObject *
+_PyEval_TryFastTypeKwCall(PyTypeObject *tp, PyObject *const *args, Py_ssize_t total_args, PyObject *kwnames)
+{
+    const _PyDataModelPlan *plan = _PyEval_GetOrCompileDataModelPlan(tp);
+    if (plan == NULL || !plan->init_valid || !PyTuple_CheckExact(kwnames)) {
+        return NULL;
+    }
+    PyFunctionObject *init_fn = (PyFunctionObject *)plan->init_func;
+    if (init_fn->func_version != plan->init_func_version ||
+        init_fn->func_defaults != plan->defaults_tuple)
+    {
+        return NULL;
+    }
+    int n_fields = plan->n_fields;
+    Py_ssize_t nkw = PyTuple_GET_SIZE(kwnames);
+    Py_ssize_t pos_args = total_args - nkw;
+    if (pos_args < 0 || pos_args > n_fields || total_args > n_fields) {
+        return NULL;
+    }
+
+    PyObject *field_vals[_PY_DATAMODEL_MAX_FIELDS];
+    for (int i = 0; i < pos_args; i++) {
+        field_vals[i] = args[i];
+    }
+    for (int i = (int)pos_args; i < n_fields; i++) {
+        field_vals[i] = NULL;
+    }
+    for (Py_ssize_t j = 0; j < nkw; j++) {
+        PyObject *k = PyTuple_GET_ITEM(kwnames, j);
+        int f_idx = dm_find_field_index(plan, k);
+        if (f_idx < 0 || field_vals[f_idx] != NULL) {
+            return NULL;
+        }
+        field_vals[f_idx] = args[pos_args + j];
+    }
+
+    PyObject *defs = plan->defaults_tuple;
+    int min_args = plan->min_args;
+    for (int i = 0; i < n_fields; i++) {
+        if (field_vals[i] == NULL) {
+            if (i >= min_args && defs != NULL) {
+                field_vals[i] = PyTuple_GET_ITEM(defs, i - min_args);
+            }
+            else {
+                return NULL;
+            }
+        }
+    }
+
+    return dm_alloc_and_store_fields(tp, plan, field_vals);
+}
+
+static inline int
+dm_is_atomic_value(PyObject *v)
+{
+    return (v == Py_None ||
+            PyBool_Check(v) ||
+            PyLong_CheckExact(v) ||
+            PyFloat_CheckExact(v) ||
+            PyUnicode_CheckExact(v) ||
+            PyBytes_CheckExact(v) ||
+            PyComplex_CheckExact(v));
+}
+
+enum {
+    _DM_HELPER_NONE = 0,
+    _DM_HELPER_DC_ASDICT = 1,
+    _DM_HELPER_DC_ASTUPLE = 2,
+    _DM_HELPER_DC_REPLACE = 3,
+    _DM_HELPER_ATTRS_ASDICT = 4,
+    _DM_HELPER_ATTRS_ASTUPLE = 5,
+    _DM_HELPER_ATTRS_EVOLVE = 6,
+};
+
+static int
+dm_classify_helper_func(PyObject *callable)
+{
+    if (!PyFunction_Check(callable)) {
+        return _DM_HELPER_NONE;
+    }
+    PyFunctionObject *fn = (PyFunctionObject *)callable;
+    if (fn->vectorcall != _PyFunction_Vectorcall || fn->func_version == 0 ||
+        !PyDict_CheckExact(fn->func_globals))
+    {
+        return _DM_HELPER_NONE;
+    }
+    PyCodeObject *co = (PyCodeObject *)fn->func_code;
+    PyObject *mod_name = PyDict_GetItemWithError(fn->func_globals, &_Py_ID(__name__));
+    if (mod_name == NULL || !PyUnicode_CheckExact(mod_name)) {
+        if (PyErr_Occurred()) {
+            PyErr_Clear();
+        }
+        return _DM_HELPER_NONE;
+    }
+    if (PyUnicode_CompareWithASCIIString(mod_name, "dataclasses") == 0) {
+        if (PyUnicode_CompareWithASCIIString(co->co_name, "asdict") == 0 &&
+            fn->func_kwdefaults != NULL && PyDict_CheckExact(fn->func_kwdefaults) &&
+            PyDict_GetItemString(fn->func_kwdefaults, "dict_factory") == (PyObject *)&PyDict_Type)
+        {
+            PyObject *inner = PyDict_GetItemString(fn->func_globals, "_asdict_inner");
+            PyObject *flds = PyDict_GetItemString(fn->func_globals, "fields");
+            if (inner != NULL && PyFunction_Check(inner) &&
+                flds != NULL && PyFunction_Check(flds))
+            {
+                return _DM_HELPER_DC_ASDICT;
+            }
+        }
+        else if (PyUnicode_CompareWithASCIIString(co->co_name, "astuple") == 0 &&
+                 fn->func_kwdefaults != NULL && PyDict_CheckExact(fn->func_kwdefaults) &&
+                 PyDict_GetItemString(fn->func_kwdefaults, "tuple_factory") == (PyObject *)&PyTuple_Type)
+        {
+            PyObject *inner = PyDict_GetItemString(fn->func_globals, "_astuple_inner");
+            PyObject *flds = PyDict_GetItemString(fn->func_globals, "fields");
+            if (inner != NULL && PyFunction_Check(inner) &&
+                flds != NULL && PyFunction_Check(flds))
+            {
+                return _DM_HELPER_DC_ASTUPLE;
+            }
+        }
+        else if (PyUnicode_CompareWithASCIIString(co->co_name, "replace") == 0) {
+            PyObject *inner = PyDict_GetItemString(fn->func_globals, "_replace");
+            if (inner != NULL && PyFunction_Check(inner)) {
+                return _DM_HELPER_DC_REPLACE;
+            }
+        }
+    }
+    else if (PyUnicode_CompareWithASCIIString(mod_name, "attr._funcs") == 0) {
+        if (PyUnicode_CompareWithASCIIString(co->co_name, "asdict") == 0 &&
+            fn->func_defaults != NULL && PyTuple_CheckExact(fn->func_defaults) &&
+            PyTuple_GET_SIZE(fn->func_defaults) == 5 &&
+            PyTuple_GET_ITEM(fn->func_defaults, 1) == Py_None &&
+            PyTuple_GET_ITEM(fn->func_defaults, 2) == (PyObject *)&PyDict_Type &&
+            PyTuple_GET_ITEM(fn->func_defaults, 4) == Py_None)
+        {
+            return _DM_HELPER_ATTRS_ASDICT;
+        }
+        else if (PyUnicode_CompareWithASCIIString(co->co_name, "astuple") == 0 &&
+                 fn->func_defaults != NULL && PyTuple_CheckExact(fn->func_defaults) &&
+                 PyTuple_GET_SIZE(fn->func_defaults) == 4 &&
+                 PyTuple_GET_ITEM(fn->func_defaults, 1) == Py_None &&
+                 PyTuple_GET_ITEM(fn->func_defaults, 2) == (PyObject *)&PyTuple_Type)
+        {
+            return _DM_HELPER_ATTRS_ASTUPLE;
+        }
+        else if (PyUnicode_CompareWithASCIIString(co->co_name, "evolve") == 0) {
+            return _DM_HELPER_ATTRS_EVOLVE;
+        }
+    }
+    else if (PyUnicode_CompareWithASCIIString(mod_name, "attr._next_gen") == 0) {
+        if (PyUnicode_CompareWithASCIIString(co->co_name, "asdict") == 0 &&
+            fn->func_kwdefaults != NULL && PyDict_CheckExact(fn->func_kwdefaults) &&
+            PyDict_GetItemString(fn->func_kwdefaults, "filter") == Py_None &&
+            PyDict_GetItemString(fn->func_kwdefaults, "value_serializer") == Py_None)
+        {
+            return _DM_HELPER_ATTRS_ASDICT;
+        }
+        else if (PyUnicode_CompareWithASCIIString(co->co_name, "astuple") == 0 &&
+                 fn->func_kwdefaults != NULL && PyDict_CheckExact(fn->func_kwdefaults) &&
+                 PyDict_GetItemString(fn->func_kwdefaults, "filter") == Py_None)
+        {
+            return _DM_HELPER_ATTRS_ASTUPLE;
+        }
+    }
+    else if (PyUnicode_CompareWithASCIIString(mod_name, "attr._make") == 0) {
+        if (PyUnicode_CompareWithASCIIString(co->co_name, "evolve") == 0) {
+            return _DM_HELPER_ATTRS_EVOLVE;
+        }
+    }
+    return _DM_HELPER_NONE;
+}
+
+PyObject *
+_PyEval_TryFastDataModelCall(PyObject *callable, PyObject *arg, int *handled)
+{
+    *handled = 0;
+    int kind = dm_classify_helper_func(callable);
+    if (kind == _DM_HELPER_NONE) {
+        return NULL;
+    }
+    PyTypeObject *tp = Py_TYPE(arg);
+    const _PyDataModelPlan *plan = _PyEval_GetOrCompileDataModelPlan(tp);
+    if (plan == NULL || !dm_check_instance_storage(arg, plan)) {
+        return NULL;
+    }
+    if ((kind == _DM_HELPER_DC_ASDICT || kind == _DM_HELPER_DC_ASTUPLE) && !plan->is_dataclass) {
+        return NULL;
+    }
+    if ((kind == _DM_HELPER_ATTRS_ASDICT || kind == _DM_HELPER_ATTRS_ASTUPLE) && !plan->is_attrs) {
+        return NULL;
+    }
+
+    int n_fields = plan->n_fields;
+    PyObject *vals[_PY_DATAMODEL_MAX_FIELDS];
+    for (int i = 0; i < n_fields; i++) {
+        PyObject *v = *(PyObject **)((char *)arg + plan->field_offsets[i]);
+        if (v == NULL || !dm_is_atomic_value(v)) {
+            return NULL;
+        }
+        vals[i] = v;
+    }
+
+    *handled = 1;
+    if (kind == _DM_HELPER_DC_ASDICT || kind == _DM_HELPER_ATTRS_ASDICT) {
+        return _PyDict_FromItems(plan->field_names, 1, vals, 1, n_fields);
+    }
+    else {
+        return PyTuple_FromArray(vals, n_fields);
+    }
+}
+
+PyObject *
+_PyEval_TryFastDataModelKwCall(PyObject *callable, PyObject *const *args, Py_ssize_t total_args,
+                               PyObject *kwnames, int *handled)
+{
+    *handled = 0;
+    if (!PyTuple_CheckExact(kwnames)) {
+        return NULL;
+    }
+    Py_ssize_t nkw = PyTuple_GET_SIZE(kwnames);
+    Py_ssize_t pos_args = total_args - nkw;
+    if (pos_args != 1) {
+        return NULL;
+    }
+    int kind = dm_classify_helper_func(callable);
+    if (kind != _DM_HELPER_DC_REPLACE && kind != _DM_HELPER_ATTRS_EVOLVE) {
+        return NULL;
+    }
+    PyObject *inst = args[0];
+    PyTypeObject *tp = Py_TYPE(inst);
+    const _PyDataModelPlan *plan = _PyEval_GetOrCompileDataModelPlan(tp);
+    if (plan == NULL || !plan->init_valid || !dm_check_instance_storage(inst, plan)) {
+        return NULL;
+    }
+    if (kind == _DM_HELPER_DC_REPLACE && !plan->is_dataclass) {
+        return NULL;
+    }
+    if (kind == _DM_HELPER_ATTRS_EVOLVE && !plan->is_attrs) {
+        return NULL;
+    }
+    PyFunctionObject *init_fn = (PyFunctionObject *)plan->init_func;
+    if (init_fn->func_version != plan->init_func_version) {
+        return NULL;
+    }
+
+    int n_fields = plan->n_fields;
+    PyObject *field_vals[_PY_DATAMODEL_MAX_FIELDS];
+    for (int i = 0; i < n_fields; i++) {
+        PyObject *v = *(PyObject **)((char *)inst + plan->field_offsets[i]);
+        if (v == NULL) {
+            return NULL;
+        }
+        field_vals[i] = v;
+    }
+    for (Py_ssize_t j = 0; j < nkw; j++) {
+        PyObject *k = PyTuple_GET_ITEM(kwnames, j);
+        int f_idx = dm_find_field_index(plan, k);
+        if (f_idx < 0) {
+            return NULL;
+        }
+        field_vals[f_idx] = args[1 + j];
+    }
+
+    *handled = 1;
+    return dm_alloc_and_store_fields(tp, plan, field_vals);
+}
+
+int
+_PyEval_TryFastObjectSetAttr(PyObject *callable, PyObject *self, PyObject *name, PyObject *value)
+{
+    if (!_Py_datamodel_opt_enabled || name == NULL || value == NULL || !PyUnicode_CheckExact(name)) {
+        return 0;
+    }
+    if (self == NULL) {
+        /* 2-arg call to bound _PyMethodWrapper_Type: _setattr(name, value) */
+        if (!Py_IS_TYPE(callable, &_PyMethodWrapper_Type)) {
+            return 0;
+        }
+        _PyMethodWrapperObjectLocal *wp = (_PyMethodWrapperObjectLocal *)callable;
+        if (wp->descr == NULL || wp->descr->d_wrapped != (void *)PyObject_GenericSetAttr) {
+            return 0;
+        }
+        self = wp->self;
+    }
+    else {
+        /* 3-arg call to unbound PyWrapperDescr_Type: object.__setattr__(self, name, value) */
+        if (!Py_IS_TYPE(callable, &PyWrapperDescr_Type)) {
+            return 0;
+        }
+        PyWrapperDescrObject *wd = (PyWrapperDescrObject *)callable;
+        if (wd->d_wrapped != (void *)PyObject_GenericSetAttr) {
+            return 0;
+        }
+    }
+
+    PyTypeObject *tp = Py_TYPE(self);
+    const _PyDataModelPlan *plan = _PyEval_GetOrCompileDataModelPlan(tp);
+    if (plan == NULL) {
+        return 0;
+    }
+    int f_idx = dm_find_field_index(plan, name);
+    if (f_idx < 0) {
+        return 0;
+    }
+    if (plan->storage_kind == _PY_DATAMODEL_STORAGE_SLOT) {
+        PyObject **slot = (PyObject **)((char *)self + plan->field_offsets[f_idx]);
+        PyObject *old = *slot;
+        *slot = Py_NewRef(value);
+        Py_XDECREF(old);
+        return 1;
+    }
+    else if (plan->storage_kind == _PY_DATAMODEL_STORAGE_INLINE) {
+        if (_PyObject_GetManagedDict(self) != NULL) {
+            return 0;
+        }
+        PyDictValues *vals = _PyObject_InlineValues(self);
+        if (!FT_ATOMIC_LOAD_UINT8(vals->valid)) {
+            return 0;
+        }
+        PyObject **slot = (PyObject **)((char *)self + plan->field_offsets[f_idx]);
+        PyObject *old = *slot;
+        *slot = Py_NewRef(value);
+        if (old == NULL) {
+            _PyDictValues_AddToInsertionOrder(vals, plan->field_inline_idx[f_idx]);
+        }
+        else {
+            Py_DECREF(old);
+        }
+        return 1;
+    }
+    return 0;
+}

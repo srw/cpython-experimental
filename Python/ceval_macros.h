@@ -3190,6 +3190,37 @@ _PyEval_IsArgsAliased(PyObject *loc_o, _PyStackRef *args, int oparg)
     return 0;
 }
 
+static inline Py_ALWAYS_INLINE const _PyDataModelPlan *
+_PyEval_CanFastDataModelInit(PyTypeObject *tp, PyFunctionObject *init_func,
+                             _PyStackRef *args, int oparg)
+{
+    if (!_Py_datamodel_opt_enabled) {
+        return NULL;
+    }
+    const _PyDataModelPlan *plan = _PyEval_GetOrCompileDataModelPlan(tp);
+    if (plan == NULL || !plan->init_valid ||
+        (PyObject *)init_func != plan->init_func ||
+        init_func->func_version != plan->init_func_version ||
+        init_func->func_defaults != plan->defaults_tuple ||
+        oparg < plan->min_args || oparg > plan->n_fields)
+    {
+        return NULL;
+    }
+    PyCodeObject *co = (PyCodeObject *)init_func->func_code;
+    uint32_t sig = _PyCode_GetStrictSig(co);
+    uint32_t param_tags = (sig > 0x1F) ? (sig >> 8) : 0;
+    if (param_tags != 0) {
+        for (int k = 0; k < oparg; k++) {
+            uint32_t ptag = param_tags & 0x7;
+            if (ptag != 0 && _PyEval_StrictTagCheck(args[k], ptag)) {
+                return NULL;
+            }
+            param_tags >>= 3;
+        }
+    }
+    return plan;
+}
+
 static inline Py_ALWAYS_INLINE PyObject *
 _PyEval_AllocOrReuseStruct(_PyInterpreterFrame *frame, _Py_CODEUNIT *next_instr,
                            PyTypeObject *tp, PyFunctionObject *init_func,
@@ -3208,11 +3239,22 @@ _PyEval_AllocOrReuseStruct(_PyInterpreterFrame *frame, _Py_CODEUNIT *next_instr,
                         _PyObject_IsUniquelyReferenced(loc_o) &&
                         (tp->tp_weaklistoffset == 0 ||
                          *((PyObject **)((char *)loc_o + tp->tp_weaklistoffset)) == NULL) &&
-                        _PyEval_CanFastStructInit(tp, init_func, args, oparg) &&
                         !_PyEval_IsArgsAliased(loc_o, args, oparg))
                     {
-                        frame->localsplus[target_v] = PyStackRef_None;
-                        return PyStackRef_AsPyObjectSteal(loc_ref);
+                        if (_PyEval_CanFastStructInit(tp, init_func, args, oparg)) {
+                            frame->localsplus[target_v] = PyStackRef_None;
+                            return PyStackRef_AsPyObjectSteal(loc_ref);
+                        }
+                        const _PyDataModelPlan *dm_plan = _PyEval_CanFastDataModelInit(tp, init_func, args, oparg);
+                        if (dm_plan != NULL &&
+                            (dm_plan->storage_kind == _PY_DATAMODEL_STORAGE_SLOT ||
+                             (_PyObject_GetManagedDict(loc_o) == NULL &&
+                              FT_ATOMIC_LOAD_UINT8(_PyObject_InlineValues(loc_o)->valid) &&
+                              _PyObject_InlineValues(loc_o)->size == dm_plan->n_fields)))
+                        {
+                            frame->localsplus[target_v] = PyStackRef_None;
+                            return PyStackRef_AsPyObjectSteal(loc_ref);
+                        }
                     }
                 }
             }
@@ -3349,14 +3391,69 @@ static inline Py_ALWAYS_INLINE int
 _PyEval_TryFastStructInit(_PyStackRef init, _PyStackRef self,
                           _PyStackRef *args, int oparg, int is_tracing)
 {
-    if (is_tracing) {
-        return 0;
-    }
     PyObject *self_o = PyStackRef_AsPyObjectBorrow(self);
     PyTypeObject *tp = Py_TYPE(self_o);
     PyFunctionObject *init_func = (PyFunctionObject *)PyStackRef_AsPyObjectBorrow(init);
-    if (!_PyEval_CanFastStructInit(tp, init_func, args, oparg)) {
-        return 0;
+    if (is_tracing || !_PyEval_CanFastStructInit(tp, init_func, args, oparg)) {
+        const _PyDataModelPlan *plan = _PyEval_CanFastDataModelInit(tp, init_func, args, oparg);
+        if (plan == NULL || (is_tracing && !plan->is_dataclass && !plan->is_attrs)) {
+            return 0;
+        }
+        PyDictValues *vals = NULL;
+        if (plan->storage_kind == _PY_DATAMODEL_STORAGE_INLINE) {
+            if (_PyObject_GetManagedDict(self_o) != NULL) {
+                return 0;
+            }
+            vals = _PyObject_InlineValues(self_o);
+            if (!FT_ATOMIC_LOAD_UINT8(vals->valid)) {
+                return 0;
+            }
+        }
+        int n_fields = plan->n_fields;
+        for (int k = 0; k < oparg; k++) {
+            char *addr = (char *)self_o + plan->field_offsets[k];
+            PyObject *old_value = *(PyObject **)addr;
+            PyObject *val_o = PyStackRef_AsPyObjectBorrow(args[k]);
+            if (old_value == val_o) {
+                PyStackRef_CLOSE(args[k]);
+            }
+            else {
+                *(PyObject **)addr = PyStackRef_AsPyObjectSteal(args[k]);
+                if (old_value == NULL) {
+                    if (vals != NULL) {
+                        _PyDictValues_AddToInsertionOrder(vals, plan->field_inline_idx[k]);
+                    }
+                }
+                else {
+                    Py_DECREF(old_value);
+                }
+            }
+            STAT_INC(STORE_ATTR, hit);
+        }
+        if (oparg < n_fields) {
+            PyObject *defs = plan->defaults_tuple;
+            int min_args = plan->min_args;
+            for (int k = oparg; k < n_fields; k++) {
+                char *addr = (char *)self_o + plan->field_offsets[k];
+                PyObject *old_value = *(PyObject **)addr;
+                PyObject *def_val = PyTuple_GET_ITEM(defs, k - min_args);
+                if (old_value != def_val) {
+                    *(PyObject **)addr = Py_NewRef(def_val);
+                    if (old_value == NULL) {
+                        if (vals != NULL) {
+                            _PyDictValues_AddToInsertionOrder(vals, plan->field_inline_idx[k]);
+                        }
+                    }
+                    else {
+                        Py_DECREF(old_value);
+                    }
+                }
+                STAT_INC(STORE_ATTR, hit);
+            }
+        }
+        PyStackRef_CLOSE(init);
+        args[-2] = self;
+        return 1;
     }
     _Py_CODEUNIT *ic = _PyCode_CODE((PyCodeObject *)init_func->func_code);
     for (int k = 0; k < oparg; k++) {

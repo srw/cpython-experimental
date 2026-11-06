@@ -354,13 +354,62 @@ typedef struct {
     uint32_t prop_view_getitem_version;
 } _PyGetItemInlinePlan;
 
+#define _PY_DATAMODEL_MAX_FIELDS 12
+#define _PY_DATAMODEL_STORAGE_NONE   0
+#define _PY_DATAMODEL_STORAGE_SLOT   1
+#define _PY_DATAMODEL_STORAGE_INLINE 2
+
+typedef struct {
+    uint32_t tp_version_tag;
+    uint32_t init_func_version;
+    uint32_t eq_func_version;
+    uint32_t ne_func_version;
+    uint32_t lt_func_version;
+    uint32_t le_func_version;
+    uint32_t gt_func_version;
+    uint32_t ge_func_version;
+    uint32_t hash_func_version;
+    PyObject *init_func;          /* borrowed ref, guarded by tp_version_tag + init_func_version */
+    PyObject *defaults_tuple;     /* borrowed ref to init_func->func_defaults when compiled */
+    PyObject *hash_salt;          /* borrowed ref to attrs salt int in __hash__, or NULL */
+    void *cached_keys;            /* borrowed PyDictKeysObject* when STORAGE_INLINE */
+    uint8_t n_fields;             /* total init/field count (<= 12) */
+    uint8_t min_args;             /* minimum positional args (n_fields - ndefaults) */
+    uint8_t storage_kind;         /* _PY_DATAMODEL_STORAGE_SLOT or _PY_DATAMODEL_STORAGE_INLINE */
+    uint8_t init_valid : 1;
+    uint8_t eq_valid : 1;
+    uint8_t eq_self_is_other : 1;
+    uint8_t order_valid : 1;
+    uint8_t hash_valid : 1;
+    uint8_t is_frozen : 1;
+    uint8_t is_dataclass : 1;
+    uint8_t is_attrs : 1;
+    uint8_t n_cmp_fields;         /* number of fields compared in __eq__/__lt__ */
+    uint8_t n_hash_fields;        /* number of fields hashed in __hash__ */
+    uint16_t field_offsets[_PY_DATAMODEL_MAX_FIELDS]; /* byte offset from (char *)obj */
+    uint8_t field_inline_idx[_PY_DATAMODEL_MAX_FIELDS]; /* inline values index when STORAGE_INLINE */
+    uint8_t cmp_indices[_PY_DATAMODEL_MAX_FIELDS];    /* indices into field_offsets[] for __eq__/__lt__ */
+    uint8_t hash_indices[_PY_DATAMODEL_MAX_FIELDS];   /* indices into field_offsets[] for __hash__ */
+    PyObject *field_names[_PY_DATAMODEL_MAX_FIELDS];  /* borrowed interned field name strings */
+} _PyDataModelPlan;
+
 PyAPI_DATA(int) _Py_graph_opt_enabled;
 PyAPI_DATA(int) _Py_sym_opt_enabled;
+PyAPI_DATA(int) _Py_datamodel_opt_enabled;
 PyAPI_FUNC(PyObject *) _PyType_TryFastInlineIterDict(PyObject *self);
 PyAPI_FUNC(int) _PyEval_TryBulkGraphDictFromGen(PyObject *dict, PyObject *gen_o);
 PyAPI_FUNC(int) _PyEval_FastRationalOpBig(PyObject *left_o, PyObject *right_o,
                                           uint8_t rhs_mode, uint8_t std_kind,
                                           PyObject **out_num, PyObject **out_den);
+PyAPI_FUNC(const _PyDataModelPlan *) _PyEval_GetOrCompileDataModelPlan(PyTypeObject *tp);
+PyAPI_FUNC(PyObject *) _PyEval_TryFastDataModelRichCompare(PyObject *left, PyObject *right, int op);
+PyAPI_FUNC(int) _PyEval_TryFastDataModelHash(PyObject *self, Py_hash_t *out_hash);
+PyAPI_FUNC(PyObject *) _PyEval_TryFastTypeCall(PyTypeObject *tp, PyObject *args, PyObject *kwds);
+PyAPI_FUNC(PyObject *) _PyEval_TryFastTypePosCall(PyTypeObject *tp, PyObject *const *args, Py_ssize_t nargs);
+PyAPI_FUNC(PyObject *) _PyEval_TryFastTypeKwCall(PyTypeObject *tp, PyObject *const *args, Py_ssize_t total_args, PyObject *kwnames);
+PyAPI_FUNC(PyObject *) _PyEval_TryFastDataModelCall(PyObject *callable, PyObject *arg, int *handled);
+PyAPI_FUNC(PyObject *) _PyEval_TryFastDataModelKwCall(PyObject *callable, PyObject *const *args, Py_ssize_t total_args, PyObject *kwnames, int *handled);
+PyAPI_FUNC(int) _PyEval_TryFastObjectSetAttr(PyObject *callable, PyObject *self, PyObject *name, PyObject *value);
 
 struct _specialization_cache {
     // In order to avoid bloating the bytecode with lots of inline caches, the
@@ -388,6 +437,7 @@ struct _specialization_cache {
     PyObject *iter_func;
     uint32_t iter_func_version;
     uint32_t iter_type_version;
+    _PyDataModelPlan dm_plan;
 };
 
 /* The *real* layout of a type object when allocated on the heap */
