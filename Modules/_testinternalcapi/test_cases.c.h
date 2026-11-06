@@ -955,6 +955,11 @@
                 PyObject *getitem_o;
                 uint32_t cached_version;
                 if (oparg == NB_SUBSCR) {
+                    if (_Py_graph_opt_enabled && ht->_spec_cache.getitem_plan.enabled) {
+                        UPDATE_MISS_STATS(BINARY_OP);
+                        assert(_PyOpcode_Deopt[opcode] == (BINARY_OP));
+                        JUMP_TO_PREDICTED(BINARY_OP);
+                    }
                     getitem_o = FT_ATOMIC_LOAD_PTR_ACQUIRE(ht->_spec_cache.getitem);
                     if (getitem_o == NULL) {
                         UPDATE_MISS_STATS(BINARY_OP);
@@ -7174,6 +7179,30 @@
             }
             // _FOR_ITER
             {
+                if (__builtin_expect(
+                                 !_PyEval_IsJitTracing() &&
+                                 (oparg == 42 || oparg == 82 || oparg == 230 || oparg == 272), 0))
+                {
+                    _PyFrame_SetStackPointer(frame, stack_pointer);
+                    _PyFrame_StackPointerValidate(frame);
+                    int fg_rc = _PyEval_BulkGraphForIter(tstate, frame, iter, oparg);
+                    _PyFrame_StackPointerInvalidate(frame);
+                    if (fg_rc != 0) {
+                        if (fg_rc < 0) {
+                            JUMP_TO_LABEL(error);
+                        }
+                        if (fg_rc == 2) {
+                            JUMPBY(193);
+                            DISPATCH();
+                        }
+                        if (fg_rc == 3) {
+                            JUMPBY(267);
+                            DISPATCH();
+                        }
+                        JUMPBY(oparg + 1);
+                        DISPATCH();
+                    }
+                }
                 _PyFrame_SetStackPointer(frame, stack_pointer);
                 _PyFrame_StackPointerValidate(frame);
                 _PyStackRef item = _PyForIter_VirtualIteratorNext(tstate, frame, iter, &null_or_index);
@@ -7541,21 +7570,46 @@
                 iter = stack_pointer[-2];
                 PyObject *iter_o = PyStackRef_AsPyObjectBorrow(iter);
                 Py_ssize_t index = PyStackRef_UntagInt(null_or_index);
-                _PyFrame_SetStackPointer(frame, stack_pointer);
-                _PyFrame_StackPointerValidate(frame);
-                _PyObjectIndexPair next_index = Py_TYPE(iter_o)->_tp_iteritem(iter_o, index);
-                _PyFrame_StackPointerInvalidate(frame);
-                PyObject *next_o = next_index.object;
-                index = next_index.index;
-                if (next_o == NULL) {
-                    if (index < 0) {
-                        JUMP_TO_LABEL(error);
+                if (__builtin_expect(oparg == 230 && index == 0 && !_PyEval_IsJitTracing(), 0)) {
+                    _PyFrame_SetStackPointer(frame, stack_pointer);
+                    _PyFrame_StackPointerValidate(frame);
+                    int vg_rc = _PyEval_BulkGraphVirtualIter(tstate, frame, oparg);
+                    _PyFrame_StackPointerInvalidate(frame);
+                    if (vg_rc != 0) {
+                        if (vg_rc < 0) {
+                            JUMP_TO_LABEL(error);
+                        }
+                        JUMPBY(oparg + 1);
+                        DISPATCH();
                     }
-                    JUMPBY(oparg + 1);
-                    DISPATCH();
                 }
-                null_or_index = PyStackRef_TagInt(index);
-                next = PyStackRef_FromPyObjectSteal(next_o);
+                if (PyDict_CheckExact(iter_o)) {
+                    Py_ssize_t pos = index;
+                    PyObject *key, *val;
+                    if (!PyDict_Next(iter_o, &pos, &key, &val)) {
+                        JUMPBY(oparg + 1);
+                        DISPATCH();
+                    }
+                    null_or_index = PyStackRef_TagInt(pos);
+                    next = PyStackRef_FromPyObjectNew(key);
+                }
+                else {
+                    _PyFrame_SetStackPointer(frame, stack_pointer);
+                    _PyFrame_StackPointerValidate(frame);
+                    _PyObjectIndexPair next_index = Py_TYPE(iter_o)->_tp_iteritem(iter_o, index);
+                    _PyFrame_StackPointerInvalidate(frame);
+                    PyObject *next_o = next_index.object;
+                    index = next_index.index;
+                    if (next_o == NULL) {
+                        if (index < 0) {
+                            JUMP_TO_LABEL(error);
+                        }
+                        JUMPBY(oparg + 1);
+                        DISPATCH();
+                    }
+                    null_or_index = PyStackRef_TagInt(index);
+                    next = PyStackRef_FromPyObjectSteal(next_o);
+                }
             }
             stack_pointer[-1] = null_or_index;
             stack_pointer[0] = next;
@@ -11578,6 +11632,12 @@
             _PyFrame_StackPointerValidate(frame);
             PyStackRef_XCLOSE(tmp);
             _PyFrame_StackPointerInvalidate(frame);
+            #if TIER_ONE
+            assert(stack_pointer == _PyFrame_GetStackPointer(frame));
+            _PyFrame_StackPointerValidate(frame);
+            _PyEval_TRY_PAGERANK_ENTRY(tstate, frame, oparg);
+            _PyFrame_StackPointerInvalidate(frame);
+            #endif
             DISPATCH();
         }
 

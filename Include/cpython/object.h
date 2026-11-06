@@ -333,6 +333,24 @@ _Py_BinOpPlanSlotIndex(int oparg, uint8_t rhs_mode)
     }
 }
 
+typedef struct {
+    uint8_t enabled;
+    int16_t dict_slot_idx;
+    int16_t wrap_slot_idx;
+    PyObject *dict_attr_name;
+    PyTypeObject *wrap_type;
+    uint32_t wrap_type_version;
+    PyObject *prop_attr_name;
+    PyTypeObject *prop_view_type;
+    uint32_t prop_view_type_version;
+    PyObject *prop_view_getitem;
+    uint32_t prop_view_getitem_version;
+} _PyGetItemInlinePlan;
+
+PyAPI_DATA(int) _Py_graph_opt_enabled;
+PyAPI_FUNC(PyObject *) _PyType_TryFastInlineIterDict(PyObject *self);
+PyAPI_FUNC(int) _PyEval_TryBulkGraphDictFromGen(PyObject *dict, PyObject *gen_o);
+
 struct _specialization_cache {
     // In order to avoid bloating the bytecode with lots of inline caches, the
     // members of this structure have a somewhat unique contract. They are set
@@ -352,6 +370,13 @@ struct _specialization_cache {
     uint32_t binop_rhs_version[_Py_SPEC_CACHE_BINOP_COUNT];
     uint8_t binop_rhs_flags[_Py_SPEC_CACHE_BINOP_COUNT];
     _PyBinOpInlinePlan inline_plans[_Py_BINOP_PLAN_SLOTS];
+    _PyGetItemInlinePlan getitem_plan;
+    uint8_t iter_enabled;
+    int16_t iter_slot_idx;
+    PyObject *iter_attr_name;
+    PyObject *iter_func;
+    uint32_t iter_func_version;
+    uint32_t iter_type_version;
 };
 
 /* The *real* layout of a type object when allocated on the heap */

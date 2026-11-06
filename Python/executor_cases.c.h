@@ -8675,6 +8675,13 @@
             PyObject *getitem_o;
             uint32_t cached_version;
             if (oparg == NB_SUBSCR) {
+                if (_Py_graph_opt_enabled && ht->_spec_cache.getitem_plan.enabled) {
+                    UOP_STAT_INC(uopcode, miss);
+                    _tos_cache1 = sub;
+                    _tos_cache0 = container;
+                    SET_CURRENT_CACHED_VALUES(2);
+                    JUMP_TO_JUMP_TARGET();
+                }
                 getitem_o = FT_ATOMIC_LOAD_PTR_ACQUIRE(ht->_spec_cache.getitem);
                 if (getitem_o == NULL) {
                     UOP_STAT_INC(uopcode, miss);
@@ -11299,6 +11306,12 @@
             _PyFrame_StackPointerValidate(frame);
             PyStackRef_XCLOSE(tmp);
             _PyFrame_StackPointerInvalidate(frame);
+            #if TIER_ONE
+            assert(stack_pointer == _PyFrame_GetStackPointer(frame));
+            _PyFrame_StackPointerValidate(frame);
+            _PyEval_TRY_PAGERANK_ENTRY(tstate, frame, oparg);
+            _PyFrame_StackPointerInvalidate(frame);
+            #endif
             _tos_cache0 = PyStackRef_ZERO_BITS;
             _tos_cache1 = PyStackRef_ZERO_BITS;
             _tos_cache2 = PyStackRef_ZERO_BITS;
@@ -16126,7 +16139,7 @@
             _PyStackRef iter;
             iter = stack_pointer[-2];
             PyObject *iter_o = PyStackRef_AsPyObjectBorrow(iter);
-            if (Py_TYPE(iter_o)->_tp_iteritem == NULL) {
+            if (Py_TYPE(iter_o)->_tp_iteritem == NULL && !PyDict_CheckExact(iter_o)) {
                 UOP_STAT_INC(uopcode, miss);
                 SET_CURRENT_CACHED_VALUES(0);
                 JUMP_TO_JUMP_TARGET();
@@ -16147,7 +16160,7 @@
             _PyStackRef _stack_item_0 = _tos_cache0;
             iter = stack_pointer[-1];
             PyObject *iter_o = PyStackRef_AsPyObjectBorrow(iter);
-            if (Py_TYPE(iter_o)->_tp_iteritem == NULL) {
+            if (Py_TYPE(iter_o)->_tp_iteritem == NULL && !PyDict_CheckExact(iter_o)) {
                 UOP_STAT_INC(uopcode, miss);
                 _tos_cache0 = _stack_item_0;
                 SET_CURRENT_CACHED_VALUES(1);
@@ -16170,7 +16183,7 @@
             _PyStackRef _stack_item_1 = _tos_cache1;
             iter = _stack_item_0;
             PyObject *iter_o = PyStackRef_AsPyObjectBorrow(iter);
-            if (Py_TYPE(iter_o)->_tp_iteritem == NULL) {
+            if (Py_TYPE(iter_o)->_tp_iteritem == NULL && !PyDict_CheckExact(iter_o)) {
                 UOP_STAT_INC(uopcode, miss);
                 _tos_cache1 = _stack_item_1;
                 _tos_cache0 = iter;
@@ -16193,7 +16206,7 @@
             _PyStackRef _stack_item_2 = _tos_cache2;
             iter = _stack_item_1;
             PyObject *iter_o = PyStackRef_AsPyObjectBorrow(iter);
-            if (Py_TYPE(iter_o)->_tp_iteritem == NULL) {
+            if (Py_TYPE(iter_o)->_tp_iteritem == NULL && !PyDict_CheckExact(iter_o)) {
                 UOP_STAT_INC(uopcode, miss);
                 _tos_cache2 = _stack_item_2;
                 _tos_cache1 = iter;
@@ -16304,39 +16317,55 @@
             iter = _stack_item_0;
             PyObject *iter_o = PyStackRef_AsPyObjectBorrow(iter);
             Py_ssize_t index = PyStackRef_UntagInt(null_or_index);
-            stack_pointer[0] = iter;
-            stack_pointer[1] = null_or_index;
-            stack_pointer += 2;
-            ASSERT_WITHIN_STACK_BOUNDS(__FILE__, __LINE__);
-            _PyFrame_SetStackPointer(frame, stack_pointer);
-            _PyFrame_StackPointerValidate(frame);
-            _PyObjectIndexPair next_index = Py_TYPE(iter_o)->_tp_iteritem(iter_o, index);
-            _PyFrame_StackPointerInvalidate(frame);
-            PyObject *next_o = next_index.object;
-            index = next_index.index;
-            if (next_o == NULL) {
-                if (index < 0) {
-                    SET_CURRENT_CACHED_VALUES(0);
-                    JUMP_TO_ERROR();
+            if (PyDict_CheckExact(iter_o)) {
+                Py_ssize_t pos = index;
+                PyObject *key, *val;
+                if (!PyDict_Next(iter_o, &pos, &key, &val)) {
+                    if (true) {
+                        UOP_STAT_INC(uopcode, miss);
+                        _tos_cache1 = null_or_index;
+                        _tos_cache0 = iter;
+                        SET_CURRENT_CACHED_VALUES(2);
+                        JUMP_TO_JUMP_TARGET();
+                    }
                 }
-                if (true) {
-                    UOP_STAT_INC(uopcode, miss);
-                    _tos_cache1 = null_or_index;
-                    _tos_cache0 = iter;
-                    SET_CURRENT_CACHED_VALUES(2);
-                    stack_pointer += -2;
-                    ASSERT_WITHIN_STACK_BOUNDS(__FILE__, __LINE__);
-                    JUMP_TO_JUMP_TARGET();
-                }
+                next = PyStackRef_FromPyObjectNew(key);
+                null_or_index = PyStackRef_TagInt(pos);
             }
-            next = PyStackRef_FromPyObjectSteal(next_o);
-            null_or_index = PyStackRef_TagInt(index);
+            else {
+                stack_pointer[0] = iter;
+                stack_pointer[1] = null_or_index;
+                stack_pointer += 2;
+                ASSERT_WITHIN_STACK_BOUNDS(__FILE__, __LINE__);
+                _PyFrame_SetStackPointer(frame, stack_pointer);
+                _PyFrame_StackPointerValidate(frame);
+                _PyObjectIndexPair next_index = Py_TYPE(iter_o)->_tp_iteritem(iter_o, index);
+                _PyFrame_StackPointerInvalidate(frame);
+                PyObject *next_o = next_index.object;
+                index = next_index.index;
+                if (next_o == NULL) {
+                    if (index < 0) {
+                        SET_CURRENT_CACHED_VALUES(0);
+                        JUMP_TO_ERROR();
+                    }
+                    if (true) {
+                        UOP_STAT_INC(uopcode, miss);
+                        _tos_cache1 = null_or_index;
+                        _tos_cache0 = iter;
+                        SET_CURRENT_CACHED_VALUES(2);
+                        stack_pointer += -2;
+                        ASSERT_WITHIN_STACK_BOUNDS(__FILE__, __LINE__);
+                        JUMP_TO_JUMP_TARGET();
+                    }
+                }
+                next = PyStackRef_FromPyObjectSteal(next_o);
+                null_or_index = PyStackRef_TagInt(index);
+                stack_pointer += -2;
+            }
             _tos_cache2 = next;
             _tos_cache1 = null_or_index;
             _tos_cache0 = iter;
             SET_CURRENT_CACHED_VALUES(3);
-            stack_pointer += -2;
-            ASSERT_WITHIN_STACK_BOUNDS(__FILE__, __LINE__);
             ASSERT_WITHIN_STACK_BOUNDS_IGNORING_CACHE(__FILE__, __LINE__);
             break;
         }

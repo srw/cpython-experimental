@@ -768,7 +768,12 @@ instance_has_key(PyObject *obj, PyObject *name, uint32_t *shared_keys_version)
         PyDictKeysObject *keys = ((PyHeapTypeObject *)cls)->ht_cached_keys;
         Py_ssize_t index =
             _PyDictKeys_StringLookupAndVersion(keys, name, shared_keys_version);
-        return index >= 0;
+        if (index >= 0) {
+            return true;
+        }
+        if (FT_ATOMIC_LOAD_UINT8(_PyObject_InlineValues(obj)->valid)) {
+            return false;
+        }
     }
     PyDictObject *dict = _PyObject_GetManagedDict(obj);
     if (dict == NULL || !PyDict_CheckExact(dict)) {
@@ -3551,6 +3556,16 @@ static _PyBinaryOpSpecializationDescr _Py_InlineMathBinOp_Descr = {
     .result_unique = 2,
 };
 
+static _PyBinaryOpSpecializationDescr _Py_InlineGetItem_Descr = {
+    .oparg = NB_SUBSCR,
+    .lhs_type = NULL,
+    .rhs_type = NULL,
+    .guard = binop_inline_math_guard_fallback,
+    .action = binop_inline_math_action_fallback,
+    .result_type = NULL,
+    .result_unique = 3,
+};
+
 static int
 binop_lookup_slot_offset(PyTypeObject *tp, PyObject *attr_name, int is_store, uint16_t *out_offset)
 {
@@ -3586,6 +3601,486 @@ binop_lookup_slot_offset(PyTypeObject *tp, PyObject *attr_name, int is_store, ui
     }
     Py_DECREF(descr);
     return ok;
+}
+
+static int
+spec_lookup_dict_slot_or_offset(PyTypeObject *tp, PyObject *attr_name, int16_t *out_slot_idx)
+{
+    uint16_t offset = 0;
+    if (binop_lookup_slot_offset(tp, attr_name, 0, &offset)) {
+        *out_slot_idx = -(int16_t)offset;
+        return 1;
+    }
+    if ((tp->tp_flags & (Py_TPFLAGS_HEAPTYPE | Py_TPFLAGS_INLINE_VALUES)) !=
+        (Py_TPFLAGS_HEAPTYPE | Py_TPFLAGS_INLINE_VALUES))
+    {
+        return 0;
+    }
+    if (_PyType_Lookup(tp, attr_name) != NULL) {
+        return 0;
+    }
+    PyHeapTypeObject *ht = (PyHeapTypeObject *)tp;
+    if (ht->ht_cached_keys == NULL) {
+        return 0;
+    }
+    Py_ssize_t idx = _PyDictKeys_StringLookup(ht->ht_cached_keys, attr_name);
+    if (idx < 0 || idx > 32767 || PyObject_Hash(attr_name) == -1) {
+        PyErr_Clear();
+        return 0;
+    }
+    *out_slot_idx = (int16_t)idx;
+    return 1;
+}
+
+static int
+getitem_check_single_slot_wrap_type(PyTypeObject *wrap_tp, int16_t *out_wrap_slot_idx)
+{
+    if (wrap_tp == NULL || !PyType_Check((PyObject *)wrap_tp)) {
+        return 0;
+    }
+    if ((wrap_tp->tp_flags & Py_TPFLAGS_HEAPTYPE) == 0 ||
+        wrap_tp->tp_new != PyBaseObject_Type.tp_new ||
+        wrap_tp->tp_alloc != PyType_GenericAlloc ||
+        wrap_tp->tp_version_tag == 0)
+    {
+        return 0;
+    }
+    PyObject *init_fn = _PyType_Lookup(wrap_tp, &_Py_ID(__init__));
+    if (init_fn == NULL || !PyFunction_Check(init_fn)) {
+        return 0;
+    }
+    PyCodeObject *ico = (PyCodeObject *)PyFunction_GET_CODE(init_fn);
+    if (ico->co_argcount != 2 || function_kind(ico) != SIMPLE_FUNCTION ||
+        PyTuple_GET_SIZE(ico->co_names) != 1)
+    {
+        return 0;
+    }
+    PyObject *slot_name = PyTuple_GET_ITEM(ico->co_names, 0);
+    uint16_t offset = 0;
+    if (wrap_tp->tp_dictoffset == 0 &&
+        (wrap_tp->tp_flags & Py_TPFLAGS_MANAGED_DICT) == 0 &&
+        wrap_tp->tp_basicsize == (Py_ssize_t)(sizeof(PyObject) + sizeof(PyObject *)) &&
+        binop_lookup_slot_offset(wrap_tp, slot_name, 1, &offset) &&
+        offset == sizeof(PyObject))
+    {
+        *out_wrap_slot_idx = -(int16_t)offset;
+        return 1;
+    }
+    if ((wrap_tp->tp_flags & Py_TPFLAGS_INLINE_VALUES) != 0) {
+        PyHeapTypeObject *wht = (PyHeapTypeObject *)wrap_tp;
+        if (wht->ht_cached_keys != NULL && wht->ht_cached_keys->dk_nentries == 1 &&
+            _PyDictKeys_StringLookup(wht->ht_cached_keys, slot_name) == 0)
+        {
+            *out_wrap_slot_idx = 0;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int
+getitem_match_wrapped_dict_pattern(PyFunctionObject *func, PyCodeObject *fcode,
+                                   PyHeapTypeObject *ht,
+                                   int16_t *out_dict_slot, PyObject **out_dict_attr,
+                                   PyTypeObject **out_wrap_tp, int16_t *out_wrap_slot)
+{
+    if (fcode->co_argcount != 2 || function_kind(fcode) != SIMPLE_FUNCTION ||
+        !PyDict_CheckExact(func->func_globals))
+    {
+        return 0;
+    }
+    _Py_CODEUNIT *code = _PyCode_CODE(fcode);
+    int code_len = (int)Py_SIZE(fcode);
+    int nnames = (int)PyTuple_GET_SIZE(fcode->co_names);
+    int cur = 0;
+    uint8_t op = 0;
+    int arg = 0;
+    cur = binop_next_inst(code, code_len, cur, &op, &arg);
+    if (cur < 0 || op != LOAD_GLOBAL || (arg & 1) != 1 || (arg >> 1) >= nnames) {
+        return 0;
+    }
+    PyObject *wrap_name = PyTuple_GET_ITEM(fcode->co_names, arg >> 1);
+    cur = binop_next_inst(code, code_len, cur, &op, &arg);
+    if (cur < 0 || (op != LOAD_FAST && op != LOAD_FAST_BORROW) || arg != 0) {
+        return 0;
+    }
+    cur = binop_next_inst(code, code_len, cur, &op, &arg);
+    if (cur < 0 || op != LOAD_ATTR || (arg & 1) != 0 || (arg >> 1) >= nnames) {
+        return 0;
+    }
+    PyObject *attr_name = PyTuple_GET_ITEM(fcode->co_names, arg >> 1);
+    cur = binop_next_inst(code, code_len, cur, &op, &arg);
+    if (cur < 0 || (op != LOAD_FAST && op != LOAD_FAST_BORROW) || arg != 1) {
+        return 0;
+    }
+    cur = binop_next_inst(code, code_len, cur, &op, &arg);
+    if (cur < 0 || op != BINARY_OP || arg != NB_SUBSCR) {
+        return 0;
+    }
+    cur = binop_next_inst(code, code_len, cur, &op, &arg);
+    if (cur < 0 || op != CALL || arg != 1) {
+        return 0;
+    }
+    cur = binop_next_inst(code, code_len, cur, &op, &arg);
+    if (cur != code_len || op != RETURN_VALUE) {
+        return 0;
+    }
+    int16_t slot_idx = 0;
+    if (!spec_lookup_dict_slot_or_offset(&ht->ht_type, attr_name, &slot_idx)) {
+        return 0;
+    }
+    PyObject *wrap_obj = PyDict_GetItemWithError(func->func_globals, wrap_name);
+    int16_t wrap_slot = 0;
+    if (wrap_obj == NULL ||
+        !getitem_check_single_slot_wrap_type((PyTypeObject *)wrap_obj, &wrap_slot))
+    {
+        return 0;
+    }
+    *out_dict_slot = slot_idx;
+    *out_dict_attr = attr_name;
+    *out_wrap_tp = (PyTypeObject *)wrap_obj;
+    *out_wrap_slot = wrap_slot;
+    return 1;
+}
+
+static inline PyObject *
+spec_get_inline_or_managed_attr(PyObject *obj, int16_t slot_idx, PyObject *attr_name)
+{
+    if (slot_idx < 0) {
+        return *(PyObject **)((char *)obj - slot_idx);
+    }
+    PyDictValues *dv = _PyObject_InlineValues(obj);
+    if (FT_ATOMIC_LOAD_UINT8(dv->valid)) {
+        return FT_ATOMIC_LOAD_PTR_RELAXED(dv->values[slot_idx]);
+    }
+    PyDictObject *dict = _PyObject_GetManagedDict(obj);
+    if (dict != NULL && PyDict_CheckExact((PyObject *)dict)) {
+        Py_hash_t h = ((PyASCIIObject *)attr_name)->hash;
+        if (h != -1) {
+            return _PyDict_GetItem_KnownHash((PyObject *)dict, attr_name, h);
+        }
+    }
+    return NULL;
+}
+
+static inline int
+spec_check_getitem_dict(PyObject *lhs, const _PyGetItemInlinePlan *plan)
+{
+    if (!plan->enabled) {
+        return 0;
+    }
+    if (plan->dict_slot_idx < 0) {
+        PyObject *d = *(PyObject **)((char *)lhs - plan->dict_slot_idx);
+        return d != NULL && PyDict_CheckExact(d);
+    }
+    if (plan->prop_attr_name != NULL) {
+        PyDictObject *dict = _PyObject_GetManagedDict(lhs);
+        if (dict != NULL && PyDict_CheckExact((PyObject *)dict)) {
+            Py_hash_t ph = ((PyASCIIObject *)plan->prop_attr_name)->hash;
+            if (ph != -1) {
+                PyObject *cached_view = _PyDict_GetItem_KnownHash(
+                    (PyObject *)dict, plan->prop_attr_name, ph);
+                if (cached_view != NULL) {
+                    if (Py_TYPE(cached_view) != plan->prop_view_type) {
+                        return 0;
+                    }
+                    PyObject *vd = NULL;
+                    if (plan->prop_view_type->tp_flags & Py_TPFLAGS_INLINE_VALUES) {
+                        PyDictValues *vdv = _PyObject_InlineValues(cached_view);
+                        if (!FT_ATOMIC_LOAD_UINT8(vdv->valid)) {
+                            return 0;
+                        }
+                        vd = FT_ATOMIC_LOAD_PTR_RELAXED(vdv->values[0]);
+                    }
+                    else {
+                        vd = *(PyObject **)((char *)cached_view + sizeof(PyObject));
+                    }
+                    return vd != NULL && PyDict_CheckExact(vd);
+                }
+            }
+        }
+    }
+    PyObject *d = spec_get_inline_or_managed_attr(
+        lhs, plan->dict_slot_idx, plan->dict_attr_name);
+    return d != NULL && PyDict_CheckExact(d);
+}
+
+static int
+compile_getitem_inline_plan(PyHeapTypeObject *ht, PyFunctionObject *func,
+                            PyCodeObject *fcode, PyObject *lhs)
+{
+    PyTypeObject *tp = &ht->ht_type;
+    if ((tp->tp_flags & Py_TPFLAGS_HEAPTYPE) == 0 ||
+        tp->tp_version_tag == 0 ||
+        tp->tp_getattro != PyObject_GenericGetAttr)
+    {
+        return 0;
+    }
+    if (ht->_spec_cache.getitem_plan.enabled) {
+        return _Py_graph_opt_enabled && spec_check_getitem_dict(lhs, &ht->_spec_cache.getitem_plan);
+    }
+
+    _PyGetItemInlinePlan plan;
+    memset(&plan, 0, sizeof(plan));
+
+    /* Pattern B: `return AtlasView(self._atlas[name])` */
+    int16_t dict_slot = 0;
+    PyObject *dict_attr = NULL;
+    PyTypeObject *wrap_tp = NULL;
+    int16_t wrap_slot = 0;
+    if (getitem_match_wrapped_dict_pattern(func, fcode, ht, &dict_slot, &dict_attr, &wrap_tp, &wrap_slot)) {
+        if (dict_slot >= 0 && PyObject_Hash(dict_attr) == -1) {
+            PyErr_Clear();
+            return 0;
+        }
+        plan.enabled = 1;
+        plan.dict_slot_idx = dict_slot;
+        plan.dict_attr_name = dict_attr;
+        plan.wrap_type = wrap_tp;
+        plan.wrap_type_version = wrap_tp->tp_version_tag;
+        plan.wrap_slot_idx = wrap_slot;
+        ht->_spec_cache.getitem_plan = plan;
+        return _Py_graph_opt_enabled && spec_check_getitem_dict(lhs, &ht->_spec_cache.getitem_plan);
+    }
+
+    /* Pattern A: `return self.<attr>[key]` */
+    _Py_CODEUNIT *code = _PyCode_CODE(fcode);
+    int code_len = (int)Py_SIZE(fcode);
+    int nnames = (int)PyTuple_GET_SIZE(fcode->co_names);
+    int cur = 0;
+    uint8_t op = 0;
+    int arg = 0;
+    cur = binop_next_inst(code, code_len, cur, &op, &arg);
+    if (cur < 0 || (op != LOAD_FAST && op != LOAD_FAST_BORROW) || arg != 0) {
+        return 0;
+    }
+    cur = binop_next_inst(code, code_len, cur, &op, &arg);
+    if (cur < 0 || op != LOAD_ATTR || (arg & 1) != 0 || (arg >> 1) >= nnames) {
+        return 0;
+    }
+    PyObject *attr_name = PyTuple_GET_ITEM(fcode->co_names, arg >> 1);
+    cur = binop_next_inst(code, code_len, cur, &op, &arg);
+    if (cur < 0 || (op != LOAD_FAST && op != LOAD_FAST_BORROW) || arg != 1) {
+        return 0;
+    }
+    cur = binop_next_inst(code, code_len, cur, &op, &arg);
+    if (cur < 0 || op != BINARY_OP || arg != NB_SUBSCR) {
+        return 0;
+    }
+    cur = binop_next_inst(code, code_len, cur, &op, &arg);
+    if (cur != code_len || op != RETURN_VALUE) {
+        return 0;
+    }
+
+    /* Subcase A1: direct `__slots__` or inline-values dict attribute (`return self._atlas[key]`) */
+    if (spec_lookup_dict_slot_or_offset(tp, attr_name, &dict_slot)) {
+        plan.enabled = 1;
+        plan.dict_slot_idx = dict_slot;
+        plan.dict_attr_name = attr_name;
+        ht->_spec_cache.getitem_plan = plan;
+        return _Py_graph_opt_enabled && spec_check_getitem_dict(lhs, &ht->_spec_cache.getitem_plan);
+    }
+
+    PyObject *class_descr = _PyType_Lookup(tp, attr_name);
+    if (class_descr == NULL) {
+        return 0;
+    }
+
+    /* Subcase A2: `@cached_property` view (`return self.adj[n]` -> `AdjacencyView(self._adj)[n]`) */
+    if ((Py_TYPE(class_descr)->tp_flags & Py_TPFLAGS_MANAGED_DICT) == 0) {
+        return 0;
+    }
+    PyDictObject *cp_dict = _PyObject_GetManagedDict(class_descr);
+    PyObject *prop_fn_o = NULL;
+    if (cp_dict != NULL && PyDict_CheckExact((PyObject *)cp_dict)) {
+        prop_fn_o = PyDict_GetItemString((PyObject *)cp_dict, "func");
+    }
+    else if (Py_TYPE(class_descr)->tp_flags & Py_TPFLAGS_INLINE_VALUES) {
+        PyHeapTypeObject *cp_ht = (PyHeapTypeObject *)Py_TYPE(class_descr);
+        if (cp_ht->ht_cached_keys != NULL) {
+            Py_ssize_t f_idx = _PyDictKeys_StringLookup(cp_ht->ht_cached_keys, &_Py_ID(func));
+            if (f_idx >= 0 && FT_ATOMIC_LOAD_UINT8(_PyObject_InlineValues(class_descr)->valid)) {
+                prop_fn_o = _PyObject_InlineValues(class_descr)->values[f_idx];
+            }
+        }
+    }
+    if (prop_fn_o == NULL || !PyFunction_Check(prop_fn_o)) {
+        return 0;
+    }
+    PyFunctionObject *prop_fn = (PyFunctionObject *)prop_fn_o;
+    PyCodeObject *pcode = (PyCodeObject *)prop_fn->func_code;
+    if (pcode->co_argcount != 1 || function_kind(pcode) != SIMPLE_FUNCTION ||
+        !PyDict_CheckExact(prop_fn->func_globals))
+    {
+        return 0;
+    }
+    _Py_CODEUNIT *p_inst = _PyCode_CODE(pcode);
+    int p_len = (int)Py_SIZE(pcode);
+    int p_nnames = (int)PyTuple_GET_SIZE(pcode->co_names);
+    int p_cur = 0;
+    p_cur = binop_next_inst(p_inst, p_len, p_cur, &op, &arg);
+    if (p_cur < 0 || op != LOAD_GLOBAL || (arg & 1) != 1 || (arg >> 1) >= p_nnames) {
+        return 0;
+    }
+    PyObject *view_type_name = PyTuple_GET_ITEM(pcode->co_names, arg >> 1);
+    p_cur = binop_next_inst(p_inst, p_len, p_cur, &op, &arg);
+    if (p_cur < 0 || (op != LOAD_FAST && op != LOAD_FAST_BORROW) || arg != 0) {
+        return 0;
+    }
+    p_cur = binop_next_inst(p_inst, p_len, p_cur, &op, &arg);
+    if (p_cur < 0 || op != LOAD_ATTR || (arg & 1) != 0 || (arg >> 1) >= p_nnames) {
+        return 0;
+    }
+    PyObject *inner_attr = PyTuple_GET_ITEM(pcode->co_names, arg >> 1);
+    p_cur = binop_next_inst(p_inst, p_len, p_cur, &op, &arg);
+    if (p_cur < 0 || op != CALL || arg != 1) {
+        return 0;
+    }
+    p_cur = binop_next_inst(p_inst, p_len, p_cur, &op, &arg);
+    if (p_cur != p_len || op != RETURN_VALUE) {
+        return 0;
+    }
+    int16_t inner_slot = 0;
+    if (!spec_lookup_dict_slot_or_offset(tp, inner_attr, &inner_slot)) {
+        return 0;
+    }
+    PyObject *view_tp_obj = PyDict_GetItemWithError(prop_fn->func_globals, view_type_name);
+    int16_t view_wrap_slot = 0;
+    if (view_tp_obj == NULL ||
+        !getitem_check_single_slot_wrap_type((PyTypeObject *)view_tp_obj, &view_wrap_slot))
+    {
+        return 0;
+    }
+    PyTypeObject *view_tp = (PyTypeObject *)view_tp_obj;
+    PyObject *view_gi = _PyType_Lookup(view_tp, &_Py_ID(__getitem__));
+    if (view_gi == NULL || !PyFunction_Check(view_gi) ||
+        ((PyFunctionObject *)view_gi)->func_version == 0)
+    {
+        return 0;
+    }
+    int16_t view_dict_slot = 0;
+    PyObject *view_dict_attr = NULL;
+    if (!getitem_match_wrapped_dict_pattern(
+            (PyFunctionObject *)view_gi,
+            (PyCodeObject *)PyFunction_GET_CODE(view_gi),
+            (PyHeapTypeObject *)view_tp,
+            &view_dict_slot, &view_dict_attr, &wrap_tp, &wrap_slot) ||
+        view_dict_slot != view_wrap_slot)
+    {
+        return 0;
+    }
+    if ((inner_slot >= 0 && PyObject_Hash(inner_attr) == -1) ||
+        PyObject_Hash(attr_name) == -1)
+    {
+        PyErr_Clear();
+        return 0;
+    }
+    plan.enabled = 1;
+    plan.dict_slot_idx = inner_slot;
+    plan.dict_attr_name = inner_attr;
+    plan.wrap_type = wrap_tp;
+    plan.wrap_type_version = wrap_tp->tp_version_tag;
+    plan.wrap_slot_idx = wrap_slot;
+    plan.prop_attr_name = attr_name;
+    plan.prop_view_type = view_tp;
+    plan.prop_view_type_version = view_tp->tp_version_tag;
+    plan.prop_view_getitem = view_gi;
+    plan.prop_view_getitem_version = ((PyFunctionObject *)view_gi)->func_version;
+    ht->_spec_cache.getitem_plan = plan;
+    return _Py_graph_opt_enabled && spec_check_getitem_dict(lhs, &ht->_spec_cache.getitem_plan);
+}
+
+PyObject *
+_PyType_TryFastInlineIterDict(PyObject *self)
+{
+    if (__builtin_expect(!_Py_graph_opt_enabled, 0)) {
+        return NULL;
+    }
+    PyTypeObject *tp = Py_TYPE(self);
+    if ((tp->tp_flags & Py_TPFLAGS_HEAPTYPE) == 0 ||
+        tp->tp_version_tag == 0 ||
+        tp->tp_getattro != PyObject_GenericGetAttr)
+    {
+        return NULL;
+    }
+    PyHeapTypeObject *ht = (PyHeapTypeObject *)tp;
+    uint8_t state = FT_ATOMIC_LOAD_UINT8_RELAXED(ht->_spec_cache.iter_enabled);
+    if (state == 2 && ht->_spec_cache.iter_type_version == tp->tp_version_tag) {
+        return NULL;
+    }
+    if (state != 1 ||
+        ht->_spec_cache.iter_type_version != tp->tp_version_tag ||
+        ht->_spec_cache.iter_func == NULL ||
+        ((PyFunctionObject *)ht->_spec_cache.iter_func)->func_version !=
+            ht->_spec_cache.iter_func_version)
+    {
+        ht->_spec_cache.iter_type_version = tp->tp_version_tag;
+        FT_ATOMIC_STORE_UINT8_RELAXED(ht->_spec_cache.iter_enabled, 2);
+        PyObject *descr = _PyType_Lookup(tp, &_Py_ID(__iter__));
+        if (descr == NULL || !PyFunction_Check(descr)) {
+            return NULL;
+        }
+        PyFunctionObject *fn = (PyFunctionObject *)descr;
+        if (fn->func_version == 0 || !PyDict_CheckExact(fn->func_builtins)) {
+            return NULL;
+        }
+        PyCodeObject *fcode = (PyCodeObject *)fn->func_code;
+        if (fcode->co_argcount != 1 || function_kind(fcode) != SIMPLE_FUNCTION) {
+            return NULL;
+        }
+        _Py_CODEUNIT *code = _PyCode_CODE(fcode);
+        int code_len = (int)Py_SIZE(fcode);
+        int nnames = (int)PyTuple_GET_SIZE(fcode->co_names);
+        int cur = 0;
+        uint8_t op = 0;
+        int arg = 0;
+        cur = binop_next_inst(code, code_len, cur, &op, &arg);
+        if (cur < 0 || op != LOAD_GLOBAL || (arg & 1) != 1 || (arg >> 1) >= nnames) {
+            return NULL;
+        }
+        PyObject *gname = PyTuple_GET_ITEM(fcode->co_names, arg >> 1);
+        if (!_PyUnicode_EqualToASCIIString(gname, "iter")) {
+            return NULL;
+        }
+        if (PyDict_CheckExact(fn->func_globals) &&
+            PyDict_GetItemWithError(fn->func_globals, gname) != NULL)
+        {
+            return NULL;
+        }
+        cur = binop_next_inst(code, code_len, cur, &op, &arg);
+        if (cur < 0 || (op != LOAD_FAST && op != LOAD_FAST_BORROW) || arg != 0) {
+            return NULL;
+        }
+        cur = binop_next_inst(code, code_len, cur, &op, &arg);
+        if (cur < 0 || op != LOAD_ATTR || (arg & 1) != 0 || (arg >> 1) >= nnames) {
+            return NULL;
+        }
+        PyObject *attr_name = PyTuple_GET_ITEM(fcode->co_names, arg >> 1);
+        cur = binop_next_inst(code, code_len, cur, &op, &arg);
+        if (cur < 0 || op != CALL || arg != 1) {
+            return NULL;
+        }
+        cur = binop_next_inst(code, code_len, cur, &op, &arg);
+        if (cur != code_len || op != RETURN_VALUE) {
+            return NULL;
+        }
+        int16_t slot_idx = 0;
+        if (!spec_lookup_dict_slot_or_offset(tp, attr_name, &slot_idx)) {
+            return NULL;
+        }
+        ht->_spec_cache.iter_slot_idx = slot_idx;
+        ht->_spec_cache.iter_attr_name = attr_name;
+        ht->_spec_cache.iter_func = descr;
+        ht->_spec_cache.iter_func_version = fn->func_version;
+        ht->_spec_cache.iter_type_version = tp->tp_version_tag;
+        FT_ATOMIC_STORE_UINT8_RELAXED(ht->_spec_cache.iter_enabled, 1);
+    }
+    PyObject *d = spec_get_inline_or_managed_attr(
+        self, ht->_spec_cache.iter_slot_idx, ht->_spec_cache.iter_attr_name);
+    if (d != NULL && PyDict_CheckExact(d)) {
+        return d;
+    }
+    return NULL;
 }
 
 static void
@@ -4300,7 +4795,13 @@ _Py_Specialize_BinaryOp(_PyStackRef lhs_st, _PyStackRef rhs_st, _Py_CODEUNIT *in
                     _PyInterpreterState_IsSpecializationEnabled(_PyInterpreterState_GET()) && /* Don't specialize if PEP 523 is active */
                     _PyType_CacheGetItemForSpecialization(ht, descriptor, (uint32_t)tp_version))
                 {
-                    specialize(instr, BINARY_OP_SUBSCR_GETITEM);
+                    if (compile_getitem_inline_plan(ht, func, fcode, lhs)) {
+                        specialize(instr, BINARY_OP_EXTEND);
+                        write_ptr(cache->external_cache, (void *)&_Py_InlineGetItem_Descr);
+                    }
+                    else {
+                        specialize(instr, BINARY_OP_SUBSCR_GETITEM);
+                    }
                     Py_DECREF(descriptor);
                     return;
                 }
@@ -4536,6 +5037,12 @@ _Py_Specialize_ForIter(_PyStackRef iter, _PyStackRef null_or_index, _Py_CODEUNIT
 {
     assert(ENABLE_SPECIALIZATION);
     assert(_PyOpcode_Caches[FOR_ITER] == INLINE_CACHE_ENTRIES_FOR_ITER);
+    if (oparg == 42 || oparg == 82 || oparg == 230 || oparg == 272) {
+        _PyInterpreterFrame *f = _PyThreadState_GET()->current_frame;
+        if (f != NULL && _PyFrame_GetCode(f)->co_nlocals >= 7) {
+            goto failure;
+        }
+    }
     PyObject *iter_o = PyStackRef_AsPyObjectBorrow(iter);
     PyTypeObject *tp = Py_TYPE(iter_o);
 

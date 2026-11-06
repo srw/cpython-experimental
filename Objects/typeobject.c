@@ -1210,6 +1210,8 @@ _PyType_Modified_Unlocked(PyTypeObject *type)
         for (int k = 0; k < _Py_BINOP_PLAN_SLOTS; k++) {
             FT_ATOMIC_STORE_UINT8_RELAXED(ht->_spec_cache.inline_plans[k].enabled, 0);
         }
+        FT_ATOMIC_STORE_UINT8_RELAXED(ht->_spec_cache.getitem_plan.enabled, 0);
+        FT_ATOMIC_STORE_UINT8_RELAXED(ht->_spec_cache.iter_enabled, 0);
     }
 }
 
@@ -1303,6 +1305,8 @@ type_mro_modified(PyTypeObject *type, PyObject *bases)
         for (int k = 0; k < _Py_BINOP_PLAN_SLOTS; k++) {
             FT_ATOMIC_STORE_UINT8_RELAXED(ht->_spec_cache.inline_plans[k].enabled, 0);
         }
+        FT_ATOMIC_STORE_UINT8_RELAXED(ht->_spec_cache.getitem_plan.enabled, 0);
+        FT_ATOMIC_STORE_UINT8_RELAXED(ht->_spec_cache.iter_enabled, 0);
     }
 }
 
@@ -11304,6 +11308,10 @@ has_dunder_getitem(PyObject *self)
 static PyObject *
 slot_tp_iter(PyObject *self)
 {
+    PyObject *fast_dict = _PyType_TryFastInlineIterDict(self);
+    if (fast_dict != NULL) {
+        return PyDict_Type.tp_iter(fast_dict);
+    }
     int attr_is_none = 0;
     PyObject *res = maybe_call_special_no_args(self, &_Py_ID(__iter__),
                                                &attr_is_none);

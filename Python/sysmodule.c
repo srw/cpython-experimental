@@ -3834,7 +3834,20 @@ sys_get_lazy_imports_impl(PyObject *module)
     }
 }
 
+static PyObject *
+sys__set_graph_opt(PyObject *module, PyObject *arg)
+{
+    int prev = _Py_graph_opt_enabled;
+    int flag = PyObject_IsTrue(arg);
+    if (flag < 0) {
+        return NULL;
+    }
+    _Py_graph_opt_enabled = flag;
+    return PyBool_FromLong(prev);
+}
+
 static PyMethodDef sys_methods[] = {
+    {"_set_graph_opt", sys__set_graph_opt, METH_O, NULL},
     /* Might as well keep this in alphabetic order */
     SYS_ADDAUDITHOOK_METHODDEF
     SYS_AUDIT_METHODDEF

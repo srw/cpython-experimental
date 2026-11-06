@@ -4698,6 +4698,12 @@ dict_update_arg(PyObject *self, PyObject *arg)
     if (PyAnyDict_CheckExact(arg)) {
         return dict_merge(self, arg, 1, NULL);
     }
+    if (PyGen_CheckExact(arg) && _Py_graph_opt_enabled) {
+        int fast_rc = _PyEval_TryBulkGraphDictFromGen(self, arg);
+        if (fast_rc != 0) {
+            return (fast_rc > 0) ? 0 : -1;
+        }
+    }
     int has_keys = PyObject_HasAttrWithError(arg, &_Py_ID(keys));
     if (has_keys < 0) {
         return -1;

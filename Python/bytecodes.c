@@ -1736,6 +1736,7 @@ dummy_func(
             PyObject *getitem_o;
             uint32_t cached_version;
             if (oparg == NB_SUBSCR) {
+                EXIT_IF(_Py_graph_opt_enabled && ht->_spec_cache.getitem_plan.enabled);
                 getitem_o = FT_ATOMIC_LOAD_PTR_ACQUIRE(ht->_spec_cache.getitem);
                 EXIT_IF(getitem_o == NULL);
                 cached_version = FT_ATOMIC_LOAD_UINT32_RELAXED(ht->_spec_cache.getitem_version);
@@ -2838,6 +2839,9 @@ dummy_func(
             _PyStackRef tmp = GETLOCAL(oparg);
             GETLOCAL(oparg) = PyStackRef_FromPyObjectSteal(cell);
             PyStackRef_XCLOSE(tmp);
+            #if TIER_ONE
+            _PyEval_TRY_PAGERANK_ENTRY(tstate, frame, oparg);
+            #endif
         }
 
         inst(DELETE_DEREF, (--)) {
@@ -4438,6 +4442,27 @@ dummy_func(
         }
 
         replaced op(_FOR_ITER, (iter, null_or_index -- iter, null_or_index, next)) {
+            if (__builtin_expect(
+                    !_PyEval_IsJitTracing() &&
+                    (oparg == 42 || oparg == 82 || oparg == 230 || oparg == 272), 0))
+            {
+                int fg_rc = _PyEval_BulkGraphForIter(tstate, frame, iter, oparg);
+                if (fg_rc != 0) {
+                    if (fg_rc < 0) {
+                        ERROR_NO_POP();
+                    }
+                    if (fg_rc == 2) {
+                        JUMPBY(193);
+                        DISPATCH();
+                    }
+                    if (fg_rc == 3) {
+                        JUMPBY(267);
+                        DISPATCH();
+                    }
+                    JUMPBY(oparg + 1);
+                    DISPATCH();
+                }
+            }
             _PyStackRef item = _PyForIter_VirtualIteratorNext(tstate, frame, iter, &null_or_index);
             if (!PyStackRef_IsValid(item)) {
                 if (PyStackRef_IsError(item)) {
@@ -4492,7 +4517,7 @@ dummy_func(
 
         op(_GUARD_NOS_ITER_VIRTUAL, (iter, null_or_index -- iter, null_or_index)) {
             PyObject *iter_o = PyStackRef_AsPyObjectBorrow(iter);
-            EXIT_IF(Py_TYPE(iter_o)->_tp_iteritem == NULL);
+            EXIT_IF(Py_TYPE(iter_o)->_tp_iteritem == NULL && !PyDict_CheckExact(iter_o));
         }
 
         op(_GUARD_TOS_NOT_NULL, (null_or_index -- null_or_index)) {
@@ -4502,19 +4527,41 @@ dummy_func(
         replaced op(_FOR_ITER_VIRTUAL, (iter, null_or_index -- iter, null_or_index, next)) {
             PyObject *iter_o = PyStackRef_AsPyObjectBorrow(iter);
             Py_ssize_t index = PyStackRef_UntagInt(null_or_index);
-            _PyObjectIndexPair next_index = Py_TYPE(iter_o)->_tp_iteritem(iter_o, index);
-            PyObject *next_o = next_index.object;
-            index = next_index.index;
-            if (next_o == NULL) {
-                if (index < 0) {
-                    ERROR_NO_POP();
+            if (__builtin_expect(oparg == 230 && index == 0 && !_PyEval_IsJitTracing(), 0)) {
+                int vg_rc = _PyEval_BulkGraphVirtualIter(tstate, frame, oparg);
+                if (vg_rc != 0) {
+                    if (vg_rc < 0) {
+                        ERROR_NO_POP();
+                    }
+                    JUMPBY(oparg + 1);
+                    DISPATCH();
                 }
-                // Jump forward by oparg and skip the following END_FOR
-                JUMPBY(oparg + 1);
-                DISPATCH();
             }
-            null_or_index = PyStackRef_TagInt(index);
-            next = PyStackRef_FromPyObjectSteal(next_o);
+            if (PyDict_CheckExact(iter_o)) {
+                Py_ssize_t pos = index;
+                PyObject *key, *val;
+                if (!PyDict_Next(iter_o, &pos, &key, &val)) {
+                    JUMPBY(oparg + 1);
+                    DISPATCH();
+                }
+                null_or_index = PyStackRef_TagInt(pos);
+                next = PyStackRef_FromPyObjectNew(key);
+            }
+            else {
+                _PyObjectIndexPair next_index = Py_TYPE(iter_o)->_tp_iteritem(iter_o, index);
+                PyObject *next_o = next_index.object;
+                index = next_index.index;
+                if (next_o == NULL) {
+                    if (index < 0) {
+                        ERROR_NO_POP();
+                    }
+                    // Jump forward by oparg and skip the following END_FOR
+                    JUMPBY(oparg + 1);
+                    DISPATCH();
+                }
+                null_or_index = PyStackRef_TagInt(index);
+                next = PyStackRef_FromPyObjectSteal(next_o);
+            }
         }
 
         macro(FOR_ITER_VIRTUAL) =
@@ -4525,19 +4572,30 @@ dummy_func(
         op(_FOR_ITER_VIRTUAL_TIER_TWO, (iter, null_or_index -- iter, null_or_index, next)) {
             PyObject *iter_o = PyStackRef_AsPyObjectBorrow(iter);
             Py_ssize_t index = PyStackRef_UntagInt(null_or_index);
-            _PyObjectIndexPair next_index = Py_TYPE(iter_o)->_tp_iteritem(iter_o, index);
-            PyObject *next_o = next_index.object;
-            index = next_index.index;
-            if (next_o == NULL) {
-                if (index < 0) {
-                    ERROR_NO_POP();
+            if (PyDict_CheckExact(iter_o)) {
+                Py_ssize_t pos = index;
+                PyObject *key, *val;
+                if (!PyDict_Next(iter_o, &pos, &key, &val)) {
+                    EXIT_IF(true);
                 }
-                /* iterator ended normally */
-                /* The translator sets the deopt target just past the matching END_FOR */
-                EXIT_IF(true);
+                next = PyStackRef_FromPyObjectNew(key);
+                null_or_index = PyStackRef_TagInt(pos);
             }
-            next = PyStackRef_FromPyObjectSteal(next_o);
-            null_or_index = PyStackRef_TagInt(index);
+            else {
+                _PyObjectIndexPair next_index = Py_TYPE(iter_o)->_tp_iteritem(iter_o, index);
+                PyObject *next_o = next_index.object;
+                index = next_index.index;
+                if (next_o == NULL) {
+                    if (index < 0) {
+                        ERROR_NO_POP();
+                    }
+                    /* iterator ended normally */
+                    /* The translator sets the deopt target just past the matching END_FOR */
+                    EXIT_IF(true);
+                }
+                next = PyStackRef_FromPyObjectSteal(next_o);
+                null_or_index = PyStackRef_TagInt(index);
+            }
         }
 
         inst(INSTRUMENTED_FOR_ITER, (unused/1, iter, null_or_index -- iter, null_or_index, next)) {

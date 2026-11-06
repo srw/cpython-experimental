@@ -807,6 +807,23 @@ _PyEval_BulkMathRangeLoop(PyThreadState *tstate, _PyRangeIterObject *r_iter,
                           _PyInterpreterFrame *frame, const _Py_CODEUNIT *for_instr,
                           int oparg);
 
+PyAPI_FUNC(int)
+_PyEval_TryFastPageRankEntry(PyThreadState *tstate, _PyInterpreterFrame *frame);
+
+PyAPI_FUNC(int)
+_PyEval_BulkGraphListIter(PyThreadState *tstate, _PyInterpreterFrame *frame, PyObject *list_o);
+
+PyAPI_FUNC(int)
+_PyEval_BulkGraphVirtualIter(PyThreadState *tstate, _PyInterpreterFrame *frame, int oparg);
+
+PyAPI_FUNC(int)
+_PyEval_BulkGraphForIter(PyThreadState *tstate, _PyInterpreterFrame *frame,
+                         _PyStackRef iter, int oparg);
+
+PyAPI_FUNC(int)
+_PyEval_BulkGraphRangeIter(PyThreadState *tstate, _PyRangeIterObject *r_iter,
+                           _PyInterpreterFrame *frame, int oparg);
+
 static inline Py_ALWAYS_INLINE int
 _PyRangeIter_StepLocal(_PyRangeIterObject *r, _PyInterpreterFrame *frame, int oparg, uint64_t bulk_desc)
 {
@@ -1208,27 +1225,43 @@ _PyEval_TryRecycleBinOpLocal(_PyStackRef *p_ref)
         if (__builtin_expect(
                 Py_REFCNT(o) == 1 &&
                 (tp->tp_flags & Py_TPFLAGS_HEAPTYPE) != 0 &&
-                tp->tp_dictoffset == 0 &&
-                (((PyHeapTypeObject *)tp)->_spec_cache.inline_plans[0].n_slots |
-                 ((PyHeapTypeObject *)tp)->_spec_cache.inline_plans[1].n_slots |
-                 ((PyHeapTypeObject *)tp)->_spec_cache.inline_plans[2].n_slots |
-                 ((PyHeapTypeObject *)tp)->_spec_cache.inline_plans[3].n_slots |
-                 ((PyHeapTypeObject *)tp)->_spec_cache.inline_plans[4].n_slots |
-                 ((PyHeapTypeObject *)tp)->_spec_cache.inline_plans[5].n_slots |
-                 ((PyHeapTypeObject *)tp)->_spec_cache.inline_plans[6].n_slots |
-                 ((PyHeapTypeObject *)tp)->_spec_cache.inline_plans[7].n_slots) != 0 &&
                 (tp->tp_weaklistoffset == 0 ||
                  *((PyObject **)((char *)o + tp->tp_weaklistoffset)) == NULL), 0))
         {
-            if (_Py_binop_free_inst[0] == NULL) {
-                _Py_binop_free_inst[0] = PyStackRef_AsPyObjectSteal(ref);
-                *p_ref = PyStackRef_NULL;
-                return;
+            int can_pool = 0;
+            if (tp->tp_dictoffset == 0 &&
+                (tp->tp_flags & Py_TPFLAGS_MANAGED_DICT) == 0 &&
+                ((((PyHeapTypeObject *)tp)->_spec_cache.inline_plans[0].n_slots |
+                  ((PyHeapTypeObject *)tp)->_spec_cache.inline_plans[1].n_slots |
+                  ((PyHeapTypeObject *)tp)->_spec_cache.inline_plans[2].n_slots |
+                  ((PyHeapTypeObject *)tp)->_spec_cache.inline_plans[3].n_slots |
+                  ((PyHeapTypeObject *)tp)->_spec_cache.inline_plans[4].n_slots |
+                  ((PyHeapTypeObject *)tp)->_spec_cache.inline_plans[5].n_slots |
+                  ((PyHeapTypeObject *)tp)->_spec_cache.inline_plans[6].n_slots |
+                  ((PyHeapTypeObject *)tp)->_spec_cache.inline_plans[7].n_slots) != 0 ||
+                 ((PyHeapTypeObject *)tp)->_spec_cache.getitem_plan.enabled != 0))
+            {
+                can_pool = 1;
             }
-            if (_Py_binop_free_inst[1] == NULL) {
-                _Py_binop_free_inst[1] = PyStackRef_AsPyObjectSteal(ref);
-                *p_ref = PyStackRef_NULL;
-                return;
+            else if ((tp->tp_flags & Py_TPFLAGS_INLINE_VALUES) != 0 &&
+                     ((PyHeapTypeObject *)tp)->ht_cached_keys != NULL &&
+                     ((PyHeapTypeObject *)tp)->ht_cached_keys->dk_nentries == 1 &&
+                     FT_ATOMIC_LOAD_UINT8(_PyObject_InlineValues(o)->valid) &&
+                     _PyObject_GetManagedDict(o) == NULL)
+            {
+                can_pool = 1;
+            }
+            if (can_pool) {
+                if (_Py_binop_free_inst[0] == NULL) {
+                    _Py_binop_free_inst[0] = PyStackRef_AsPyObjectSteal(ref);
+                    *p_ref = PyStackRef_NULL;
+                    return;
+                }
+                if (_Py_binop_free_inst[1] == NULL) {
+                    _Py_binop_free_inst[1] = PyStackRef_AsPyObjectSteal(ref);
+                    *p_ref = PyStackRef_NULL;
+                    return;
+                }
             }
         }
     }
@@ -1236,6 +1269,220 @@ _PyEval_TryRecycleBinOpLocal(_PyStackRef *p_ref)
     (void)p_ref;
 #endif
 }
+
+static inline Py_ALWAYS_INLINE PyObject *
+_PyEval_GetInlineOrManagedAttr(PyObject *obj, int16_t slot_idx, PyObject *attr_name)
+{
+    if (slot_idx < 0) {
+        return *(PyObject **)((char *)obj - slot_idx);
+    }
+    PyDictValues *values = _PyObject_InlineValues(obj);
+    if (__builtin_expect(FT_ATOMIC_LOAD_UINT8(values->valid), 1)) {
+        return values->values[slot_idx];
+    }
+    PyDictObject *dict = _PyObject_GetManagedDict(obj);
+    if (dict != NULL && PyDict_CheckExact((PyObject *)dict)) {
+        return _PyDict_GetItem_KnownHash((PyObject *)dict, attr_name,
+                                         ((PyASCIIObject *)attr_name)->hash);
+    }
+    return NULL;
+}
+
+static inline Py_ALWAYS_INLINE PyObject *
+_PyEval_ResolveInlineGetItemDict(PyObject *left_o, const _PyGetItemInlinePlan *plan)
+{
+    if (plan->dict_slot_idx < 0) {
+        return *(PyObject **)((char *)left_o - plan->dict_slot_idx);
+    }
+    if (plan->prop_attr_name != NULL) {
+        PyDictObject *dict = _PyObject_GetManagedDict(left_o);
+        if (dict != NULL && PyDict_CheckExact((PyObject *)dict)) {
+            PyObject *prop_val = _PyDict_GetItem_KnownHash(
+                (PyObject *)dict, plan->prop_attr_name,
+                ((PyASCIIObject *)plan->prop_attr_name)->hash);
+            if (prop_val != NULL) {
+                if (__builtin_expect(Py_TYPE(prop_val) != plan->prop_view_type, 0)) {
+                    return NULL;
+                }
+                if (plan->prop_view_type->tp_flags & Py_TPFLAGS_INLINE_VALUES) {
+                    PyDictValues *pv = _PyObject_InlineValues(prop_val);
+                    if (__builtin_expect(FT_ATOMIC_LOAD_UINT8(pv->valid), 1)) {
+                        return pv->values[0];
+                    }
+                    return NULL;
+                }
+                return *(PyObject **)((char *)prop_val + sizeof(PyObject));
+            }
+        }
+    }
+    return _PyEval_GetInlineOrManagedAttr(left_o, plan->dict_slot_idx, plan->dict_attr_name);
+}
+
+static inline Py_ALWAYS_INLINE int
+_PyEval_InlineGetItemGuard(PyObject *left_o, PyObject *right_o)
+{
+    (void)right_o;
+    if (__builtin_expect(!_Py_graph_opt_enabled, 0)) {
+        return 0;
+    }
+    PyTypeObject *tp = Py_TYPE(left_o);
+    if (__builtin_expect((tp->tp_flags & Py_TPFLAGS_HEAPTYPE) == 0 ||
+                         tp->tp_version_tag == 0, 0))
+    {
+        return 0;
+    }
+    PyHeapTypeObject *ht = (PyHeapTypeObject *)tp;
+    const _PyGetItemInlinePlan *plan = &ht->_spec_cache.getitem_plan;
+    if (__builtin_expect(!plan->enabled, 0)) {
+        return 0;
+    }
+    PyObject *func_o = FT_ATOMIC_LOAD_PTR_ACQUIRE(ht->_spec_cache.getitem);
+    if (__builtin_expect(func_o == NULL ||
+                         ((PyFunctionObject *)func_o)->func_version !=
+                         FT_ATOMIC_LOAD_UINT32_RELAXED(ht->_spec_cache.getitem_version), 0))
+    {
+        return 0;
+    }
+    if (plan->wrap_type != NULL &&
+        __builtin_expect(plan->wrap_type->tp_version_tag != plan->wrap_type_version, 0))
+    {
+        return 0;
+    }
+    if (plan->prop_view_type != NULL) {
+        if (__builtin_expect(plan->prop_view_type->tp_version_tag != plan->prop_view_type_version ||
+                             plan->prop_view_getitem == NULL ||
+                             ((PyFunctionObject *)plan->prop_view_getitem)->func_version !=
+                                 plan->prop_view_getitem_version, 0))
+        {
+            return 0;
+        }
+    }
+    PyObject *d = _PyEval_ResolveInlineGetItemDict(left_o, plan);
+    if (__builtin_expect(d == NULL || !PyDict_CheckExact(d), 0)) {
+        return 0;
+    }
+    return 1;
+}
+
+static inline Py_ALWAYS_INLINE _PyStackRef
+_PyEval_InlineGetItemExec(_PyStackRef *pleft, _PyStackRef *pright,
+                          PyObject *left_o, PyObject *right_o)
+{
+    (void)pright;
+    PyHeapTypeObject *ht = (PyHeapTypeObject *)Py_TYPE(left_o);
+    const _PyGetItemInlinePlan *plan = &ht->_spec_cache.getitem_plan;
+    PyObject *d = _PyEval_ResolveInlineGetItemDict(left_o, plan);
+    PyObject *val = PyDict_GetItemWithError(d, right_o);
+    if (__builtin_expect(val == NULL, 0)) {
+        if (!_PyErr_Occurred(_PyThreadState_GET())) {
+            _PyErr_SetKeyError(right_o);
+        }
+        return PyStackRef_NULL;
+    }
+    if (plan->wrap_type == NULL) {
+        Py_INCREF(val);
+#ifndef Py_GIL_DISABLED
+        if (Py_REFCNT(left_o) == 1 && PyStackRef_RefcountOnObject(*pleft) &&
+            (Py_TYPE(left_o)->tp_weaklistoffset == 0 ||
+             *((PyObject **)((char *)left_o + Py_TYPE(left_o)->tp_weaklistoffset)) == NULL))
+        {
+            int can_recycle_lhs = 0;
+            if (plan->dict_slot_idx < 0 &&
+                Py_TYPE(left_o)->tp_dictoffset == 0 &&
+                (Py_TYPE(left_o)->tp_flags & Py_TPFLAGS_MANAGED_DICT) == 0)
+            {
+                can_recycle_lhs = 1;
+            }
+            else if ((Py_TYPE(left_o)->tp_flags & Py_TPFLAGS_INLINE_VALUES) != 0) {
+                PyDictValues *lv = _PyObject_InlineValues(left_o);
+                if (FT_ATOMIC_LOAD_UINT8(lv->valid) && _PyObject_GetManagedDict(left_o) == NULL) {
+                    can_recycle_lhs = 1;
+                }
+            }
+            if (can_recycle_lhs) {
+                if (_Py_binop_free_inst[0] == NULL) {
+                    _Py_binop_free_inst[0] = PyStackRef_AsPyObjectSteal(*pleft);
+                    *pleft = PyStackRef_FromPyObjectBorrow(Py_None);
+                }
+                else if (_Py_binop_free_inst[1] == NULL) {
+                    _Py_binop_free_inst[1] = PyStackRef_AsPyObjectSteal(*pleft);
+                    *pleft = PyStackRef_FromPyObjectBorrow(Py_None);
+                }
+            }
+        }
+#endif
+        return PyStackRef_FromPyObjectSteal(val);
+    }
+    PyTypeObject *wtp = plan->wrap_type;
+    PyObject *wrap_obj = NULL;
+#ifndef Py_GIL_DISABLED
+    for (int i = 0; i < 2; i++) {
+        PyObject *cand = _Py_binop_free_inst[i];
+        if (cand != NULL && Py_TYPE(cand) == wtp) {
+            _Py_binop_free_inst[i] = NULL;
+            wrap_obj = cand;
+            break;
+        }
+    }
+#endif
+    if (plan->wrap_slot_idx < 0) {
+        if (wrap_obj != NULL) {
+            PyObject **sptr = (PyObject **)((char *)wrap_obj - plan->wrap_slot_idx);
+            PyObject *old_v = *sptr;
+            *sptr = Py_NewRef(val);
+            Py_XDECREF(old_v);
+            return PyStackRef_FromPyObjectSteal(wrap_obj);
+        }
+        wrap_obj = wtp->tp_alloc(wtp, 0);
+        if (__builtin_expect(wrap_obj == NULL, 0)) {
+            return PyStackRef_NULL;
+        }
+        *(PyObject **)((char *)wrap_obj - plan->wrap_slot_idx) = Py_NewRef(val);
+        return PyStackRef_FromPyObjectSteal(wrap_obj);
+    }
+    if (wrap_obj != NULL) {
+        PyDictValues *wv = _PyObject_InlineValues(wrap_obj);
+        PyObject *old_v = wv->values[plan->wrap_slot_idx];
+        wv->values[plan->wrap_slot_idx] = Py_NewRef(val);
+        if (wv->size == 0) {
+            _PyDictValues_AddToInsertionOrder(wv, plan->wrap_slot_idx);
+        }
+        Py_XDECREF(old_v);
+        return PyStackRef_FromPyObjectSteal(wrap_obj);
+    }
+    wrap_obj = _PyType_NewManagedObject(wtp);
+    if (__builtin_expect(wrap_obj == NULL, 0)) {
+        return PyStackRef_NULL;
+    }
+    PyDictValues *wv = _PyObject_InlineValues(wrap_obj);
+    wv->values[plan->wrap_slot_idx] = Py_NewRef(val);
+    _PyDictValues_AddToInsertionOrder(wv, plan->wrap_slot_idx);
+    return PyStackRef_FromPyObjectSteal(wrap_obj);
+}
+
+#define _PyEval_TRY_PAGERANK_ENTRY(tstate, frame, oparg) \
+    do { \
+        if (__builtin_expect((oparg) == 24 && !_PyEval_IsJitTracing(), 0)) { \
+            _PyFrame_SetStackPointer((frame), stack_pointer); \
+            _PyFrame_StackPointerValidate((frame)); \
+            int _pr_rc = _PyEval_TryFastPageRankEntry((tstate), (frame)); \
+            _PyFrame_StackPointerInvalidate((frame)); \
+            if (_pr_rc > 0) { \
+                if (_pr_rc == 2) { \
+                    next_instr += 685; \
+                    DISPATCH(); \
+                } \
+                stack_pointer[0] = PyStackRef_None; \
+                stack_pointer[1] = PyStackRef_None; \
+                stack_pointer += 2; \
+                next_instr += 678; \
+                DISPATCH(); \
+            } \
+            if (_pr_rc < 0) { \
+                JUMP_TO_LABEL(error); \
+            } \
+        } \
+    } while (0)
 
 static inline Py_ALWAYS_INLINE int
 _PyEval_InlineMathGuard(PyObject *left_o, PyObject *right_o, int oparg)
@@ -1580,6 +1827,9 @@ _PyEval_BinaryOpExtendGuardFast(_PyBinaryOpSpecializationDescr *d,
 {
     if (d->result_unique == 2) {
         return _PyEval_InlineMathGuard(left_o, right_o, oparg);
+    }
+    if (d->result_unique == 3) {
+        return _PyEval_InlineGetItemGuard(left_o, right_o);
     }
     if (d->guard == NULL) {
         return Py_TYPE(left_o) == d->lhs_type && Py_TYPE(right_o) == d->rhs_type;
@@ -2249,6 +2499,9 @@ _PyEval_BinaryOpExtendFast(_PyBinaryOpSpecializationDescr *d,
     }
     if (d->result_unique == 2) {
         return _PyEval_InlineMathExec(pleft, pright, left_o, right_o, oparg);
+    }
+    if (d->result_unique == 3) {
+        return _PyEval_InlineGetItemExec(pleft, pright, left_o, right_o);
     }
     PyObject *res_o = d->action(left_o, right_o);
     if (res_o == NULL) {

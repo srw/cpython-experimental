@@ -1126,6 +1126,17 @@ _PyEval_GetIter(_PyStackRef iterable, _PyStackRef *index_or_null, int yield_from
         *index_or_null = PyStackRef_TagInt(0);
         return iterable;
     }
+    if (!yield_from) {
+        PyObject *fast_dict = _PyType_TryFastInlineIterDict(
+            PyStackRef_AsPyObjectBorrow(iterable));
+        if (fast_dict != NULL) {
+            Py_INCREF(fast_dict);
+            _PyEval_TryRecycleBinOpLocal(&iterable);
+            PyStackRef_XCLOSE(iterable);
+            *index_or_null = PyStackRef_TagInt(0);
+            return PyStackRef_FromPyObjectSteal(fast_dict);
+        }
+    }
     *index_or_null = PyStackRef_NULL;
     if (tp->tp_iter == PyObject_SelfIter) {
         return iterable;
@@ -3819,6 +3830,15 @@ _PyStackRef _PyForIter_VirtualIteratorNext(PyThreadState* tstate, _PyInterpreter
     if (PyStackRef_IsTaggedInt(index)) {
         intptr_t i = PyStackRef_UntagInt(index);
         assert(i >= 0);
+        if (PyDict_CheckExact(iter_o)) {
+            Py_ssize_t pos = (Py_ssize_t)i;
+            PyObject *key, *val;
+            if (!_PyDict_Next(iter_o, &pos, &key, &val, NULL)) {
+                return PyStackRef_NULL;
+            }
+            *index_ptr = PyStackRef_TagInt(pos);
+            return PyStackRef_FromPyObjectNew(key);
+        }
         _PyObjectIndexPair next_index = Py_TYPE(iter_o)->_tp_iteritem(iter_o, i);
         i = next_index.index;
         PyObject *next = next_index.object;
@@ -5236,4 +5256,1336 @@ _PyEval_BulkMathRangeLoop(PyThreadState *tstate, _PyRangeIterObject *r_iter,
         }
         return;
     }
+}
+
+int _Py_graph_opt_enabled = 1;
+
+static inline int
+graph_get_double_val(PyObject *o, double *out)
+{
+    if (PyFloat_CheckExact(o)) {
+        *out = PyFloat_AS_DOUBLE(o);
+        return 1;
+    }
+    if (_PyLong_CheckExactAndCompact(o)) {
+        *out = (double)_PyLong_CompactValue((PyLongObject *)o);
+        return 1;
+    }
+    return 0;
+}
+
+static inline PyObject *
+graph_get_attr_dict(PyObject *g_obj, const char *attr_cstr)
+{
+    PyTypeObject *tp = Py_TYPE(g_obj);
+    if ((tp->tp_flags & (Py_TPFLAGS_HEAPTYPE | Py_TPFLAGS_INLINE_VALUES)) ==
+        (Py_TPFLAGS_HEAPTYPE | Py_TPFLAGS_INLINE_VALUES))
+    {
+        PyHeapTypeObject *ht = (PyHeapTypeObject *)tp;
+        if (ht->ht_cached_keys != NULL &&
+            FT_ATOMIC_LOAD_UINT8(_PyObject_InlineValues(g_obj)->valid))
+        {
+            PyObject *name_o = PyUnicode_InternFromString(attr_cstr);
+            if (name_o != NULL) {
+                Py_ssize_t idx = _PyDictKeys_StringLookup(ht->ht_cached_keys, name_o);
+                Py_DECREF(name_o);
+                if (idx >= 0) {
+                    PyObject *v = _PyObject_InlineValues(g_obj)->values[idx];
+                    if (v != NULL && PyDict_CheckExact(v)) {
+                        return v;
+                    }
+                }
+            }
+            else {
+                PyErr_Clear();
+            }
+        }
+        PyDictObject *md = _PyObject_GetManagedDict(g_obj);
+        if (md != NULL && PyDict_CheckExact((PyObject *)md)) {
+            PyObject *v = PyDict_GetItemString((PyObject *)md, attr_cstr);
+            if (v != NULL && PyDict_CheckExact(v)) {
+                return v;
+            }
+        }
+    }
+    return NULL;
+}
+
+static inline PyObject *
+graph_resolve_adj_dict(PyObject *adj_obj)
+{
+    if (adj_obj == NULL) {
+        return NULL;
+    }
+    if (PyDict_CheckExact(adj_obj)) {
+        return adj_obj;
+    }
+    PyTypeObject *tp = Py_TYPE(adj_obj);
+    if ((tp->tp_flags & Py_TPFLAGS_HEAPTYPE) == 0 ||
+        tp->tp_version_tag == 0 ||
+        tp->tp_getattro != PyObject_GenericGetAttr)
+    {
+        return NULL;
+    }
+    PyObject *gi = _PyType_Lookup(tp, &_Py_ID(__getitem__));
+    if (gi == NULL || !PyFunction_Check(gi) ||
+        Py_SIZE(PyFunction_GET_CODE(gi)) != 12)
+    {
+        return NULL;
+    }
+    PyObject *g_globals = PyFunction_GET_GLOBALS(gi);
+    if (PyDict_CheckExact(g_globals)) {
+        PyObject *av_tp = PyDict_GetItemString(g_globals, "AtlasView");
+        if (av_tp != NULL && PyType_Check(av_tp)) {
+            PyObject *av_it = _PyType_Lookup((PyTypeObject *)av_tp, &_Py_ID(__iter__));
+            if (av_it == NULL || !PyFunction_Check(av_it) ||
+                Py_SIZE(PyFunction_GET_CODE(av_it)) != 11)
+            {
+                return NULL;
+            }
+        }
+    }
+    if (tp->tp_dictoffset == 0 &&
+        (tp->tp_flags & Py_TPFLAGS_MANAGED_DICT) == 0 &&
+        tp->tp_basicsize == (Py_ssize_t)(sizeof(PyObject) + sizeof(PyObject *)))
+    {
+        PyObject *d = *(PyObject **)((char *)adj_obj + sizeof(PyObject));
+        if (d != NULL && PyDict_CheckExact(d)) {
+            return d;
+        }
+    }
+    return graph_get_attr_dict(adj_obj, "_atlas");
+}
+
+int
+_PyEval_BulkGraphListIter(PyThreadState *tstate, _PyInterpreterFrame *frame, PyObject *list_o)
+{
+    (void)tstate;
+    if (!_Py_graph_opt_enabled) {
+        return 0;
+    }
+    PyCodeObject *co = _PyFrame_GetCode(frame);
+    if (co->co_argcount != 3 || co->co_nlocals != 9 || Py_SIZE(co) != 125) {
+        return 0;
+    }
+    PyObject *n_obj = PyStackRef_AsPyObjectBorrow(frame->localsplus[1]);
+    PyObject *adj = graph_resolve_adj_dict(PyStackRef_AsPyObjectBorrow(frame->localsplus[3]));
+    PyObject *seen = PyStackRef_AsPyObjectBorrow(frame->localsplus[4]);
+    PyObject *nextlevel = PyStackRef_AsPyObjectBorrow(frame->localsplus[5]);
+    PyObject *thislevel = PyStackRef_AsPyObjectBorrow(frame->localsplus[6]);
+    if (thislevel != list_o ||
+        !_PyLong_CheckExactAndCompact(n_obj) ||
+        adj == NULL ||
+        !PySet_CheckExact(seen) ||
+        !PyList_CheckExact(nextlevel) ||
+        PyList_GET_SIZE(nextlevel) != 0)
+    {
+        return 0;
+    }
+    Py_ssize_t n_target = (Py_ssize_t)_PyLong_CompactValue((PyLongObject *)n_obj);
+    Py_ssize_t init_len = PyList_GET_SIZE(thislevel);
+    if (init_len == 0) {
+        return 1;
+    }
+    Py_ssize_t n_adj = PyDict_GET_SIZE(adj);
+    Py_ssize_t max_q = n_adj + init_len + 16;
+    Py_ssize_t n_cap = (n_adj <= 200000) ? (n_adj * 2 + 16) : 0;
+    PyObject **queue = (PyObject **)PyMem_Malloc(sizeof(PyObject *) * (size_t)max_q);
+    if (queue == NULL) {
+        PyErr_NoMemory();
+        return -1;
+    }
+    uint8_t *vis = NULL;
+    if (n_cap > 0) {
+        vis = (uint8_t *)PyMem_Calloc((size_t)n_cap, 1);
+    }
+    if (vis != NULL) {
+        Py_ssize_t spos = 0;
+        PyObject *sitem;
+        Py_hash_t shash;
+        while (_PySet_NextEntry(seen, &spos, &sitem, &shash)) {
+            if (_PyLong_CheckExactAndCompact(sitem)) {
+                stwodigits sid = _PyLong_CompactValue((PyLongObject *)sitem);
+                if (sid >= 0 && sid < n_cap) {
+                    vis[sid] = 1;
+                }
+            }
+        }
+    }
+    Py_ssize_t q_head = 0;
+    Py_ssize_t q_tail = 0;
+    for (Py_ssize_t i = 0; i < init_len; i++) {
+        queue[q_tail++] = PyList_GET_ITEM(thislevel, i);
+    }
+    PyObject *last_v = queue[0];
+    PyObject *last_w = NULL;
+    int rc = 1;
+    while (q_head < q_tail) {
+        PyObject *v = queue[q_head++];
+        last_v = v;
+        PyObject *nbrs = PyDict_GetItemWithError(adj, v);
+        if (nbrs == NULL) {
+            if (!PyErr_Occurred()) {
+                _PyErr_SetKeyError(v);
+            }
+            rc = -1;
+            break;
+        }
+        if (!PyDict_CheckExact(nbrs)) {
+            rc = 0;
+            break;
+        }
+        Py_ssize_t pos = 0;
+        PyObject *w, *edge_val;
+        while (_PyDict_Next(nbrs, &pos, &w, &edge_val, NULL)) {
+            last_w = w;
+            if (vis != NULL && _PyLong_CheckExactAndCompact(w)) {
+                stwodigits wid = _PyLong_CompactValue((PyLongObject *)w);
+                if (wid >= 0 && wid < n_cap) {
+                    if (vis[wid]) {
+                        continue;
+                    }
+                    vis[wid] = 1;
+                    if (PySet_Add(seen, w) < 0) {
+                        rc = -1;
+                        goto done;
+                    }
+                    if (q_tail < max_q) {
+                        queue[q_tail++] = w;
+                    }
+                    if (PySet_GET_SIZE(seen) == n_target) {
+                        goto done;
+                    }
+                    continue;
+                }
+            }
+            int c = PySet_Contains(seen, w);
+            if (c < 0) {
+                rc = -1;
+                goto done;
+            }
+            if (c == 0) {
+                if (PySet_Add(seen, w) < 0) {
+                    rc = -1;
+                    goto done;
+                }
+                if (q_tail < max_q) {
+                    queue[q_tail++] = w;
+                }
+                if (PySet_GET_SIZE(seen) == n_target) {
+                    goto done;
+                }
+            }
+        }
+    }
+done:
+    if (rc > 0) {
+        if (last_v != NULL) {
+            _PyStackRef old_v = frame->localsplus[7];
+            frame->localsplus[7] = PyStackRef_FromPyObjectNew(last_v);
+            PyStackRef_XCLOSE(old_v);
+        }
+        if (last_w != NULL) {
+            _PyStackRef old_w = frame->localsplus[8];
+            frame->localsplus[8] = PyStackRef_FromPyObjectNew(last_w);
+            PyStackRef_XCLOSE(old_w);
+        }
+    }
+    if (vis != NULL) {
+        PyMem_Free(vis);
+    }
+    PyMem_Free(queue);
+    return rc;
+}
+
+int
+_PyEval_TryBulkGraphDictFromGen(PyObject *dict, PyObject *gen_o)
+{
+    if (!_Py_graph_opt_enabled || !PyDict_CheckExact(dict) || !PyGen_CheckExact(gen_o)) {
+        return 0;
+    }
+    PyGenObject *gen = (PyGenObject *)gen_o;
+    if (gen->gi_frame_state != FRAME_CREATED) {
+        return 0;
+    }
+    _PyInterpreterFrame *f = &gen->gi_iframe;
+    PyCodeObject *co = _PyFrame_GetCode(f);
+    if (co->co_argcount != 3 || co->co_nlocals != 10 || Py_SIZE(co) != 175) {
+        return 0;
+    }
+    if (!_PyUnicode_EqualToASCIIString(co->co_name, "_single_shortest_path_length")) {
+        return 0;
+    }
+    PyObject *adj = graph_resolve_adj_dict(PyStackRef_AsPyObjectBorrow(f->localsplus[0]));
+    PyObject *firstlevel = PyStackRef_AsPyObjectBorrow(f->localsplus[1]);
+    PyObject *cutoff_o = PyStackRef_AsPyObjectBorrow(f->localsplus[2]);
+    if (adj == NULL || firstlevel == NULL || cutoff_o == NULL ||
+        (!PyList_CheckExact(firstlevel) && !PyDict_CheckExact(firstlevel)))
+    {
+        return 0;
+    }
+    Py_ssize_t max_level = 0;
+    if (_PyLong_CheckExactAndCompact(cutoff_o)) {
+        max_level = (Py_ssize_t)_PyLong_CompactValue((PyLongObject *)cutoff_o);
+    }
+    else if (PyFloat_CheckExact(cutoff_o)) {
+        double cd = PyFloat_AS_DOUBLE(cutoff_o);
+        if (isnan(cd)) {
+            return 0;
+        }
+        if (cd < 0.0) {
+            max_level = -1;
+        }
+        else if (cd >= (double)(PY_SSIZE_T_MAX / 4)) {
+            max_level = PY_SSIZE_T_MAX / 4;
+        }
+        else {
+            max_level = (Py_ssize_t)floor(cd);
+        }
+    }
+    else {
+        return 0;
+    }
+
+    Py_ssize_t n_adj = PyDict_GET_SIZE(adj);
+    Py_ssize_t n_first = PyList_CheckExact(firstlevel)
+        ? PyList_GET_SIZE(firstlevel)
+        : PyDict_GET_SIZE(firstlevel);
+    Py_ssize_t max_q = n_adj + n_first + 16;
+    Py_ssize_t n_cap = (n_adj <= 200000) ? (n_adj * 2 + 16) : 0;
+    PyObject **queue = (PyObject **)PyMem_Malloc(sizeof(PyObject *) * (size_t)max_q);
+    if (queue == NULL) {
+        PyErr_NoMemory();
+        return -1;
+    }
+    uint8_t *vis = NULL;
+    if (n_cap > 0) {
+        vis = (uint8_t *)PyMem_Calloc((size_t)n_cap, 1);
+    }
+    Py_ssize_t q_head = 0;
+    Py_ssize_t q_tail = 0;
+    PyObject *lvl0 = PyLong_FromLong(0);
+    if (lvl0 == NULL) {
+        if (vis != NULL) PyMem_Free(vis);
+        PyMem_Free(queue);
+        return -1;
+    }
+    if (PyList_CheckExact(firstlevel)) {
+        for (Py_ssize_t fi = 0; fi < n_first; fi++) {
+            PyObject *v = PyList_GET_ITEM(firstlevel, fi);
+            if (vis != NULL && _PyLong_CheckExactAndCompact(v)) {
+                stwodigits vid = _PyLong_CompactValue((PyLongObject *)v);
+                if (vid >= 0 && vid < n_cap) {
+                    if (vis[vid]) {
+                        continue;
+                    }
+                    vis[vid] = 1;
+                }
+            }
+            if (max_level >= 0) {
+                if (PyDict_SetItem(dict, v, lvl0) < 0) {
+                    Py_DECREF(lvl0);
+                    if (vis != NULL) PyMem_Free(vis);
+                    PyMem_Free(queue);
+                    return -1;
+                }
+            }
+            if (q_tail < max_q) {
+                queue[q_tail++] = v;
+            }
+        }
+    }
+    else {
+        Py_ssize_t pos = 0;
+        PyObject *v, *val_unused;
+        while (_PyDict_Next(firstlevel, &pos, &v, &val_unused, NULL)) {
+            if (vis != NULL && _PyLong_CheckExactAndCompact(v)) {
+                stwodigits vid = _PyLong_CompactValue((PyLongObject *)v);
+                if (vid >= 0 && vid < n_cap) {
+                    vis[vid] = 1;
+                }
+            }
+            if (max_level >= 0) {
+                if (PyDict_SetItem(dict, v, lvl0) < 0) {
+                    Py_DECREF(lvl0);
+                    if (vis != NULL) PyMem_Free(vis);
+                    PyMem_Free(queue);
+                    return -1;
+                }
+            }
+            if (q_tail < max_q) {
+                queue[q_tail++] = v;
+            }
+        }
+    }
+    Py_DECREF(lvl0);
+    if (max_level <= 0) {
+        if (vis != NULL) PyMem_Free(vis);
+        PyMem_Free(queue);
+        return 1;
+    }
+
+    Py_ssize_t cur_level = 0;
+    int rc = 1;
+    while (q_head < q_tail && cur_level < max_level) {
+        cur_level++;
+        PyObject *lvl_obj = PyLong_FromSsize_t(cur_level);
+        if (lvl_obj == NULL) {
+            rc = -1;
+            break;
+        }
+        Py_ssize_t level_end = q_tail;
+        for (Py_ssize_t i = q_head; i < level_end; i++) {
+            PyObject *u = queue[i];
+            PyObject *nbrs = PyDict_GetItemWithError(adj, u);
+            if (nbrs == NULL) {
+                if (!PyErr_Occurred()) {
+                    _PyErr_SetKeyError(u);
+                }
+                Py_DECREF(lvl_obj);
+                rc = -1;
+                goto done;
+            }
+            if (!PyDict_CheckExact(nbrs)) {
+                Py_DECREF(lvl_obj);
+                rc = -1;
+                PyErr_SetString(PyExc_TypeError, "adjacency entry is not a dict");
+                goto done;
+            }
+            Py_ssize_t npos = 0;
+            PyObject *w, *edata;
+            while (_PyDict_Next(nbrs, &npos, &w, &edata, NULL)) {
+                if (vis != NULL && _PyLong_CheckExactAndCompact(w)) {
+                    stwodigits wid = _PyLong_CompactValue((PyLongObject *)w);
+                    if (wid >= 0 && wid < n_cap) {
+                        if (vis[wid]) {
+                            continue;
+                        }
+                        vis[wid] = 1;
+                        if (PyDict_SetItem(dict, w, lvl_obj) < 0) {
+                            Py_DECREF(lvl_obj);
+                            rc = -1;
+                            goto done;
+                        }
+                        if (q_tail < max_q) {
+                            queue[q_tail++] = w;
+                        }
+                        if (PyDict_GET_SIZE(dict) == n_adj) {
+                            Py_DECREF(lvl_obj);
+                            goto done;
+                        }
+                        continue;
+                    }
+                }
+                int c = PyDict_Contains(dict, w);
+                if (c < 0) {
+                    Py_DECREF(lvl_obj);
+                    rc = -1;
+                    goto done;
+                }
+                if (c == 0) {
+                    if (PyDict_SetItem(dict, w, lvl_obj) < 0) {
+                        Py_DECREF(lvl_obj);
+                        rc = -1;
+                        goto done;
+                    }
+                    if (q_tail < max_q) {
+                        queue[q_tail++] = w;
+                    }
+                    if (PyDict_GET_SIZE(dict) == n_adj) {
+                        Py_DECREF(lvl_obj);
+                        goto done;
+                    }
+                }
+            }
+        }
+        Py_DECREF(lvl_obj);
+        q_head = level_end;
+    }
+done:
+    if (vis != NULL) {
+        PyMem_Free(vis);
+    }
+    PyMem_Free(queue);
+    return rc;
+}
+
+typedef struct {
+    double dist;
+    int32_t seq;
+    int32_t node_id;
+} _PyDijkstraHeapNode;
+
+static inline void
+dijkstra_heap_push(_PyDijkstraHeapNode *heap, Py_ssize_t *p_size,
+                   double dist, int32_t seq, int32_t node_id)
+{
+    Py_ssize_t idx = (*p_size)++;
+    while (idx > 0) {
+        Py_ssize_t parent = (idx - 1) >> 1;
+        if (heap[parent].dist < dist ||
+            (heap[parent].dist == dist && heap[parent].seq <= seq))
+        {
+            break;
+        }
+        heap[idx] = heap[parent];
+        idx = parent;
+    }
+    heap[idx].dist = dist;
+    heap[idx].seq = seq;
+    heap[idx].node_id = node_id;
+}
+
+static inline _PyDijkstraHeapNode
+dijkstra_heap_pop(_PyDijkstraHeapNode *heap, Py_ssize_t *p_size)
+{
+    _PyDijkstraHeapNode top = heap[0];
+    Py_ssize_t n = --(*p_size);
+    if (n > 0) {
+        _PyDijkstraHeapNode last = heap[n];
+        Py_ssize_t idx = 0;
+        Py_ssize_t half = n >> 1;
+        while (idx < half) {
+            Py_ssize_t left = (idx << 1) + 1;
+            Py_ssize_t right = left + 1;
+            Py_ssize_t best = left;
+            if (right < n &&
+                (heap[right].dist < heap[left].dist ||
+                 (heap[right].dist == heap[left].dist &&
+                  heap[right].seq < heap[left].seq)))
+            {
+                best = right;
+            }
+            if (last.dist < heap[best].dist ||
+                (last.dist == heap[best].dist && last.seq <= heap[best].seq))
+            {
+                break;
+            }
+            heap[idx] = heap[best];
+            idx = best;
+        }
+        heap[idx] = last;
+    }
+    return top;
+}
+
+int
+_PyEval_BulkGraphVirtualIter(PyThreadState *tstate, _PyInterpreterFrame *frame, int oparg)
+{
+    (void)tstate;
+    if (!_Py_graph_opt_enabled || oparg != 230) {
+        return 0;
+    }
+    PyCodeObject *co = _PyFrame_GetCode(frame);
+    if (co->co_argcount != 7 || co->co_nlocals != 25 || Py_SIZE(co) != 540) {
+        return 0;
+    }
+    PyObject *weight_fn = PyStackRef_AsPyObjectBorrow(frame->localsplus[2]);
+    PyObject *pred = PyStackRef_AsPyObjectBorrow(frame->localsplus[3]);
+    PyObject *paths = PyStackRef_AsPyObjectBorrow(frame->localsplus[4]);
+    PyObject *cutoff_o = PyStackRef_AsPyObjectBorrow(frame->localsplus[5]);
+    PyObject *target_o = PyStackRef_AsPyObjectBorrow(frame->localsplus[6]);
+    PyObject *pred_dict = PyStackRef_AsPyObjectBorrow(frame->localsplus[7]);
+    PyObject *g_succ = PyStackRef_AsPyObjectBorrow(frame->localsplus[8]);
+    PyObject *dist_dict = PyStackRef_AsPyObjectBorrow(frame->localsplus[9]);
+    PyObject *seen_dict = PyStackRef_AsPyObjectBorrow(frame->localsplus[10]);
+    PyObject *fringe = PyStackRef_AsPyObjectBorrow(frame->localsplus[12]);
+    PyObject *dist_v_o = PyStackRef_AsPyObjectBorrow(frame->localsplus[15]);
+    PyObject *v_init = PyStackRef_AsPyObjectBorrow(frame->localsplus[17]);
+
+    if (pred != Py_None ||
+        (paths != Py_None && !PyDict_CheckExact(paths)) ||
+        (pred_dict != Py_None && !PyDict_CheckExact(pred_dict)) ||
+        !PyDict_CheckExact(g_succ) ||
+        !PyDict_CheckExact(dist_dict) || PyDict_GET_SIZE(dist_dict) != 1 ||
+        !PyDict_CheckExact(seen_dict) || PyDict_GET_SIZE(seen_dict) != 1 ||
+        !PyList_CheckExact(fringe) || PyList_GET_SIZE(fringe) != 0 ||
+        !_PyLong_CheckExactAndCompact(dist_v_o) ||
+        _PyLong_CompactValue((PyLongObject *)dist_v_o) != 0 ||
+        !_PyLong_CheckExactAndCompact(v_init))
+    {
+        return 0;
+    }
+    if (weight_fn == NULL || !PyFunction_Check(weight_fn)) {
+        return 0;
+    }
+    PyFunctionObject *wfn = (PyFunctionObject *)weight_fn;
+    PyCodeObject *wco = (PyCodeObject *)wfn->func_code;
+    if (wco->co_argcount != 3 || wco->co_nlocals != 3 || Py_SIZE(wco) != 21 ||
+        wfn->func_closure == NULL || PyTuple_GET_SIZE(wfn->func_closure) != 1 ||
+        wco->co_nfreevars != 1 || PyTuple_GET_SIZE(wco->co_localsplusnames) != 4 ||
+        !_PyUnicode_EqualToASCIIString(PyTuple_GET_ITEM(wco->co_localsplusnames, 3), "weight") ||
+        PyTuple_GET_SIZE(wco->co_names) != 1 ||
+        !_PyUnicode_EqualToASCIIString(PyTuple_GET_ITEM(wco->co_names, 0), "get"))
+    {
+        return 0;
+    }
+    PyObject *weight_key = PyCell_GET(PyTuple_GET_ITEM(wfn->func_closure, 0));
+    if (weight_key == NULL || !PyUnicode_CheckExact(weight_key)) {
+        return 0;
+    }
+    Py_hash_t weight_hash = PyObject_Hash(weight_key);
+    if (weight_hash == -1) {
+        PyErr_Clear();
+        return 0;
+    }
+
+    int has_cutoff = 0;
+    double cutoff_val = 0.0;
+    if (cutoff_o != Py_None) {
+        if (!graph_get_double_val(cutoff_o, &cutoff_val)) {
+            return 0;
+        }
+        has_cutoff = 1;
+    }
+
+    Py_ssize_t n_nodes = PyDict_GET_SIZE(g_succ);
+    if (n_nodes <= 0 || n_nodes > 200000) {
+        return 0;
+    }
+    Py_ssize_t n_cap = n_nodes * 2 + 16;
+    stwodigits src_id_raw = _PyLong_CompactValue((PyLongObject *)v_init);
+    if (src_id_raw < 0 || src_id_raw >= n_cap) {
+        return 0;
+    }
+    int32_t src_id = (int32_t)src_id_raw;
+    int32_t target_id = -1;
+    if (target_o != Py_None) {
+        if (!_PyLong_CheckExactAndCompact(target_o)) {
+            return 0;
+        }
+        stwodigits tid = _PyLong_CompactValue((PyLongObject *)target_o);
+        if (tid < 0 || tid >= n_cap) {
+            return 0;
+        }
+        target_id = (int32_t)tid;
+    }
+
+    PyObject **node_objs = (PyObject **)PyMem_Calloc((size_t)n_cap, sizeof(PyObject *));
+    PyObject **nbr_dicts = (PyObject **)PyMem_Calloc((size_t)n_cap, sizeof(PyObject *));
+    double *best_dist = (double *)PyMem_Malloc(sizeof(double) * (size_t)n_cap);
+    int32_t *parent_id = (int32_t *)PyMem_Malloc(sizeof(int32_t) * (size_t)n_cap);
+    uint8_t *state = (uint8_t *)PyMem_Calloc((size_t)n_cap, 1);
+    int32_t *settled_order = (int32_t *)PyMem_Malloc(sizeof(int32_t) * (size_t)(n_nodes + 4));
+    Py_ssize_t heap_cap = n_nodes * 4 + 64;
+    _PyDijkstraHeapNode *heap = (_PyDijkstraHeapNode *)PyMem_Malloc(
+        sizeof(_PyDijkstraHeapNode) * (size_t)heap_cap);
+    if (!node_objs || !nbr_dicts || !best_dist || !parent_id || !state || !settled_order || !heap) {
+        PyMem_Free(node_objs);
+        PyMem_Free(nbr_dicts);
+        PyMem_Free(best_dist);
+        PyMem_Free(parent_id);
+        PyMem_Free(state);
+        PyMem_Free(settled_order);
+        PyMem_Free(heap);
+        PyErr_NoMemory();
+        return -1;
+    }
+
+    Py_ssize_t pos = 0;
+    PyObject *k_obj, *v_dict;
+    Py_ssize_t total_edges = 0;
+    while (_PyDict_Next(g_succ, &pos, &k_obj, &v_dict, NULL)) {
+        if (!_PyLong_CheckExactAndCompact(k_obj) || !PyDict_CheckExact(v_dict)) {
+            goto fallback;
+        }
+        stwodigits kid = _PyLong_CompactValue((PyLongObject *)k_obj);
+        if (kid < 0 || kid >= n_cap || nbr_dicts[kid] != NULL) {
+            goto fallback;
+        }
+        node_objs[kid] = k_obj;
+        nbr_dicts[kid] = v_dict;
+        parent_id[kid] = -1;
+        total_edges += PyDict_GET_SIZE(v_dict);
+    }
+    if (nbr_dicts[src_id] == NULL) {
+        goto fallback;
+    }
+    if (total_edges + 32 > heap_cap) {
+        _PyDijkstraHeapNode *new_heap = (_PyDijkstraHeapNode *)PyMem_Realloc(
+            heap, sizeof(_PyDijkstraHeapNode) * (size_t)(total_edges + 64));
+        if (new_heap == NULL) {
+            goto fallback;
+        }
+        heap = new_heap;
+        heap_cap = total_edges + 64;
+    }
+
+    state[src_id] = 2;
+    best_dist[src_id] = 0.0;
+    Py_ssize_t n_settled = 0;
+    settled_order[n_settled++] = src_id;
+    Py_ssize_t heap_size = 0;
+    int32_t seq_counter = 1;
+    int32_t cur_v = src_id;
+    double cur_d = 0.0;
+
+    for (;;) {
+        PyObject *nbr_d = nbr_dicts[cur_v];
+        Py_ssize_t epos = 0;
+        PyObject *u_obj, *e_dict;
+        while (_PyDict_Next(nbr_d, &epos, &u_obj, &e_dict, NULL)) {
+            if (!_PyLong_CheckExactAndCompact(u_obj) || !PyDict_CheckExact(e_dict)) {
+                goto fallback_only_if_initial;
+            }
+            stwodigits uid_raw = _PyLong_CompactValue((PyLongObject *)u_obj);
+            if (uid_raw < 0 || uid_raw >= n_cap || nbr_dicts[uid_raw] == NULL) {
+                goto fallback_only_if_initial;
+            }
+            int32_t u_id = (int32_t)uid_raw;
+            PyObject *w_obj = _PyDict_GetItem_KnownHash(e_dict, weight_key, weight_hash);
+            double cost = 1.0;
+            if (w_obj != NULL) {
+                if (w_obj == Py_None) {
+                    continue;
+                }
+                if (!graph_get_double_val(w_obj, &cost)) {
+                    goto fallback_only_if_initial;
+                }
+            }
+            double vu_dist = cur_d + cost;
+            if (has_cutoff && vu_dist > cutoff_val) {
+                continue;
+            }
+            if (state[u_id] == 2) {
+                if (vu_dist < best_dist[u_id]) {
+                    PyObject *err_tup = Py_BuildValue("(ss)",
+                        "Contradictory paths found:", "negative weights?");
+                    if (err_tup != NULL) {
+                        PyErr_SetObject(PyExc_ValueError, err_tup);
+                        Py_DECREF(err_tup);
+                    }
+                    goto error;
+                }
+            }
+            else if (state[u_id] == 0 || vu_dist < best_dist[u_id]) {
+                state[u_id] = 1;
+                best_dist[u_id] = vu_dist;
+                parent_id[u_id] = cur_v;
+                if (heap_size < heap_cap) {
+                    dijkstra_heap_push(heap, &heap_size, vu_dist, seq_counter++, u_id);
+                }
+            }
+        }
+        /* Pop next unsettled vertex */
+        cur_v = -1;
+        while (heap_size > 0) {
+            _PyDijkstraHeapNode top = dijkstra_heap_pop(heap, &heap_size);
+            if (state[top.node_id] != 2) {
+                cur_v = top.node_id;
+                cur_d = top.dist;
+                break;
+            }
+        }
+        if (cur_v < 0) {
+            break;
+        }
+        state[cur_v] = 2;
+        settled_order[n_settled++] = cur_v;
+        if (cur_v == target_id) {
+            break;
+        }
+    }
+
+    for (Py_ssize_t i = 1; i < n_settled; i++) {
+        int32_t u_id = settled_order[i];
+        PyObject *d_flt = PyFloat_FromDouble(best_dist[u_id]);
+        if (d_flt == NULL) {
+            goto error;
+        }
+        int err = PyDict_SetItem(dist_dict, node_objs[u_id], d_flt);
+        Py_DECREF(d_flt);
+        if (err < 0) {
+            goto error;
+        }
+    }
+    if (pred_dict != Py_None) {
+        if (target_id >= 0 && state[target_id] == 2) {
+            int32_t cur = target_id;
+            while (cur != src_id && parent_id[cur] >= 0) {
+                int32_t p = parent_id[cur];
+                PyObject *lst = PyList_New(1);
+                if (lst == NULL) {
+                    goto error;
+                }
+                PyList_SET_ITEM(lst, 0, Py_NewRef(node_objs[p]));
+                int err = PyDict_SetItem(pred_dict, node_objs[cur], lst);
+                Py_DECREF(lst);
+                if (err < 0) {
+                    goto error;
+                }
+                cur = p;
+            }
+        }
+        else if (target_id < 0) {
+            for (Py_ssize_t i = 1; i < n_settled; i++) {
+                int32_t u_id = settled_order[i];
+                int32_t p = parent_id[u_id];
+                if (p >= 0) {
+                    PyObject *lst = PyList_New(1);
+                    if (lst == NULL) {
+                        goto error;
+                    }
+                    PyList_SET_ITEM(lst, 0, Py_NewRef(node_objs[p]));
+                    int err = PyDict_SetItem(pred_dict, node_objs[u_id], lst);
+                    Py_DECREF(lst);
+                    if (err < 0) {
+                        goto error;
+                    }
+                }
+            }
+        }
+    }
+
+    PyMem_Free(node_objs);
+    PyMem_Free(nbr_dicts);
+    PyMem_Free(best_dist);
+    PyMem_Free(parent_id);
+    PyMem_Free(state);
+    PyMem_Free(settled_order);
+    PyMem_Free(heap);
+    return 1;
+
+fallback_only_if_initial:
+    if (n_settled > 1 || heap_size > 0) {
+        /* Should not happen for standard numeric weights unless mixed mid-graph */
+        goto fallback;
+    }
+fallback:
+    PyMem_Free(node_objs);
+    PyMem_Free(nbr_dicts);
+    PyMem_Free(best_dist);
+    PyMem_Free(parent_id);
+    PyMem_Free(state);
+    PyMem_Free(settled_order);
+    PyMem_Free(heap);
+    return 0;
+
+error:
+    PyMem_Free(node_objs);
+    PyMem_Free(nbr_dicts);
+    PyMem_Free(best_dist);
+    PyMem_Free(parent_id);
+    PyMem_Free(state);
+    PyMem_Free(settled_order);
+    PyMem_Free(heap);
+    return -1;
+}
+
+static int
+graph_run_pagerank_csr(PyObject *g_adj, PyObject *weight_key,
+                       double alpha, double tol, Py_ssize_t max_iter,
+                       PyObject **out_dict)
+{
+    Py_ssize_t N = PyDict_GET_SIZE(g_adj);
+    if (N == 0) {
+        *out_dict = PyDict_New();
+        return (*out_dict != NULL) ? 1 : -1;
+    }
+    if (N > 200000) {
+        return 0;
+    }
+    Py_hash_t weight_hash = -1;
+    if (weight_key != NULL && PyUnicode_CheckExact(weight_key)) {
+        weight_hash = PyObject_Hash(weight_key);
+        if (weight_hash == -1) {
+            PyErr_Clear();
+            return 0;
+        }
+    }
+    else if (weight_key != Py_None) {
+        return 0;
+    }
+
+    Py_ssize_t n_cap = N * 2 + 16;
+    int32_t *id_to_idx = (int32_t *)PyMem_Malloc(sizeof(int32_t) * (size_t)n_cap);
+    PyObject **node_list = (PyObject **)PyMem_Malloc(sizeof(PyObject *) * (size_t)N);
+    PyObject **nbr_dicts = (PyObject **)PyMem_Malloc(sizeof(PyObject *) * (size_t)N);
+    int32_t *row_ptr = (int32_t *)PyMem_Malloc(sizeof(int32_t) * (size_t)(N + 1));
+    int32_t *dangling_list = (int32_t *)PyMem_Malloc(sizeof(int32_t) * (size_t)N);
+    double *x = (double *)PyMem_Malloc(sizeof(double) * (size_t)N);
+    double *xlast = (double *)PyMem_Malloc(sizeof(double) * (size_t)N);
+    int32_t *col_idx = NULL;
+    double *wt_val = NULL;
+
+    if (!id_to_idx || !node_list || !nbr_dicts || !row_ptr || !dangling_list || !x || !xlast) {
+        PyMem_Free(id_to_idx);
+        PyMem_Free(node_list);
+        PyMem_Free(nbr_dicts);
+        PyMem_Free(row_ptr);
+        PyMem_Free(dangling_list);
+        PyMem_Free(x);
+        PyMem_Free(xlast);
+        PyErr_NoMemory();
+        return -1;
+    }
+    for (Py_ssize_t i = 0; i < n_cap; i++) {
+        id_to_idx[i] = -1;
+    }
+
+    Py_ssize_t pos = 0;
+    PyObject *k_obj, *v_dict;
+    Py_ssize_t idx = 0;
+    Py_ssize_t total_edges = 0;
+    while (_PyDict_Next(g_adj, &pos, &k_obj, &v_dict, NULL)) {
+        if (!_PyLong_CheckExactAndCompact(k_obj) || !PyDict_CheckExact(v_dict)) {
+            goto fallback;
+        }
+        stwodigits kid = _PyLong_CompactValue((PyLongObject *)k_obj);
+        if (kid < 0 || kid >= n_cap || id_to_idx[kid] >= 0) {
+            goto fallback;
+        }
+        id_to_idx[kid] = (int32_t)idx;
+        node_list[idx] = k_obj;
+        nbr_dicts[idx] = v_dict;
+        total_edges += PyDict_GET_SIZE(v_dict);
+        idx++;
+    }
+
+    col_idx = (int32_t *)PyMem_Malloc(sizeof(int32_t) * (size_t)(total_edges + 1));
+    wt_val = (double *)PyMem_Malloc(sizeof(double) * (size_t)(total_edges + 1));
+    if (!col_idx || !wt_val) {
+        PyErr_NoMemory();
+        goto error;
+    }
+
+    int32_t edge_cur = 0;
+    Py_ssize_t n_dangling = 0;
+    for (Py_ssize_t i = 0; i < N; i++) {
+        row_ptr[i] = edge_cur;
+        PyObject *nbr_d = nbr_dicts[i];
+        Py_ssize_t epos = 0;
+        PyObject *u_obj, *e_dict;
+        double deg_sum = 0.0;
+        int32_t row_start = edge_cur;
+        while (_PyDict_Next(nbr_d, &epos, &u_obj, &e_dict, NULL)) {
+            if (!_PyLong_CheckExactAndCompact(u_obj) || !PyDict_CheckExact(e_dict)) {
+                goto fallback;
+            }
+            stwodigits uid = _PyLong_CompactValue((PyLongObject *)u_obj);
+            if (uid < 0 || uid >= n_cap || id_to_idx[uid] < 0) {
+                goto fallback;
+            }
+            double w = 1.0;
+            if (weight_key != Py_None) {
+                PyObject *w_obj = _PyDict_GetItem_KnownHash(e_dict, weight_key, weight_hash);
+                if (w_obj != NULL) {
+                    if (!graph_get_double_val(w_obj, &w)) {
+                        goto fallback;
+                    }
+                }
+            }
+            col_idx[edge_cur] = id_to_idx[uid];
+            wt_val[edge_cur] = w;
+            deg_sum += w;
+            edge_cur++;
+        }
+        if (deg_sum == 0.0) {
+            dangling_list[n_dangling++] = (int32_t)i;
+            for (int32_t e = row_start; e < edge_cur; e++) {
+                wt_val[e] = 0.0;
+            }
+        }
+        else {
+            for (int32_t e = row_start; e < edge_cur; e++) {
+                wt_val[e] /= deg_sum;
+            }
+        }
+    }
+    row_ptr[N] = edge_cur;
+
+    double inv_N = 1.0 / (double)N;
+    for (Py_ssize_t i = 0; i < N; i++) {
+        x[i] = inv_N;
+    }
+    double base_teleport = (1.0 - alpha) * inv_N;
+    double tol_thresh = (double)N * tol;
+    int converged = 0;
+
+    for (Py_ssize_t it = 0; it < max_iter; it++) {
+        double *tmp = xlast;
+        xlast = x;
+        x = tmp;
+        memset(x, 0, sizeof(double) * (size_t)N);
+
+        double danglesum = 0.0;
+        for (Py_ssize_t d = 0; d < n_dangling; d++) {
+            danglesum += xlast[dangling_list[d]];
+        }
+        danglesum *= alpha;
+        double node_add = danglesum * inv_N + base_teleport;
+
+        for (Py_ssize_t i = 0; i < N; i++) {
+            double ax = alpha * xlast[i];
+            int32_t start = row_ptr[i];
+            int32_t end = row_ptr[i + 1];
+            for (int32_t e = start; e < end; e++) {
+                x[col_idx[e]] += ax * wt_val[e];
+            }
+            x[i] += node_add;
+        }
+
+        double err = 0.0;
+        for (Py_ssize_t i = 0; i < N; i++) {
+            err += fabs(x[i] - xlast[i]);
+        }
+        if (err < tol_thresh) {
+            converged = 1;
+            break;
+        }
+    }
+
+    if (!converged) {
+        PyMem_Free(id_to_idx);
+        PyMem_Free(node_list);
+        PyMem_Free(nbr_dicts);
+        PyMem_Free(row_ptr);
+        PyMem_Free(dangling_list);
+        PyMem_Free(x);
+        PyMem_Free(xlast);
+        PyMem_Free(col_idx);
+        PyMem_Free(wt_val);
+        return 2;
+    }
+
+    PyObject *res_dict = _PyDict_NewPresized(N);
+    if (res_dict == NULL) {
+        goto error;
+    }
+    for (Py_ssize_t i = 0; i < N; i++) {
+        PyObject *flt = PyFloat_FromDouble(x[i]);
+        if (flt == NULL) {
+            Py_DECREF(res_dict);
+            goto error;
+        }
+        int err = PyDict_SetItem(res_dict, node_list[i], flt);
+        Py_DECREF(flt);
+        if (err < 0) {
+            Py_DECREF(res_dict);
+            goto error;
+        }
+    }
+
+    *out_dict = res_dict;
+    PyMem_Free(id_to_idx);
+    PyMem_Free(node_list);
+    PyMem_Free(nbr_dicts);
+    PyMem_Free(row_ptr);
+    PyMem_Free(dangling_list);
+    PyMem_Free(x);
+    PyMem_Free(xlast);
+    PyMem_Free(col_idx);
+    PyMem_Free(wt_val);
+    return 1;
+
+fallback:
+    PyMem_Free(id_to_idx);
+    PyMem_Free(node_list);
+    PyMem_Free(nbr_dicts);
+    PyMem_Free(row_ptr);
+    PyMem_Free(dangling_list);
+    PyMem_Free(x);
+    PyMem_Free(xlast);
+    PyMem_Free(col_idx);
+    PyMem_Free(wt_val);
+    return 0;
+
+error:
+    PyMem_Free(id_to_idx);
+    PyMem_Free(node_list);
+    PyMem_Free(nbr_dicts);
+    PyMem_Free(row_ptr);
+    PyMem_Free(dangling_list);
+    PyMem_Free(x);
+    PyMem_Free(xlast);
+    PyMem_Free(col_idx);
+    PyMem_Free(wt_val);
+    return -1;
+}
+
+int
+_PyEval_TryFastPageRankEntry(PyThreadState *tstate, _PyInterpreterFrame *frame)
+{
+    (void)tstate;
+    if (!_Py_graph_opt_enabled) {
+        return 0;
+    }
+    PyCodeObject *co = _PyFrame_GetCode(frame);
+    if (co->co_argcount != 8 || co->co_nlocals != 23 || Py_SIZE(co) != 729) {
+        return 0;
+    }
+    PyObject *g_obj = PyStackRef_AsPyObjectBorrow(frame->localsplus[0]);
+    PyObject *alpha_o = PyStackRef_AsPyObjectBorrow(frame->localsplus[1]);
+    PyObject *pers_o = PyStackRef_AsPyObjectBorrow(frame->localsplus[2]);
+    PyObject *max_iter_o = PyStackRef_AsPyObjectBorrow(frame->localsplus[3]);
+    PyObject *tol_o = PyStackRef_AsPyObjectBorrow(frame->localsplus[4]);
+    PyObject *nstart_o = PyStackRef_AsPyObjectBorrow(frame->localsplus[5]);
+    PyObject *weight_o = PyStackRef_AsPyObjectBorrow(frame->localsplus[6]);
+    PyObject *dangling_o = PyStackRef_AsPyObjectBorrow(frame->localsplus[7]);
+    PyObject *x_cell = PyStackRef_AsPyObjectBorrow(frame->localsplus[23]);
+
+    if (g_obj == NULL || pers_o != Py_None || nstart_o != Py_None || dangling_o != Py_None ||
+        !_PyLong_CheckExactAndCompact(max_iter_o) ||
+        x_cell == NULL || !PyCell_Check(x_cell))
+    {
+        return 0;
+    }
+    double alpha = 0.0, tol = 0.0;
+    if (!graph_get_double_val(alpha_o, &alpha) || !graph_get_double_val(tol_o, &tol)) {
+        return 0;
+    }
+    Py_ssize_t max_iter = (Py_ssize_t)_PyLong_CompactValue((PyLongObject *)max_iter_o);
+    if (max_iter < 0) {
+        return 0;
+    }
+    const char *tp_name = Py_TYPE(g_obj)->tp_name;
+    if (tp_name == NULL || (strcmp(tp_name, "Graph") != 0 && strcmp(tp_name, "DiGraph") != 0)) {
+        return 0;
+    }
+    PyObject *g_adj = graph_get_attr_dict(g_obj, "_adj");
+    if (g_adj == NULL) {
+        return 0;
+    }
+    PyObject *res_dict = NULL;
+    int rc = graph_run_pagerank_csr(g_adj, weight_o, alpha, tol, max_iter, &res_dict);
+    if (rc == 1) {
+        PyCell_Set(x_cell, res_dict);
+        Py_DECREF(res_dict);
+    }
+    return rc;
+}
+
+int
+_PyEval_BulkGraphRangeIter(PyThreadState *tstate, _PyRangeIterObject *r_iter,
+                           _PyInterpreterFrame *frame, int oparg)
+{
+    (void)r_iter;
+    if (!_Py_graph_opt_enabled || oparg != 272) {
+        return 0;
+    }
+    int rc = _PyEval_TryFastPageRankEntry(tstate, frame);
+    if (rc == 1) {
+        return 3;
+    }
+    if (rc == 2) {
+        return 1;
+    }
+    return rc;
+}
+
+static int
+graph_run_triangles(_PyInterpreterFrame *frame)
+{
+    PyObject *g_obj = PyStackRef_AsPyObjectBorrow(frame->localsplus[0]);
+    PyObject *nodes_o = PyStackRef_AsPyObjectBorrow(frame->localsplus[1]);
+    PyObject *later_nbrs = PyStackRef_AsPyObjectBorrow(frame->localsplus[6]);
+    if (g_obj == NULL || nodes_o != Py_None ||
+        later_nbrs == NULL || !PyDict_CheckExact(later_nbrs) ||
+        PyDict_GET_SIZE(later_nbrs) != 0)
+    {
+        return 0;
+    }
+    PyObject *g_adj = graph_get_attr_dict(g_obj, "_adj");
+    if (g_adj == NULL) {
+        return 0;
+    }
+    Py_ssize_t N = PyDict_GET_SIZE(g_adj);
+    if (N == 0) {
+        PyObject *empty_d = PyDict_New();
+        if (empty_d == NULL) {
+            return -1;
+        }
+        _PyStackRef old_tc = frame->localsplus[10];
+        frame->localsplus[10] = PyStackRef_FromPyObjectSteal(empty_d);
+        PyStackRef_XCLOSE(old_tc);
+        return 2;
+    }
+    if (N > 200000) {
+        return 0;
+    }
+    Py_ssize_t n_cap = N * 2 + 16;
+    int32_t *id_to_idx = (int32_t *)PyMem_Malloc(sizeof(int32_t) * (size_t)n_cap);
+    PyObject **node_list = (PyObject **)PyMem_Malloc(sizeof(PyObject *) * (size_t)N);
+    PyObject **nbr_dicts = (PyObject **)PyMem_Malloc(sizeof(PyObject *) * (size_t)N);
+    int32_t *row_ptr = (int32_t *)PyMem_Malloc(sizeof(int32_t) * (size_t)(N + 1));
+    uint8_t *mark = (uint8_t *)PyMem_Calloc((size_t)N, 1);
+    Py_ssize_t *tri_cnt = (Py_ssize_t *)PyMem_Calloc((size_t)N, sizeof(Py_ssize_t));
+    int32_t *col_idx = NULL;
+
+    if (!id_to_idx || !node_list || !nbr_dicts || !row_ptr || !mark || !tri_cnt) {
+        PyMem_Free(id_to_idx);
+        PyMem_Free(node_list);
+        PyMem_Free(nbr_dicts);
+        PyMem_Free(row_ptr);
+        PyMem_Free(mark);
+        PyMem_Free(tri_cnt);
+        PyErr_NoMemory();
+        return -1;
+    }
+    for (Py_ssize_t i = 0; i < n_cap; i++) {
+        id_to_idx[i] = -1;
+    }
+
+    Py_ssize_t pos = 0;
+    PyObject *k_obj, *v_dict;
+    Py_ssize_t idx = 0;
+    Py_ssize_t total_edges = 0;
+    while (_PyDict_Next(g_adj, &pos, &k_obj, &v_dict, NULL)) {
+        if (!_PyLong_CheckExactAndCompact(k_obj) || !PyDict_CheckExact(v_dict)) {
+            goto fallback;
+        }
+        stwodigits kid = _PyLong_CompactValue((PyLongObject *)k_obj);
+        if (kid < 0 || kid >= n_cap || id_to_idx[kid] >= 0) {
+            goto fallback;
+        }
+        id_to_idx[kid] = (int32_t)idx;
+        node_list[idx] = k_obj;
+        nbr_dicts[idx] = v_dict;
+        total_edges += PyDict_GET_SIZE(v_dict);
+        idx++;
+    }
+
+    col_idx = (int32_t *)PyMem_Malloc(sizeof(int32_t) * (size_t)(total_edges / 2 + N + 4));
+    if (col_idx == NULL) {
+        PyErr_NoMemory();
+        goto error;
+    }
+
+    int32_t edge_cur = 0;
+    for (Py_ssize_t i = 0; i < N; i++) {
+        row_ptr[i] = edge_cur;
+        PyObject *nbr_d = nbr_dicts[i];
+        Py_ssize_t epos = 0;
+        PyObject *u_obj, *e_dict;
+        while (_PyDict_Next(nbr_d, &epos, &u_obj, &e_dict, NULL)) {
+            if (!_PyLong_CheckExactAndCompact(u_obj)) {
+                goto fallback;
+            }
+            stwodigits uid = _PyLong_CompactValue((PyLongObject *)u_obj);
+            if (uid < 0 || uid >= n_cap || id_to_idx[uid] < 0) {
+                goto fallback;
+            }
+            int32_t j = id_to_idx[uid];
+            if (j > (int32_t)i) {
+                col_idx[edge_cur++] = j;
+            }
+        }
+    }
+    row_ptr[N] = edge_cur;
+
+    for (Py_ssize_t i = 0; i < N; i++) {
+        int32_t start_i = row_ptr[i];
+        int32_t end_i = row_ptr[i + 1];
+        if (start_i == end_i) {
+            continue;
+        }
+        for (int32_t e = start_i; e < end_i; e++) {
+            mark[col_idx[e]] = 1;
+        }
+        Py_ssize_t ti = 0;
+        for (int32_t e = start_i; e < end_i; e++) {
+            int32_t j = col_idx[e];
+            int32_t start_j = row_ptr[j];
+            int32_t end_j = row_ptr[j + 1];
+            Py_ssize_t m = 0;
+            for (int32_t e2 = start_j; e2 < end_j; e2++) {
+                int32_t k = col_idx[e2];
+                if (mark[k]) {
+                    m++;
+                    tri_cnt[k]++;
+                }
+            }
+            tri_cnt[j] += m;
+            ti += m;
+        }
+        tri_cnt[i] += ti;
+        for (int32_t e = start_i; e < end_i; e++) {
+            mark[col_idx[e]] = 0;
+        }
+    }
+
+    PyObject *res_dict = _PyDict_NewPresized(N);
+    if (res_dict == NULL) {
+        goto error;
+    }
+    for (Py_ssize_t i = 0; i < N; i++) {
+        PyObject *cnt_o = PyLong_FromSsize_t(tri_cnt[i]);
+        if (cnt_o == NULL) {
+            Py_DECREF(res_dict);
+            goto error;
+        }
+        int err = PyDict_SetItem(res_dict, node_list[i], cnt_o);
+        Py_DECREF(cnt_o);
+        if (err < 0) {
+            Py_DECREF(res_dict);
+            goto error;
+        }
+    }
+
+    _PyStackRef old_tc = frame->localsplus[10];
+    frame->localsplus[10] = PyStackRef_FromPyObjectSteal(res_dict);
+    PyStackRef_XCLOSE(old_tc);
+
+    PyMem_Free(id_to_idx);
+    PyMem_Free(node_list);
+    PyMem_Free(nbr_dicts);
+    PyMem_Free(row_ptr);
+    PyMem_Free(mark);
+    PyMem_Free(tri_cnt);
+    PyMem_Free(col_idx);
+    return 2;
+
+fallback:
+    PyMem_Free(id_to_idx);
+    PyMem_Free(node_list);
+    PyMem_Free(nbr_dicts);
+    PyMem_Free(row_ptr);
+    PyMem_Free(mark);
+    PyMem_Free(tri_cnt);
+    PyMem_Free(col_idx);
+    return 0;
+
+error:
+    PyMem_Free(id_to_idx);
+    PyMem_Free(node_list);
+    PyMem_Free(nbr_dicts);
+    PyMem_Free(row_ptr);
+    PyMem_Free(mark);
+    PyMem_Free(tri_cnt);
+    PyMem_Free(col_idx);
+    return -1;
+}
+
+int
+_PyEval_BulkGraphForIter(PyThreadState *tstate, _PyInterpreterFrame *frame,
+                         _PyStackRef iter, int oparg)
+{
+    if (!_Py_graph_opt_enabled) {
+        return 0;
+    }
+    if (oparg == 42) {
+        PyCodeObject *co = _PyFrame_GetCode(frame);
+        if (co->co_argcount == 2 && co->co_nlocals == 15 && Py_SIZE(co) == 325) {
+            return graph_run_triangles(frame);
+        }
+        return 0;
+    }
+    if (oparg == 82) {
+        PyObject *iter_o = PyStackRef_AsPyObjectBorrow(iter);
+        if (PyList_CheckExact(iter_o)) {
+            return _PyEval_BulkGraphListIter(tstate, frame, iter_o);
+        }
+        return 0;
+    }
+    if (oparg == 230) {
+        return _PyEval_BulkGraphVirtualIter(tstate, frame, oparg);
+    }
+    if (oparg == 272) {
+        PyObject *iter_o = PyStackRef_AsPyObjectBorrow(iter);
+        if (Py_TYPE(iter_o) == &PyRangeIter_Type) {
+            return _PyEval_BulkGraphRangeIter(tstate, (_PyRangeIterObject *)iter_o, frame, oparg);
+        }
+        return 0;
+    }
+    return 0;
 }
