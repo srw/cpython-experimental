@@ -11361,6 +11361,13 @@ slot_tp_iter(PyObject *self)
 static PyObject *
 slot_tp_iternext(PyObject *self)
 {
+    if (_Py_jinja_opt_enabled) {
+        int handled = 0;
+        PyObject *res = _PyEval_TryFastJinjaIterNext(self, &handled);
+        if (handled) {
+            return res;
+        }
+    }
     PyObject *stack[1] = {self};
     return vectorcall_method(&_Py_ID(__next__), stack, 1);
 }

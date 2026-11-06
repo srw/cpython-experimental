@@ -18282,6 +18282,39 @@
                     }
                 }
             }
+            if (!dm_done && _Py_jinja_opt_enabled && !tstate->c_tracefunc && !tstate->c_profilefunc &&
+                total_args >= 1 && total_args <= 4)
+            {
+                PyObject *raw_args[4];
+                for (int i = 0; i < total_args; i++) {
+                    raw_args[i] = PyStackRef_AsPyObjectBorrow(args[i]);
+                }
+                int jj_handled = 0;
+                _PyFrame_SetStackPointer(frame, stack_pointer);
+                _PyFrame_StackPointerValidate(frame);
+                PyObject *jj_res = _PyEval_TryFastJinjaCall(
+                    callable_o, raw_args, total_args, &jj_handled);
+                _PyFrame_StackPointerInvalidate(frame);
+                if (jj_handled) {
+                    dm_done = 1;
+                    _PyStackRef *arguments = args;
+                    int callable_off = PyStackRef_IsNull(self_or_null) ? -2 : -1;
+                    for (int i = 0; i < total_args; i++) {
+                        assert(stack_pointer == _PyFrame_GetStackPointer(frame));
+                        _PyFrame_StackPointerValidate(frame);
+                        PyStackRef_CLOSE(arguments[i]);
+                        _PyFrame_StackPointerInvalidate(frame);
+                    }
+                    assert(stack_pointer == _PyFrame_GetStackPointer(frame));
+                    _PyFrame_StackPointerValidate(frame);
+                    PyStackRef_CLOSE(arguments[callable_off]);
+                    _PyFrame_StackPointerInvalidate(frame);
+                    if (jj_res != NULL) {
+                        arguments[callable_off] = PyStackRef_FromPyObjectSteal(jj_res);
+                        temp = frame;
+                    }
+                }
+            }
             #endif
             if (!dm_done) {
                 int code_flags = ((PyCodeObject*)PyFunction_GET_CODE(callable_o))->co_flags;
@@ -18642,6 +18675,38 @@
                         callable_o, raw_args, total_args, &mp_handled);
                     _PyFrame_StackPointerInvalidate(frame);
                     if (mp_handled) {
+                        _PyStackRef c_ref = callable;
+                        for (int i = 0; i < total_args; i++) {
+                            assert(stack_pointer == _PyFrame_GetStackPointer(frame));
+                            _PyFrame_StackPointerValidate(frame);
+                            PyStackRef_CLOSE(arguments[i]);
+                            _PyFrame_StackPointerInvalidate(frame);
+                        }
+                        assert(stack_pointer == _PyFrame_GetStackPointer(frame));
+                        _PyFrame_StackPointerValidate(frame);
+                        PyStackRef_CLOSE(c_ref);
+                        _PyFrame_StackPointerInvalidate(frame);
+                        fast_done = 1;
+                    }
+                }
+            }
+            if (!fast_done && _Py_jinja_opt_enabled &&
+                !tstate->c_tracefunc && !tstate->c_profilefunc &&
+                total_args >= 1 && total_args <= 4)
+            {
+                PyObject *callable_o = PyStackRef_AsPyObjectBorrow(callable);
+                if (PyFunction_Check(callable_o)) {
+                    PyObject *raw_args[4];
+                    for (int i = 0; i < total_args; i++) {
+                        raw_args[i] = PyStackRef_AsPyObjectBorrow(arguments[i]);
+                    }
+                    int jj_handled = 0;
+                    _PyFrame_SetStackPointer(frame, stack_pointer);
+                    _PyFrame_StackPointerValidate(frame);
+                    res_o = _PyEval_TryFastJinjaCall(
+                        callable_o, raw_args, total_args, &jj_handled);
+                    _PyFrame_StackPointerInvalidate(frame);
+                    if (jj_handled) {
                         _PyStackRef c_ref = callable;
                         for (int i = 0; i < total_args; i++) {
                             assert(stack_pointer == _PyFrame_GetStackPointer(frame));

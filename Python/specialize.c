@@ -1839,6 +1839,9 @@ specialize_py_call(PyFunctionObject *func, _Py_CODEUNIT *instr, int nargs,
         if (!bound_method && _PyEval_IsMpmathFastCall((PyObject *)func)) {
             opcode = CALL_PY_GENERAL;
         }
+        else if (_PyEval_IsJinjaFastCall((PyObject *)func)) {
+            opcode = bound_method ? CALL_BOUND_METHOD_GENERAL : CALL_PY_GENERAL;
+        }
         else {
             opcode =
                 bound_method ? CALL_BOUND_METHOD_EXACT_ARGS : CALL_PY_EXACT_ARGS;
@@ -11849,5 +11852,1325 @@ _PyEval_TryFastMpmathCompare(PyObject *lhs, PyObject *rhs, int op)
         default:    return NULL;
     }
 }
+
+/* =========================================================================
+ * Ecosystem #4: Template Compilation & High-Throughput String Rendering
+ *               (jinja2 3.1.6 & markupsafe)
+ * ========================================================================= */
+
+int _Py_jinja_opt_enabled = 1;
+
+enum {
+    JINJA_FN_NONE = 0,
+    JINJA_FN_MARKUPSAFE_ESCAPE = 1,
+    JINJA_FN_MARKUPSAFE_ESCAPE_INNER = 2,
+    JINJA_FN_MARKUPSAFE_SOFT_STR = 3,
+    JINJA_FN_ENV_GETATTR = 4,
+    JINJA_FN_ENV_GETITEM = 5,
+    JINJA_FN_CTX_RESOLVE_OR_MISSING = 6,
+    JINJA_FN_FILTER_UPPER = 7,
+    JINJA_FN_FILTER_LOWER = 8,
+    JINJA_FN_FILTER_DEFAULT = 9,
+};
+
+typedef struct {
+    PyFunctionObject *func;
+    uint32_t version;
+    int kind;
+    PyObject *aux_obj;
+} _PyJinjaFnCacheEntry;
+
+#define JINJA_FN_CACHE_SIZE 32
+static _PyJinjaFnCacheEntry jj_fn_cache[JINJA_FN_CACHE_SIZE];
+
+static PyObject *jj_str_Markup = NULL;
+static PyObject *jj_str___html__ = NULL;
+static PyObject *jj_str__escape_inner = NULL;
+static PyObject *jj_str_soft_str = NULL;
+static PyObject *jj_str_Undefined = NULL;
+static PyObject *jj_str_missing = NULL;
+static PyObject *jj_str_vars = NULL;
+static PyObject *jj_str_parent = NULL;
+static PyObject *jj_str_index = NULL;
+static PyObject *jj_str_index0 = NULL;
+static PyObject *jj_str_first = NULL;
+static PyObject *jj_str__after = NULL;
+static PyObject *jj_str__current = NULL;
+static PyObject *jj_str__before = NULL;
+static PyObject *jj_str__iterator = NULL;
+static PyObject *jj_str_upper = NULL;
+static PyObject *jj_str_lower = NULL;
+
+static int
+jinja_ensure_strings(void)
+{
+    if (jj_str_lower != NULL) {
+        return 1;
+    }
+#define JJ_INTERN(var, s) \
+    if ((var) == NULL) { \
+        (var) = PyUnicode_InternFromString(s); \
+        if ((var) == NULL) { \
+            PyErr_Clear(); \
+            return 0; \
+        } \
+    }
+    JJ_INTERN(jj_str_Markup, "Markup");
+    JJ_INTERN(jj_str___html__, "__html__");
+    JJ_INTERN(jj_str__escape_inner, "_escape_inner");
+    JJ_INTERN(jj_str_soft_str, "soft_str");
+    JJ_INTERN(jj_str_Undefined, "Undefined");
+    JJ_INTERN(jj_str_missing, "missing");
+    JJ_INTERN(jj_str_vars, "vars");
+    JJ_INTERN(jj_str_parent, "parent");
+    JJ_INTERN(jj_str_index, "index");
+    JJ_INTERN(jj_str_index0, "index0");
+    JJ_INTERN(jj_str_first, "first");
+    JJ_INTERN(jj_str__after, "_after");
+    JJ_INTERN(jj_str__current, "_current");
+    JJ_INTERN(jj_str__before, "_before");
+    JJ_INTERN(jj_str__iterator, "_iterator");
+    JJ_INTERN(jj_str_upper, "upper");
+    JJ_INTERN(jj_str_lower, "lower");
+#undef JJ_INTERN
+    return 1;
+}
+
+static PyTypeObject *jj_cached_markup_tp = NULL;
+static uint32_t jj_cached_markup_ver = 0;
+
+static inline int
+jinja_verify_markup_type(PyObject *markup_o)
+{
+    if (markup_o == NULL) {
+        return 0;
+    }
+    if (markup_o == (PyObject *)jj_cached_markup_tp &&
+        jj_cached_markup_tp->tp_version_tag != 0 &&
+        jj_cached_markup_tp->tp_version_tag == jj_cached_markup_ver)
+    {
+        return 1;
+    }
+    if (!PyType_Check(markup_o)) {
+        return 0;
+    }
+    PyTypeObject *tp = (PyTypeObject *)markup_o;
+    if (!PyType_IsSubtype(tp, &PyUnicode_Type) ||
+        tp->tp_basicsize != PyUnicode_Type.tp_basicsize ||
+        tp->tp_itemsize != 0 ||
+        tp->tp_dictoffset != 0)
+    {
+        return 0;
+    }
+    if (!jinja_ensure_strings()) {
+        return 0;
+    }
+    PyObject *html_fn = _PyType_Lookup(tp, jj_str___html__);
+    if (html_fn == NULL || !PyFunction_Check(html_fn)) {
+        return 0;
+    }
+    PyCodeObject *html_co = (PyCodeObject *)((PyFunctionObject *)html_fn)->func_code;
+    if (html_co->co_argcount != 1 || Py_SIZE(html_co) != 4) {
+        return 0;
+    }
+    PyObject *new_fn = PyObject_GetAttr(markup_o, &_Py_ID(__new__));
+    if (new_fn == NULL || !PyFunction_Check(new_fn)) {
+        Py_XDECREF(new_fn);
+        PyErr_Clear();
+        return 0;
+    }
+    PyCodeObject *new_co = (PyCodeObject *)((PyFunctionObject *)new_fn)->func_code;
+    int ok = (new_co->co_argcount == 4 && Py_SIZE(new_co) == 72);
+    Py_DECREF(new_fn);
+    if (!ok) {
+        return 0;
+    }
+    if (tp->tp_version_tag != 0) {
+        jj_cached_markup_tp = tp;
+        jj_cached_markup_ver = tp->tp_version_tag;
+    }
+    return 1;
+}
+
+static PyObject *
+jinja_alloc_markup_buffer(PyTypeObject *markup_tp, Py_ssize_t out_len,
+                          int kind, int is_ascii, void **out_data)
+{
+    if (out_len > (PY_SSIZE_T_MAX / kind - 1)) {
+        PyErr_NoMemory();
+        return NULL;
+    }
+    PyObject *self = markup_tp->tp_alloc(markup_tp, 0);
+    if (self == NULL) {
+        return NULL;
+    }
+    void *data = PyMem_Malloc((size_t)(out_len + 1) * (size_t)kind);
+    if (data == NULL) {
+        Py_DECREF(self);
+        PyErr_NoMemory();
+        return NULL;
+    }
+    PyASCIIObject *ascii_obj = _PyASCIIObject_CAST(self);
+    PyCompactUnicodeObject *compact_obj = _PyCompactUnicodeObject_CAST(self);
+    PyUnicodeObject *unicode_obj = _PyUnicodeObject_CAST(self);
+    ascii_obj->length = out_len;
+    ascii_obj->hash = -1;
+    ascii_obj->state.interned = 0;
+    ascii_obj->state.kind = (unsigned int)kind;
+    ascii_obj->state.compact = 0;
+    ascii_obj->state.ascii = (unsigned int)is_ascii;
+    ascii_obj->state.statically_allocated = 0;
+    unicode_obj->data.any = data;
+    if (is_ascii) {
+        compact_obj->utf8_length = out_len;
+        compact_obj->utf8 = (char *)data;
+    }
+    else {
+        compact_obj->utf8_length = 0;
+        compact_obj->utf8 = NULL;
+    }
+    *out_data = data;
+    return self;
+}
+
+/* Escape a PyUnicodeObject `s` (&, <, >, ', ").
+ * If `markup_tp` is NULL, returns a `str` (`&PyUnicode_Type`).
+ * If `markup_tp` is non-NULL, returns an instance of `markup_tp` (`Markup`).
+ */
+static PyObject *
+jinja_escape_unicode(PyObject *s, PyTypeObject *markup_tp)
+{
+    assert(PyUnicode_Check(s));
+    Py_ssize_t len = PyUnicode_GET_LENGTH(s);
+    int kind = PyUnicode_KIND(s);
+    int is_ascii = PyUnicode_IS_ASCII(s);
+    const void *src = PyUnicode_DATA(s);
+    Py_ssize_t extra = 0;
+
+    if (kind == PyUnicode_1BYTE_KIND) {
+        const Py_UCS1 *p = (const Py_UCS1 *)src;
+        for (Py_ssize_t i = 0; i < len; i++) {
+            Py_UCS1 c = p[i];
+            if (c <= '>') {
+                if (c == '&' || c == '\'' || c == '"') {
+                    extra += 4;
+                }
+                else if (c == '<' || c == '>') {
+                    extra += 3;
+                }
+            }
+        }
+    }
+    else if (kind == PyUnicode_2BYTE_KIND) {
+        const Py_UCS2 *p = (const Py_UCS2 *)src;
+        for (Py_ssize_t i = 0; i < len; i++) {
+            Py_UCS2 c = p[i];
+            if (c <= '>') {
+                if (c == '&' || c == '\'' || c == '"') {
+                    extra += 4;
+                }
+                else if (c == '<' || c == '>') {
+                    extra += 3;
+                }
+            }
+        }
+    }
+    else {
+        const Py_UCS4 *p = (const Py_UCS4 *)src;
+        for (Py_ssize_t i = 0; i < len; i++) {
+            Py_UCS4 c = p[i];
+            if (c <= '>') {
+                if (c == '&' || c == '\'' || c == '"') {
+                    extra += 4;
+                }
+                else if (c == '<' || c == '>') {
+                    extra += 3;
+                }
+            }
+        }
+    }
+
+    if (extra == 0) {
+        if (markup_tp == NULL) {
+            if (PyUnicode_CheckExact(s)) {
+                return Py_NewRef(s);
+            }
+            Py_UCS4 maxchar = is_ascii ? 127 : (kind == PyUnicode_1BYTE_KIND ? 255 :
+                              (kind == PyUnicode_2BYTE_KIND ? 65535 : 0x10ffff));
+            PyObject *res = PyUnicode_New(len, maxchar);
+            if (res == NULL) {
+                return NULL;
+            }
+            memcpy(PyUnicode_DATA(res), src, (size_t)len * (size_t)kind);
+            return res;
+        }
+        void *dst = NULL;
+        PyObject *res = jinja_alloc_markup_buffer(markup_tp, len, kind, is_ascii, &dst);
+        if (res == NULL) {
+            return NULL;
+        }
+        memcpy(dst, src, (size_t)(len + 1) * (size_t)kind);
+        _PyASCIIObject_CAST(res)->hash = _PyASCIIObject_CAST(s)->hash;
+        return res;
+    }
+
+    if (len > PY_SSIZE_T_MAX - extra) {
+        PyErr_NoMemory();
+        return NULL;
+    }
+    Py_ssize_t out_len = len + extra;
+    PyObject *res = NULL;
+    void *dst = NULL;
+
+    if (markup_tp == NULL) {
+        Py_UCS4 maxchar = is_ascii ? 127 : (kind == PyUnicode_1BYTE_KIND ? 255 :
+                          (kind == PyUnicode_2BYTE_KIND ? 65535 : 0x10ffff));
+        res = PyUnicode_New(out_len, maxchar);
+        if (res == NULL) {
+            return NULL;
+        }
+        dst = PyUnicode_DATA(res);
+    }
+    else {
+        res = jinja_alloc_markup_buffer(markup_tp, out_len, kind, is_ascii, &dst);
+        if (res == NULL) {
+            return NULL;
+        }
+    }
+
+    if (kind == PyUnicode_1BYTE_KIND) {
+        const Py_UCS1 *p = (const Py_UCS1 *)src;
+        Py_UCS1 *q = (Py_UCS1 *)dst;
+        for (Py_ssize_t i = 0; i < len; i++) {
+            Py_UCS1 c = p[i];
+            if (c <= '>') {
+                if (c == '&') {
+                    memcpy(q, "&amp;", 5);
+                    q += 5;
+                    continue;
+                }
+                if (c == '<') {
+                    memcpy(q, "&lt;", 4);
+                    q += 4;
+                    continue;
+                }
+                if (c == '>') {
+                    memcpy(q, "&gt;", 4);
+                    q += 4;
+                    continue;
+                }
+                if (c == '\'') {
+                    memcpy(q, "&#39;", 5);
+                    q += 5;
+                    continue;
+                }
+                if (c == '"') {
+                    memcpy(q, "&#34;", 5);
+                    q += 5;
+                    continue;
+                }
+            }
+            *q++ = c;
+        }
+        if (markup_tp != NULL) {
+            *q = 0;
+        }
+    }
+    else if (kind == PyUnicode_2BYTE_KIND) {
+        const Py_UCS2 *p = (const Py_UCS2 *)src;
+        Py_UCS2 *q = (Py_UCS2 *)dst;
+        for (Py_ssize_t i = 0; i < len; i++) {
+            Py_UCS2 c = p[i];
+            if (c <= '>') {
+                if (c == '&') {
+                    q[0] = '&'; q[1] = 'a'; q[2] = 'm'; q[3] = 'p'; q[4] = ';';
+                    q += 5;
+                    continue;
+                }
+                if (c == '<') {
+                    q[0] = '&'; q[1] = 'l'; q[2] = 't'; q[3] = ';';
+                    q += 4;
+                    continue;
+                }
+                if (c == '>') {
+                    q[0] = '&'; q[1] = 'g'; q[2] = 't'; q[3] = ';';
+                    q += 4;
+                    continue;
+                }
+                if (c == '\'') {
+                    q[0] = '&'; q[1] = '#'; q[2] = '3'; q[3] = '9'; q[4] = ';';
+                    q += 5;
+                    continue;
+                }
+                if (c == '"') {
+                    q[0] = '&'; q[1] = '#'; q[2] = '3'; q[3] = '4'; q[4] = ';';
+                    q += 5;
+                    continue;
+                }
+            }
+            *q++ = c;
+        }
+        if (markup_tp != NULL) {
+            *q = 0;
+        }
+    }
+    else {
+        const Py_UCS4 *p = (const Py_UCS4 *)src;
+        Py_UCS4 *q = (Py_UCS4 *)dst;
+        for (Py_ssize_t i = 0; i < len; i++) {
+            Py_UCS4 c = p[i];
+            if (c <= '>') {
+                if (c == '&') {
+                    q[0] = '&'; q[1] = 'a'; q[2] = 'm'; q[3] = 'p'; q[4] = ';';
+                    q += 5;
+                    continue;
+                }
+                if (c == '<') {
+                    q[0] = '&'; q[1] = 'l'; q[2] = 't'; q[3] = ';';
+                    q += 4;
+                    continue;
+                }
+                if (c == '>') {
+                    q[0] = '&'; q[1] = 'g'; q[2] = 't'; q[3] = ';';
+                    q += 4;
+                    continue;
+                }
+                if (c == '\'') {
+                    q[0] = '&'; q[1] = '#'; q[2] = '3'; q[3] = '9'; q[4] = ';';
+                    q += 5;
+                    continue;
+                }
+                if (c == '"') {
+                    q[0] = '&'; q[1] = '#'; q[2] = '3'; q[3] = '4'; q[4] = ';';
+                    q += 5;
+                    continue;
+                }
+            }
+            *q++ = c;
+        }
+        if (markup_tp != NULL) {
+            *q = 0;
+        }
+    }
+    return res;
+}
+
+static PyTypeObject *jj_cached_loop_tp = NULL;
+static uint32_t jj_cached_loop_ver = 0;
+static PyObject *jj_cached_loop_missing = NULL;
+static Py_ssize_t jj_loop_idx_iter = -1;
+static Py_ssize_t jj_loop_idx_index0 = -1;
+static Py_ssize_t jj_loop_idx_after = -1;
+static Py_ssize_t jj_loop_idx_current = -1;
+static Py_ssize_t jj_loop_idx_before = -1;
+
+static PyTypeObject *jj_cached_ctx_tp = NULL;
+static uint32_t jj_cached_ctx_ver = 0;
+static Py_ssize_t jj_ctx_idx_vars = -1;
+static Py_ssize_t jj_ctx_idx_parent = -1;
+
+static inline int
+jinja_verify_loop_context_type(PyTypeObject *tp, PyObject **out_missing)
+{
+    if (tp == jj_cached_loop_tp &&
+        tp->tp_version_tag != 0 &&
+        tp->tp_version_tag == jj_cached_loop_ver &&
+        jj_cached_loop_missing != NULL)
+    {
+        *out_missing = jj_cached_loop_missing;
+        return 1;
+    }
+    if (!(tp->tp_flags & Py_TPFLAGS_HEAPTYPE) ||
+        strcmp(tp->tp_name, "LoopContext") != 0)
+    {
+        return 0;
+    }
+    if (!jinja_ensure_strings()) {
+        return 0;
+    }
+    PyObject *next_fn = _PyType_Lookup(tp, &_Py_ID(__next__));
+    if (next_fn == NULL || !PyFunction_Check(next_fn)) {
+        return 0;
+    }
+    PyFunctionObject *f = (PyFunctionObject *)next_fn;
+    PyCodeObject *code = (PyCodeObject *)f->func_code;
+    if (code->co_argcount != 1 || Py_SIZE(code) != 118 ||
+        !PyUnicode_CheckExact(code->co_qualname) ||
+        PyUnicode_CompareWithASCIIString(code->co_qualname, "LoopContext.__next__") != 0 ||
+        !PyDict_CheckExact(f->func_globals))
+    {
+        return 0;
+    }
+    PyObject *mod_name = PyDict_GetItemWithError(f->func_globals, &_Py_ID(__name__));
+    if (mod_name == NULL || !PyUnicode_CheckExact(mod_name) ||
+        PyUnicode_CompareWithASCIIString(mod_name, "jinja2.runtime") != 0)
+    {
+        PyErr_Clear();
+        return 0;
+    }
+    PyObject *missing = PyDict_GetItemWithError(f->func_globals, jj_str_missing);
+    if (missing == NULL) {
+        PyErr_Clear();
+        return 0;
+    }
+    PyObject *idx_prop = _PyType_Lookup(tp, jj_str_index);
+    PyObject *first_prop = _PyType_Lookup(tp, jj_str_first);
+    if (idx_prop == NULL || !Py_IS_TYPE(idx_prop, &PyProperty_Type) ||
+        first_prop == NULL || !Py_IS_TYPE(first_prop, &PyProperty_Type))
+    {
+        return 0;
+    }
+    if (tp->tp_flags & Py_TPFLAGS_INLINE_VALUES) {
+        PyDictKeysObject *keys = ((PyHeapTypeObject *)tp)->ht_cached_keys;
+        if (keys != NULL) {
+            jj_loop_idx_iter = _PyDictKeys_StringLookupSplit(keys, jj_str__iterator);
+            jj_loop_idx_index0 = _PyDictKeys_StringLookupSplit(keys, jj_str_index0);
+            jj_loop_idx_after = _PyDictKeys_StringLookupSplit(keys, jj_str__after);
+            jj_loop_idx_current = _PyDictKeys_StringLookupSplit(keys, jj_str__current);
+            jj_loop_idx_before = _PyDictKeys_StringLookupSplit(keys, jj_str__before);
+        }
+    }
+    if (tp->tp_version_tag != 0) {
+        jj_cached_loop_tp = tp;
+        jj_cached_loop_ver = tp->tp_version_tag;
+        jj_cached_loop_missing = missing;
+    }
+    *out_missing = missing;
+    return 1;
+}
+
+static int
+jinja_classify_func(PyFunctionObject *func, PyObject **out_aux)
+{
+    *out_aux = NULL;
+    uint32_t ver = func->func_version;
+    if (ver == 0) {
+        ver = _PyFunction_GetVersionForCurrentState(func);
+    }
+    size_t idx = ((uintptr_t)func >> 4) & (JINJA_FN_CACHE_SIZE - 1);
+    if (jj_fn_cache[idx].func == func && jj_fn_cache[idx].version == ver && ver != 0) {
+        *out_aux = jj_fn_cache[idx].aux_obj;
+        return jj_fn_cache[idx].kind;
+    }
+    if (!PyDict_CheckExact(func->func_globals)) {
+        return JINJA_FN_NONE;
+    }
+    PyObject *mod_name = PyDict_GetItemWithError(func->func_globals, &_Py_ID(__name__));
+    if (mod_name == NULL || !PyUnicode_CheckExact(mod_name)) {
+        PyErr_Clear();
+        return JINJA_FN_NONE;
+    }
+    PyCodeObject *code = (PyCodeObject *)func->func_code;
+    if (!PyUnicode_CheckExact(code->co_qualname)) {
+        return JINJA_FN_NONE;
+    }
+    if (!jinja_ensure_strings()) {
+        return JINJA_FN_NONE;
+    }
+    int kind = JINJA_FN_NONE;
+    PyObject *aux = NULL;
+
+    if (PyUnicode_CompareWithASCIIString(mod_name, "markupsafe") == 0) {
+        if (code->co_argcount == 1 && Py_SIZE(code) == 113 &&
+            PyUnicode_CompareWithASCIIString(code->co_qualname, "escape") == 0)
+        {
+            PyObject *markup_o = PyDict_GetItemWithError(func->func_globals, jj_str_Markup);
+            PyObject *esc_in_o = PyDict_GetItemWithError(func->func_globals, jj_str__escape_inner);
+            if (jinja_verify_markup_type(markup_o) &&
+                esc_in_o != NULL && PyFunction_Check(esc_in_o) &&
+                Py_SIZE((PyCodeObject *)((PyFunctionObject *)esc_in_o)->func_code) == 84)
+            {
+                kind = JINJA_FN_MARKUPSAFE_ESCAPE;
+                aux = markup_o;
+            }
+            PyErr_Clear();
+        }
+        else if (code->co_argcount == 1 && Py_SIZE(code) == 37 &&
+                 PyUnicode_CompareWithASCIIString(code->co_qualname, "soft_str") == 0)
+        {
+            kind = JINJA_FN_MARKUPSAFE_SOFT_STR;
+        }
+    }
+    else if (PyUnicode_CompareWithASCIIString(mod_name, "markupsafe._native") == 0) {
+        if (code->co_argcount == 1 && Py_SIZE(code) == 84 &&
+            PyUnicode_CompareWithASCIIString(code->co_qualname, "_escape_inner") == 0)
+        {
+            kind = JINJA_FN_MARKUPSAFE_ESCAPE_INNER;
+        }
+    }
+    else if (PyUnicode_CompareWithASCIIString(mod_name, "jinja2.environment") == 0) {
+        if (code->co_argcount == 3 && Py_SIZE(code) == 86 &&
+            PyUnicode_CompareWithASCIIString(code->co_qualname, "Environment.getattr") == 0)
+        {
+            kind = JINJA_FN_ENV_GETATTR;
+        }
+        else if (code->co_argcount == 3 && Py_SIZE(code) == 139 &&
+                 PyUnicode_CompareWithASCIIString(code->co_qualname, "Environment.getitem") == 0)
+        {
+            kind = JINJA_FN_ENV_GETITEM;
+        }
+    }
+    else if (PyUnicode_CompareWithASCIIString(mod_name, "jinja2.runtime") == 0) {
+        if (code->co_argcount == 2 && Py_SIZE(code) == 78 &&
+            PyUnicode_CompareWithASCIIString(code->co_qualname, "Context.resolve_or_missing") == 0)
+        {
+            PyObject *missing = PyDict_GetItemWithError(func->func_globals, jj_str_missing);
+            if (missing != NULL) {
+                kind = JINJA_FN_CTX_RESOLVE_OR_MISSING;
+                aux = missing;
+            }
+            PyErr_Clear();
+        }
+    }
+    else if (PyUnicode_CompareWithASCIIString(mod_name, "jinja2.filters") == 0) {
+        if (code->co_argcount == 1 && Py_SIZE(code) == 27) {
+            PyObject *soft_fn = PyDict_GetItemWithError(func->func_globals, jj_str_soft_str);
+            if (soft_fn != NULL && PyFunction_Check(soft_fn) &&
+                Py_SIZE((PyCodeObject *)((PyFunctionObject *)soft_fn)->func_code) == 37)
+            {
+                if (PyUnicode_CompareWithASCIIString(code->co_qualname, "do_upper") == 0) {
+                    kind = JINJA_FN_FILTER_UPPER;
+                }
+                else if (PyUnicode_CompareWithASCIIString(code->co_qualname, "do_lower") == 0) {
+                    kind = JINJA_FN_FILTER_LOWER;
+                }
+            }
+            PyErr_Clear();
+        }
+        else if (code->co_argcount == 3 && Py_SIZE(code) == 44 &&
+                 PyUnicode_CompareWithASCIIString(code->co_qualname, "do_default") == 0)
+        {
+            PyObject *undef_tp = PyDict_GetItemWithError(func->func_globals, jj_str_Undefined);
+            if (undef_tp != NULL && PyType_Check(undef_tp)) {
+                kind = JINJA_FN_FILTER_DEFAULT;
+                aux = undef_tp;
+            }
+            PyErr_Clear();
+        }
+    }
+
+    if (ver != 0) {
+        jj_fn_cache[idx].func = func;
+        jj_fn_cache[idx].version = ver;
+        jj_fn_cache[idx].kind = kind;
+        jj_fn_cache[idx].aux_obj = aux;
+    }
+    *out_aux = aux;
+    return kind;
+}
+
+int
+_PyEval_IsJinjaFastCall(PyObject *func)
+{
+    if (func == NULL || !PyFunction_Check(func)) {
+        return 0;
+    }
+    PyObject *dummy = NULL;
+    return jinja_classify_func((PyFunctionObject *)func, &dummy) != JINJA_FN_NONE;
+}
+
+PyObject *
+_PyEval_TryFastJinjaIterNext(PyObject *self, int *handled)
+{
+    *handled = 0;
+    if (!_Py_jinja_opt_enabled) {
+        return NULL;
+    }
+    PyObject *missing = NULL;
+    PyTypeObject *tp = Py_TYPE(self);
+    if (!jinja_verify_loop_context_type(tp, &missing)) {
+        return NULL;
+    }
+
+    /* Ultra-fast inline-values path when _after is not set and inline slots are active */
+    if ((tp->tp_flags & Py_TPFLAGS_INLINE_VALUES) &&
+        _PyObject_GetManagedDict(self) == NULL &&
+        _PyObject_InlineValues(self)->valid &&
+        jj_loop_idx_iter >= 0 && jj_loop_idx_index0 >= 0 &&
+        jj_loop_idx_current >= 0 && jj_loop_idx_before >= 0)
+    {
+        PyDictValues *vals = _PyObject_InlineValues(self);
+        PyObject *after_v = (jj_loop_idx_after >= 0) ? vals->values[jj_loop_idx_after] : NULL;
+        PyObject *iter_v = vals->values[jj_loop_idx_iter];
+        PyObject *idx0_v = vals->values[jj_loop_idx_index0];
+        PyObject *cur_v = vals->values[jj_loop_idx_current];
+        PyObject *bef_v = vals->values[jj_loop_idx_before];
+
+        if ((after_v == NULL || after_v == missing) &&
+            iter_v != NULL && idx0_v != NULL && cur_v != NULL && bef_v != NULL &&
+            _PyLong_CheckExactAndCompact(idx0_v))
+        {
+            iternextfunc iternext = Py_TYPE(iter_v)->tp_iternext;
+            if (iternext != NULL) {
+                Py_INCREF(iter_v);
+                PyObject *rv = (*iternext)(iter_v);
+                Py_DECREF(iter_v);
+                if (rv == NULL) {
+                    if (PyErr_Occurred() && PyErr_ExceptionMatches(PyExc_StopIteration)) {
+                        PyErr_Clear();
+                    }
+                    *handled = 1;
+                    return NULL;
+                }
+                if (_PyObject_GetManagedDict(self) == NULL &&
+                    _PyObject_InlineValues(self)->valid &&
+                    vals->values[jj_loop_idx_index0] != NULL &&
+                    vals->values[jj_loop_idx_current] != NULL &&
+                    vals->values[jj_loop_idx_before] != NULL)
+                {
+                    PyObject *old_idx0 = vals->values[jj_loop_idx_index0];
+                    Py_ssize_t next_i = _PyLong_CompactValue((PyLongObject *)old_idx0) + 1;
+                    PyObject *new_idx0 = PyLong_FromSsize_t(next_i);
+                    if (new_idx0 == NULL) {
+                        Py_DECREF(rv);
+                        *handled = 1;
+                        return NULL;
+                    }
+                    vals->values[jj_loop_idx_index0] = new_idx0;
+                    Py_DECREF(old_idx0);
+
+                    PyObject *old_bef = vals->values[jj_loop_idx_before];
+                    PyObject *old_cur = vals->values[jj_loop_idx_current];
+                    vals->values[jj_loop_idx_before] = old_cur; /* steals old_cur ref */
+                    Py_DECREF(old_bef);
+                    vals->values[jj_loop_idx_current] = Py_NewRef(rv);
+
+                    PyObject *tup = PyTuple_New(2);
+                    if (tup == NULL) {
+                        Py_DECREF(rv);
+                        *handled = 1;
+                        return NULL;
+                    }
+                    PyTuple_SET_ITEM(tup, 0, rv);
+                    PyTuple_SET_ITEM(tup, 1, Py_NewRef(self));
+                    *handled = 1;
+                    return tup;
+                }
+                /* If inline values mutated during iternext, finish via GenericSetAttr */
+                PyObject *idx0_o = PyObject_GenericGetAttr(self, jj_str_index0);
+                PyObject *new_idx0 = (idx0_o != NULL && _PyLong_CheckExactAndCompact(idx0_o))
+                    ? PyLong_FromSsize_t(_PyLong_CompactValue((PyLongObject *)idx0_o) + 1)
+                    : NULL;
+                Py_XDECREF(idx0_o);
+                if (new_idx0 == NULL) {
+                    Py_DECREF(rv);
+                    *handled = 1;
+                    return NULL;
+                }
+                PyObject_GenericSetAttr(self, jj_str_index0, new_idx0);
+                Py_DECREF(new_idx0);
+                PyObject *cur = PyObject_GenericGetAttr(self, jj_str__current);
+                if (cur != NULL) {
+                    PyObject_GenericSetAttr(self, jj_str__before, cur);
+                    Py_DECREF(cur);
+                }
+                PyObject_GenericSetAttr(self, jj_str__current, rv);
+                PyObject *tup = PyTuple_New(2);
+                if (tup == NULL) {
+                    Py_DECREF(rv);
+                    *handled = 1;
+                    return NULL;
+                }
+                PyTuple_SET_ITEM(tup, 0, rv);
+                PyTuple_SET_ITEM(tup, 1, Py_NewRef(self));
+                *handled = 1;
+                return tup;
+            }
+        }
+    }
+
+    PyObject *after = PyObject_GenericGetAttr(self, jj_str__after);
+    if (after == NULL) {
+        PyErr_Clear();
+        return NULL;
+    }
+    PyObject *rv = NULL;
+    if (after != missing) {
+        rv = after; /* steal reference */
+        if (PyObject_GenericSetAttr(self, jj_str__after, missing) < 0) {
+            Py_DECREF(rv);
+            *handled = 1;
+            return NULL;
+        }
+    }
+    else {
+        Py_DECREF(after);
+        PyObject *iterator = PyObject_GenericGetAttr(self, jj_str__iterator);
+        if (iterator == NULL) {
+            *handled = 1;
+            return NULL;
+        }
+        iternextfunc iternext = Py_TYPE(iterator)->tp_iternext;
+        if (iternext == NULL) {
+            Py_DECREF(iterator);
+            return NULL;
+        }
+        rv = (*iternext)(iterator);
+        Py_DECREF(iterator);
+        if (rv == NULL) {
+            if (PyErr_Occurred() && PyErr_ExceptionMatches(PyExc_StopIteration)) {
+                PyErr_Clear();
+            }
+            *handled = 1;
+            return NULL;
+        }
+    }
+
+    PyObject *idx0_o = PyObject_GenericGetAttr(self, jj_str_index0);
+    if (idx0_o == NULL) {
+        Py_DECREF(rv);
+        *handled = 1;
+        return NULL;
+    }
+    PyObject *new_idx0 = NULL;
+    if (_PyLong_CheckExactAndCompact(idx0_o)) {
+        new_idx0 = PyLong_FromSsize_t(_PyLong_CompactValue((PyLongObject *)idx0_o) + 1);
+    }
+    else {
+        PyObject *one = _PyLong_GetOne();
+        new_idx0 = PyNumber_Add(idx0_o, one);
+    }
+    Py_DECREF(idx0_o);
+    if (new_idx0 == NULL) {
+        Py_DECREF(rv);
+        *handled = 1;
+        return NULL;
+    }
+    if (PyObject_GenericSetAttr(self, jj_str_index0, new_idx0) < 0) {
+        Py_DECREF(new_idx0);
+        Py_DECREF(rv);
+        *handled = 1;
+        return NULL;
+    }
+    Py_DECREF(new_idx0);
+
+    PyObject *cur = PyObject_GenericGetAttr(self, jj_str__current);
+    if (cur == NULL) {
+        Py_DECREF(rv);
+        *handled = 1;
+        return NULL;
+    }
+    int err = PyObject_GenericSetAttr(self, jj_str__before, cur);
+    Py_DECREF(cur);
+    if (err < 0 || PyObject_GenericSetAttr(self, jj_str__current, rv) < 0) {
+        Py_DECREF(rv);
+        *handled = 1;
+        return NULL;
+    }
+
+    PyObject *tup = PyTuple_New(2);
+    if (tup == NULL) {
+        Py_DECREF(rv);
+        *handled = 1;
+        return NULL;
+    }
+    PyTuple_SET_ITEM(tup, 0, rv); /* steals rv */
+    PyTuple_SET_ITEM(tup, 1, Py_NewRef(self));
+    *handled = 1;
+    return tup;
+}
+
+PyObject *
+_PyEval_TryFastJinjaCall(PyObject *callable, PyObject *const *args,
+                         Py_ssize_t total_args, int *handled)
+{
+    *handled = 0;
+    if (!_Py_jinja_opt_enabled || !PyFunction_Check(callable)) {
+        return NULL;
+    }
+    PyFunctionObject *func = (PyFunctionObject *)callable;
+    PyObject *aux_obj = NULL;
+    int kind = jinja_classify_func(func, &aux_obj);
+    if (kind == JINJA_FN_NONE) {
+        return NULL;
+    }
+
+    switch (kind) {
+        case JINJA_FN_MARKUPSAFE_ESCAPE_INNER: {
+            if (total_args != 1 || !PyUnicode_CheckExact(args[0])) {
+                return NULL;
+            }
+            PyObject *res = jinja_escape_unicode(args[0], NULL);
+            if (res != NULL || PyErr_Occurred()) {
+                *handled = 1;
+                return res;
+            }
+            return NULL;
+        }
+
+        case JINJA_FN_MARKUPSAFE_SOFT_STR: {
+            if (total_args != 1) {
+                return NULL;
+            }
+            PyObject *s = args[0];
+            *handled = 1;
+            if (PyUnicode_Check(s)) {
+                return Py_NewRef(s);
+            }
+            return PyObject_Str(s);
+        }
+
+        case JINJA_FN_MARKUPSAFE_ESCAPE: {
+            if (total_args != 1 || !jinja_verify_markup_type(aux_obj)) {
+                return NULL;
+            }
+            PyTypeObject *markup_tp = (PyTypeObject *)aux_obj;
+            PyObject *s = args[0];
+
+            /* Fast Case 1: Already an exact Markup instance */
+            if (Py_IS_TYPE(s, markup_tp)) {
+                *handled = 1;
+                return Py_NewRef(s);
+            }
+
+            /* Fast Case 2: Exact str */
+            if (PyUnicode_CheckExact(s)) {
+                *handled = 1;
+                return jinja_escape_unicode(s, markup_tp);
+            }
+
+            /* Fast Case 3: Exact int or float (never has __html__ or HTML special chars) */
+            if (PyLong_CheckExact(s) || PyFloat_CheckExact(s)) {
+                PyObject *str_s = PyObject_Str(s);
+                if (str_s == NULL) {
+                    *handled = 1;
+                    return NULL;
+                }
+                assert(PyUnicode_CheckExact(str_s));
+                Py_ssize_t len = PyUnicode_GET_LENGTH(str_s);
+                int skind = PyUnicode_KIND(str_s);
+                int is_ascii = PyUnicode_IS_ASCII(str_s);
+                void *dst = NULL;
+                PyObject *res = jinja_alloc_markup_buffer(markup_tp, len, skind, is_ascii, &dst);
+                if (res != NULL) {
+                    memcpy(dst, PyUnicode_DATA(str_s), (size_t)(len + 1) * (size_t)skind);
+                    _PyASCIIObject_CAST(res)->hash = _PyASCIIObject_CAST(str_s)->hash;
+                }
+                Py_DECREF(str_s);
+                *handled = 1;
+                return res;
+            }
+
+            /* General object: check __html__ first, then str(s) + escape */
+            PyObject *html_meth = NULL;
+            int has_html = PyObject_GetOptionalAttr(s, jj_str___html__, &html_meth);
+            if (has_html < 0) {
+                *handled = 1;
+                return NULL;
+            }
+            if (html_meth != NULL) {
+                PyObject *html_res = _PyObject_CallNoArgs(html_meth);
+                Py_DECREF(html_meth);
+                if (html_res == NULL) {
+                    *handled = 1;
+                    return NULL;
+                }
+                if (Py_IS_TYPE(html_res, markup_tp)) {
+                    *handled = 1;
+                    return html_res;
+                }
+                if (PyUnicode_CheckExact(html_res)) {
+                    Py_ssize_t len = PyUnicode_GET_LENGTH(html_res);
+                    int skind = PyUnicode_KIND(html_res);
+                    int is_ascii = PyUnicode_IS_ASCII(html_res);
+                    void *dst = NULL;
+                    PyObject *res = jinja_alloc_markup_buffer(markup_tp, len, skind, is_ascii, &dst);
+                    if (res != NULL) {
+                        memcpy(dst, PyUnicode_DATA(html_res), (size_t)(len + 1) * (size_t)skind);
+                        _PyASCIIObject_CAST(res)->hash = _PyASCIIObject_CAST(html_res)->hash;
+                    }
+                    Py_DECREF(html_res);
+                    *handled = 1;
+                    return res;
+                }
+                PyObject *res = PyObject_CallOneArg(aux_obj, html_res);
+                Py_DECREF(html_res);
+                *handled = 1;
+                return res;
+            }
+
+            PyObject *str_s = PyObject_Str(s);
+            if (str_s == NULL) {
+                *handled = 1;
+                return NULL;
+            }
+            if (!PyUnicode_CheckExact(str_s)) {
+                Py_DECREF(str_s);
+                return NULL;
+            }
+            PyObject *res = jinja_escape_unicode(str_s, markup_tp);
+            Py_DECREF(str_s);
+            *handled = 1;
+            return res;
+        }
+
+        case JINJA_FN_ENV_GETATTR: {
+            if (total_args != 3 || !PyUnicode_CheckExact(args[2])) {
+                return NULL;
+            }
+            PyObject *obj = args[1];
+            PyObject *attr = args[2];
+
+            /* Fast Case 1: dict (avoids raising & catching AttributeError on every lookup!) */
+            if (PyDict_CheckExact(obj)) {
+                if (_PyType_Lookup(&PyDict_Type, attr) == NULL) {
+                    PyObject *val = PyDict_GetItemWithError(obj, attr);
+                    if (val != NULL) {
+                        *handled = 1;
+                        return Py_NewRef(val);
+                    }
+                    if (PyErr_Occurred()) {
+                        *handled = 1;
+                        return NULL;
+                    }
+                    /* Key missing: fall back to Python so self.undefined(obj=obj, name=attr) runs */
+                    return NULL;
+                }
+            }
+
+            /* Fast Case 2: LoopContext.index, LoopContext.index0, LoopContext.first */
+            PyObject *missing = NULL;
+            PyTypeObject *obj_tp = Py_TYPE(obj);
+            if (jinja_verify_loop_context_type(obj_tp, &missing)) {
+                int which = 0;
+                if (attr == jj_str_index || PyUnicode_CompareWithASCIIString(attr, "index") == 0) {
+                    which = 1;
+                }
+                else if (attr == jj_str_index0 || PyUnicode_CompareWithASCIIString(attr, "index0") == 0) {
+                    which = 2;
+                }
+                else if (attr == jj_str_first || PyUnicode_CompareWithASCIIString(attr, "first") == 0) {
+                    which = 3;
+                }
+                if (which != 0) {
+                    if ((obj_tp->tp_flags & Py_TPFLAGS_INLINE_VALUES) &&
+                        _PyObject_GetManagedDict(obj) == NULL &&
+                        _PyObject_InlineValues(obj)->valid &&
+                        jj_loop_idx_index0 >= 0)
+                    {
+                        PyObject *iv = _PyObject_InlineValues(obj)->values[jj_loop_idx_index0];
+                        if (iv != NULL && _PyLong_CheckExactAndCompact(iv)) {
+                            Py_ssize_t idx0 = _PyLong_CompactValue((PyLongObject *)iv);
+                            *handled = 1;
+                            if (which == 2) {
+                                return Py_NewRef(iv);
+                            }
+                            if (which == 1) {
+                                return PyLong_FromSsize_t(idx0 + 1);
+                            }
+                            return PyBool_FromLong(idx0 == 0);
+                        }
+                    }
+                    PyObject *idx0_o = PyObject_GenericGetAttr(obj, jj_str_index0);
+                    if (idx0_o != NULL && _PyLong_CheckExactAndCompact(idx0_o)) {
+                        Py_ssize_t idx0 = _PyLong_CompactValue((PyLongObject *)idx0_o);
+                        if (which == 2) {
+                            *handled = 1;
+                            return idx0_o;
+                        }
+                        Py_DECREF(idx0_o);
+                        *handled = 1;
+                        if (which == 1) {
+                            return PyLong_FromSsize_t(idx0 + 1);
+                        }
+                        return PyBool_FromLong(idx0 == 0);
+                    }
+                    Py_XDECREF(idx0_o);
+                    PyErr_Clear();
+                }
+            }
+
+            /* Fast Case 3: Inline-values object (@dataclass / standard model instance) */
+            if (obj_tp->tp_getattro == PyObject_GenericGetAttr &&
+                (obj_tp->tp_flags & Py_TPFLAGS_INLINE_VALUES) &&
+                _PyObject_GetManagedDict(obj) == NULL &&
+                _PyObject_InlineValues(obj)->valid)
+            {
+                PyDictKeysObject *keys = ((PyHeapTypeObject *)obj_tp)->ht_cached_keys;
+                if (keys != NULL) {
+                    Py_ssize_t f_idx = _PyDictKeys_StringLookupSplit(keys, attr);
+                    if (f_idx >= 0) {
+                        PyObject *val = _PyObject_InlineValues(obj)->values[f_idx];
+                        if (val != NULL) {
+                            PyObject *descr = _PyType_Lookup(obj_tp, attr);
+                            if (descr == NULL || Py_TYPE(descr)->tp_descr_get == NULL) {
+                                *handled = 1;
+                                return Py_NewRef(val);
+                            }
+                        }
+                    }
+                }
+            }
+
+            /* Fast Case 4: General object / fallback to GetItem */
+            PyObject *res = PyObject_GetAttr(obj, attr);
+            if (res != NULL) {
+                *handled = 1;
+                return res;
+            }
+            if (!PyErr_ExceptionMatches(PyExc_AttributeError)) {
+                *handled = 1;
+                return NULL;
+            }
+            PyErr_Clear();
+            res = PyObject_GetItem(obj, attr);
+            if (res != NULL) {
+                *handled = 1;
+                return res;
+            }
+            if (PyErr_ExceptionMatches(PyExc_TypeError) ||
+                PyErr_ExceptionMatches(PyExc_LookupError) ||
+                PyErr_ExceptionMatches(PyExc_AttributeError))
+            {
+                PyErr_Clear();
+                return NULL; /* Fall back to Python for self.undefined(...) */
+            }
+            *handled = 1;
+            return NULL;
+        }
+
+        case JINJA_FN_ENV_GETITEM: {
+            if (total_args != 3) {
+                return NULL;
+            }
+            PyObject *obj = args[1];
+            PyObject *arg = args[2];
+
+            if (PyDict_CheckExact(obj)) {
+                PyObject *val = PyDict_GetItemWithError(obj, arg);
+                if (val != NULL) {
+                    *handled = 1;
+                    return Py_NewRef(val);
+                }
+                if (PyErr_Occurred()) {
+                    if (PyErr_ExceptionMatches(PyExc_TypeError)) {
+                        PyErr_Clear();
+                        return NULL;
+                    }
+                    *handled = 1;
+                    return NULL;
+                }
+                return NULL;
+            }
+            if ((PyList_CheckExact(obj) || PyTuple_CheckExact(obj)) &&
+                _PyLong_CheckExactAndCompact(arg))
+            {
+                Py_ssize_t idx = _PyLong_CompactValue((PyLongObject *)arg);
+                Py_ssize_t n = PyList_CheckExact(obj) ? PyList_GET_SIZE(obj) : PyTuple_GET_SIZE(obj);
+                if (idx < 0) {
+                    idx += n;
+                }
+                if (idx >= 0 && idx < n) {
+                    PyObject *item = PyList_CheckExact(obj)
+                        ? PyList_GET_ITEM(obj, idx)
+                        : PyTuple_GET_ITEM(obj, idx);
+                    *handled = 1;
+                    return Py_NewRef(item);
+                }
+                return NULL;
+            }
+
+            PyObject *res = PyObject_GetItem(obj, arg);
+            if (res != NULL) {
+                *handled = 1;
+                return res;
+            }
+            if (PyErr_ExceptionMatches(PyExc_AttributeError) ||
+                PyErr_ExceptionMatches(PyExc_TypeError) ||
+                PyErr_ExceptionMatches(PyExc_LookupError))
+            {
+                PyErr_Clear();
+                if (PyUnicode_CheckExact(arg)) {
+                    res = PyObject_GetAttr(obj, arg);
+                    if (res != NULL) {
+                        *handled = 1;
+                        return res;
+                    }
+                    if (PyErr_ExceptionMatches(PyExc_AttributeError)) {
+                        PyErr_Clear();
+                        return NULL;
+                    }
+                    *handled = 1;
+                    return NULL;
+                }
+                return NULL;
+            }
+            *handled = 1;
+            return NULL;
+        }
+
+        case JINJA_FN_CTX_RESOLVE_OR_MISSING: {
+            if (total_args != 2 || aux_obj == NULL) {
+                return NULL;
+            }
+            PyObject *ctx = args[0];
+            PyObject *key = args[1];
+            PyTypeObject *ctx_tp = Py_TYPE(ctx);
+            PyObject *vars = NULL;
+            PyObject *parent = NULL;
+            int borrowed_vp = 0;
+
+            if ((ctx_tp->tp_flags & Py_TPFLAGS_INLINE_VALUES) &&
+                _PyObject_GetManagedDict(ctx) == NULL &&
+                _PyObject_InlineValues(ctx)->valid)
+            {
+                if (ctx_tp != jj_cached_ctx_tp ||
+                    ctx_tp->tp_version_tag == 0 ||
+                    ctx_tp->tp_version_tag != jj_cached_ctx_ver)
+                {
+                    PyDictKeysObject *keys = ((PyHeapTypeObject *)ctx_tp)->ht_cached_keys;
+                    if (keys != NULL &&
+                        _PyType_Lookup(ctx_tp, jj_str_vars) == NULL &&
+                        _PyType_Lookup(ctx_tp, jj_str_parent) == NULL)
+                    {
+                        jj_ctx_idx_vars = _PyDictKeys_StringLookupSplit(keys, jj_str_vars);
+                        jj_ctx_idx_parent = _PyDictKeys_StringLookupSplit(keys, jj_str_parent);
+                        jj_cached_ctx_tp = ctx_tp;
+                        jj_cached_ctx_ver = ctx_tp->tp_version_tag;
+                    }
+                }
+                if (ctx_tp == jj_cached_ctx_tp &&
+                    jj_ctx_idx_vars >= 0 && jj_ctx_idx_parent >= 0)
+                {
+                    PyDictValues *vals = _PyObject_InlineValues(ctx);
+                    vars = vals->values[jj_ctx_idx_vars];
+                    parent = vals->values[jj_ctx_idx_parent];
+                    if (vars != NULL && parent != NULL &&
+                        PyDict_CheckExact(vars) && PyDict_CheckExact(parent))
+                    {
+                        borrowed_vp = 1;
+                    }
+                }
+            }
+
+            if (!borrowed_vp) {
+                vars = PyObject_GenericGetAttr(ctx, jj_str_vars);
+                if (vars == NULL || !PyDict_CheckExact(vars)) {
+                    Py_XDECREF(vars);
+                    PyErr_Clear();
+                    return NULL;
+                }
+                parent = PyObject_GenericGetAttr(ctx, jj_str_parent);
+                if (parent == NULL || !PyDict_CheckExact(parent)) {
+                    Py_DECREF(vars);
+                    Py_XDECREF(parent);
+                    PyErr_Clear();
+                    return NULL;
+                }
+            }
+
+            if (PyDict_GET_SIZE(vars) > 0) {
+                PyObject *val = PyDict_GetItemWithError(vars, key);
+                if (val != NULL) {
+                    if (!borrowed_vp) {
+                        Py_DECREF(vars);
+                        Py_DECREF(parent);
+                    }
+                    *handled = 1;
+                    return Py_NewRef(val);
+                }
+                if (PyErr_Occurred()) {
+                    if (!borrowed_vp) {
+                        Py_DECREF(vars);
+                        Py_DECREF(parent);
+                    }
+                    *handled = 1;
+                    return NULL;
+                }
+            }
+
+            PyObject *val = PyDict_GetItemWithError(parent, key);
+            if (!borrowed_vp) {
+                Py_DECREF(vars);
+                Py_DECREF(parent);
+            }
+            if (val != NULL) {
+                *handled = 1;
+                return Py_NewRef(val);
+            }
+            if (PyErr_Occurred()) {
+                *handled = 1;
+                return NULL;
+            }
+            *handled = 1;
+            return Py_NewRef(aux_obj);
+        }
+
+        case JINJA_FN_FILTER_UPPER:
+        case JINJA_FN_FILTER_LOWER: {
+            if (total_args != 1) {
+                return NULL;
+            }
+            PyObject *s = args[0];
+            PyObject *str_s = PyUnicode_Check(s) ? Py_NewRef(s) : PyObject_Str(s);
+            if (str_s == NULL) {
+                *handled = 1;
+                return NULL;
+            }
+            PyObject *res = PyObject_CallMethodNoArgs(
+                str_s, (kind == JINJA_FN_FILTER_UPPER) ? jj_str_upper : jj_str_lower);
+            Py_DECREF(str_s);
+            *handled = 1;
+            return res;
+        }
+
+        case JINJA_FN_FILTER_DEFAULT: {
+            if (total_args < 1 || total_args > 3 || aux_obj == NULL) {
+                return NULL;
+            }
+            PyObject *undef_tp = aux_obj;
+            PyObject *value = args[0];
+            int is_undef = 0;
+            if (PyUnicode_CheckExact(value) || PyLong_CheckExact(value) ||
+                PyFloat_CheckExact(value) || PyDict_CheckExact(value) ||
+                PyList_CheckExact(value) || PyTuple_CheckExact(value) ||
+                PyBool_Check(value) || value == Py_None)
+            {
+                is_undef = 0;
+            }
+            else if (Py_IS_TYPE(value, (PyTypeObject *)undef_tp)) {
+                is_undef = 1;
+            }
+            else {
+                is_undef = PyObject_IsInstance(value, undef_tp);
+                if (is_undef < 0) {
+                    *handled = 1;
+                    return NULL;
+                }
+            }
+            if (is_undef) {
+                PyObject *def_val = (total_args >= 2)
+                    ? args[1]
+                    : Py_GetConstant(Py_CONSTANT_EMPTY_STR);
+                *handled = 1;
+                return Py_NewRef(def_val);
+            }
+            if (total_args == 3 && args[2] != Py_False) {
+                int b = (args[2] == Py_True) ? 1 : PyObject_IsTrue(args[2]);
+                if (b < 0) {
+                    *handled = 1;
+                    return NULL;
+                }
+                if (b) {
+                    int v_true = PyObject_IsTrue(value);
+                    if (v_true < 0) {
+                        *handled = 1;
+                        return NULL;
+                    }
+                    if (!v_true) {
+                        *handled = 1;
+                        return Py_NewRef(args[1]);
+                    }
+                }
+            }
+            *handled = 1;
+            return Py_NewRef(value);
+        }
+
+        default:
+            return NULL;
+    }
+}
+
 
 
