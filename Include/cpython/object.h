@@ -396,6 +396,7 @@ typedef struct {
 PyAPI_DATA(int) _Py_graph_opt_enabled;
 PyAPI_DATA(int) _Py_sym_opt_enabled;
 PyAPI_DATA(int) _Py_datamodel_opt_enabled;
+PyAPI_DATA(int) _Py_mpmath_opt_enabled;
 PyAPI_FUNC(PyObject *) _PyType_TryFastInlineIterDict(PyObject *self);
 PyAPI_FUNC(int) _PyEval_TryBulkGraphDictFromGen(PyObject *dict, PyObject *gen_o);
 PyAPI_FUNC(int) _PyEval_FastRationalOpBig(PyObject *left_o, PyObject *right_o,
@@ -410,6 +411,14 @@ PyAPI_FUNC(PyObject *) _PyEval_TryFastTypeKwCall(PyTypeObject *tp, PyObject *con
 PyAPI_FUNC(PyObject *) _PyEval_TryFastDataModelCall(PyObject *callable, PyObject *arg, int *handled);
 PyAPI_FUNC(PyObject *) _PyEval_TryFastDataModelKwCall(PyObject *callable, PyObject *const *args, Py_ssize_t total_args, PyObject *kwnames, int *handled);
 PyAPI_FUNC(int) _PyEval_TryFastObjectSetAttr(PyObject *callable, PyObject *self, PyObject *name, PyObject *value);
+PyAPI_FUNC(int) _PyEval_IsMpmathFastCall(PyObject *func);
+PyAPI_FUNC(PyObject *) _PyEval_TryFastMpmathCall(PyObject *callable, PyObject *const *args, Py_ssize_t total_args, int *handled);
+PyAPI_FUNC(int) _PyEval_MpmathBinOpGuard(PyObject *lhs, PyObject *rhs, int oparg);
+PyAPI_FUNC(PyObject *) _PyEval_TryFastMpmathBinOp(PyObject *lhs, PyObject *rhs, int oparg);
+PyAPI_FUNC(PyObject *) _PyEval_TryFastMpmathBinOpInPlace(PyObject *lhs, PyObject *rhs, int oparg, int can_reuse_lhs, int can_reuse_rhs, int *reused_side);
+PyAPI_FUNC(int) _PyEval_TryFastMpmathMatrixSetItem(PyObject *container_o, PyObject *sub_o, PyObject *v_o);
+PyAPI_FUNC(PyObject *) _PyEval_TryFastMpmathUnaryNeg(PyObject *self, int can_reuse);
+PyAPI_FUNC(PyObject *) _PyEval_TryFastMpmathCompare(PyObject *lhs, PyObject *rhs, int op);
 
 struct _specialization_cache {
     // In order to avoid bloating the bytecode with lots of inline caches, the

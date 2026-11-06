@@ -1836,8 +1836,13 @@ specialize_py_call(PyFunctionObject *func, _Py_CODEUNIT *instr, int nargs,
     write_u32(cache->func_version, version);
     uint8_t opcode;
     if (argcount == nargs + bound_method) {
-        opcode =
-            bound_method ? CALL_BOUND_METHOD_EXACT_ARGS : CALL_PY_EXACT_ARGS;
+        if (!bound_method && _PyEval_IsMpmathFastCall((PyObject *)func)) {
+            opcode = CALL_PY_GENERAL;
+        }
+        else {
+            opcode =
+                bound_method ? CALL_BOUND_METHOD_EXACT_ARGS : CALL_PY_EXACT_ARGS;
+        }
     }
     else {
         opcode = bound_method ? CALL_BOUND_METHOD_GENERAL : CALL_PY_GENERAL;
@@ -3569,6 +3574,16 @@ static _PyBinaryOpSpecializationDescr _Py_InlineGetItem_Descr = {
     .result_unique = 3,
 };
 
+static _PyBinaryOpSpecializationDescr _Py_MpmathBinOp_Descr = {
+    .oparg = 0,
+    .lhs_type = NULL,
+    .rhs_type = NULL,
+    .guard = binop_inline_math_guard_fallback,
+    .action = binop_inline_math_action_fallback,
+    .result_type = NULL,
+    .result_unique = 4,
+};
+
 static int
 binop_lookup_slot_offset(PyTypeObject *tp, PyObject *attr_name, int is_store, uint16_t *out_offset)
 {
@@ -5008,6 +5023,10 @@ _Py_Specialize_BinaryOp(_PyStackRef lhs_st, _PyStackRef rhs_st, _Py_CODEUNIT *in
                         specialize(instr, BINARY_OP_EXTEND);
                         write_ptr(cache->external_cache, (void *)&_Py_InlineGetItem_Descr);
                     }
+                    else if (_PyEval_MpmathBinOpGuard(lhs, rhs, NB_SUBSCR)) {
+                        specialize(instr, BINARY_OP_EXTEND);
+                        write_ptr(cache->external_cache, (void *)&_Py_MpmathBinOp_Descr);
+                    }
                     else {
                         specialize(instr, BINARY_OP_SUBSCR_GETITEM);
                     }
@@ -5017,6 +5036,12 @@ _Py_Specialize_BinaryOp(_PyStackRef lhs_st, _PyStackRef rhs_st, _Py_CODEUNIT *in
             }
             Py_XDECREF(descriptor);
             break;
+    }
+
+    if (_PyEval_MpmathBinOpGuard(lhs, rhs, oparg)) {
+        specialize(instr, BINARY_OP_EXTEND);
+        write_ptr(cache->external_cache, (void *)&_Py_MpmathBinOp_Descr);
+        return;
     }
 
     _PyBinaryOpSpecializationDescr *descr;
@@ -7430,3 +7455,4399 @@ _PyEval_TryFastObjectSetAttr(PyObject *callable, PyObject *self, PyObject *name,
     }
     return 0;
 }
+
+/* =========================================================================
+ * Ecosystem #3: Arbitrary-Precision Floating-Point & Special Functions
+ * (mpmath 1.3.0) C-Level Fast Paths
+ * ========================================================================= */
+
+int _Py_mpmath_opt_enabled = 1;
+
+typedef unsigned __int128 mp_u128;
+typedef __int128 mp_i128;
+
+/* Parsed raw 4-tuple (sign, man, exp, bc) representation.
+ * Special values when man is zero (is_zero_man == 1):
+ *   exp == 0:    fzero  (0, 0, 0, 0)
+ *   exp == -123: finf   (0, 0, -123, -2)
+ *   exp == -456: fninf  (1, 0, -456, -3)
+ *   exp == -789: fnan   (0, 0, -789, -1)
+ */
+typedef struct {
+    int sign;           /* 0 or 1 */
+    int is_zero_man;    /* 1 if man == 0, 0 if man > 0 */
+    int fits_u128;      /* 1 if man fits in mp_u128 */
+    mp_u128 man_u128;   /* valid when fits_u128 == 1 */
+    PyObject *man_obj;  /* borrowed PyLongObject* */
+    Py_ssize_t exp;
+    Py_ssize_t bc;
+    PyObject *raw_tuple; /* borrowed original 4-tuple */
+} _PyMpmathRaw;
+
+static PyObject *mp_str_mpf_slot = NULL;
+static PyObject *mp_str_ctxdata = NULL;
+static PyObject *mp_str_data = NULL;
+static PyObject *mp_str_rows = NULL;
+static PyObject *mp_str_cols = NULL;
+static PyObject *mp_str_LU = NULL;
+static PyObject *mp_str_ctx = NULL;
+static PyObject *mp_str_zero = NULL;
+static PyObject *mp_str_mpf = NULL;
+
+static PyObject *mp_cached_fzero = NULL;
+static PyObject *mp_cached_fone = NULL;
+static PyObject *mp_cached_finf = NULL;
+static PyObject *mp_cached_fninf = NULL;
+static PyObject *mp_cached_fnan = NULL;
+
+static inline PyObject *
+mpmath_small_int(int val)
+{
+    return (PyObject *)&_Py_SINGLETON(small_ints)[_PY_NSMALLNEGINTS + val];
+}
+#define _PyLong_GetSmallInt_internal(v) mpmath_small_int(v)
+
+static inline int
+mpmath_ensure_strings(void)
+{
+    if (__builtin_expect(mp_str_mpf_slot != NULL, 1)) {
+        return 1;
+    }
+    mp_str_mpf_slot = PyUnicode_InternFromString("_mpf_");
+    mp_str_ctxdata = PyUnicode_InternFromString("_ctxdata");
+    mp_str_data = PyUnicode_InternFromString("_matrix__data");
+    mp_str_rows = PyUnicode_InternFromString("_matrix__rows");
+    mp_str_cols = PyUnicode_InternFromString("_matrix__cols");
+    mp_str_LU = PyUnicode_InternFromString("_LU");
+    mp_str_ctx = PyUnicode_InternFromString("ctx");
+    mp_str_zero = PyUnicode_InternFromString("zero");
+    mp_str_mpf = PyUnicode_InternFromString("mpf");
+    if (!mp_str_mpf_slot || !mp_str_ctxdata || !mp_str_data ||
+        !mp_str_rows || !mp_str_cols || !mp_str_LU ||
+        !mp_str_ctx || !mp_str_zero || !mp_str_mpf)
+    {
+        PyErr_Clear();
+        return 0;
+    }
+    return 1;
+}
+
+static PyObject *
+mpmath_make_4tuple_ssizet(int sign, PyObject *man_steal, Py_ssize_t exp, Py_ssize_t bc)
+{
+    if (man_steal == NULL) {
+        return NULL;
+    }
+    PyObject *s_o = _PyLong_GetSmallInt_internal(sign ? 1 : 0);
+    PyObject *e_o = PyLong_FromSsize_t(exp);
+    PyObject *b_o = PyLong_FromSsize_t(bc);
+    if (e_o == NULL || b_o == NULL) {
+        Py_DECREF(man_steal);
+        Py_XDECREF(e_o);
+        Py_XDECREF(b_o);
+        return NULL;
+    }
+    PyObject *tup = PyTuple_New(4);
+    if (tup == NULL) {
+        Py_DECREF(man_steal);
+        Py_DECREF(e_o);
+        Py_DECREF(b_o);
+        return NULL;
+    }
+    PyTuple_SET_ITEM(tup, 0, Py_NewRef(s_o));
+    PyTuple_SET_ITEM(tup, 1, man_steal);
+    PyTuple_SET_ITEM(tup, 2, e_o);
+    PyTuple_SET_ITEM(tup, 3, b_o);
+    return tup;
+}
+
+static inline PyObject *
+mpmath_get_special_tuple(int which)
+{
+    /* which: 0=fzero, 1=fone, 2=finf, 3=fninf, 4=fnan */
+    if (__builtin_expect(mp_cached_fzero == NULL, 0)) {
+        mp_cached_fzero = mpmath_make_4tuple_ssizet(0, PyLong_FromLong(0), 0, 0);
+        mp_cached_fone  = mpmath_make_4tuple_ssizet(0, PyLong_FromLong(1), 0, 1);
+        mp_cached_finf  = mpmath_make_4tuple_ssizet(0, PyLong_FromLong(0), -456, -2);
+        mp_cached_fninf = mpmath_make_4tuple_ssizet(1, PyLong_FromLong(0), -789, -3);
+        mp_cached_fnan  = mpmath_make_4tuple_ssizet(0, PyLong_FromLong(0), -123, -1);
+    }
+    switch (which) {
+        case 0: return Py_XNewRef(mp_cached_fzero);
+        case 1: return Py_XNewRef(mp_cached_fone);
+        case 2: return Py_XNewRef(mp_cached_finf);
+        case 3: return Py_XNewRef(mp_cached_fninf);
+        default: return Py_XNewRef(mp_cached_fnan);
+    }
+}
+
+static inline int
+mpmath_bitcount_u64(uint64_t v)
+{
+    return v == 0 ? 0 : (64 - __builtin_clzll(v));
+}
+
+static inline int
+mpmath_bitcount_u128(mp_u128 v)
+{
+    uint64_t hi = (uint64_t)(v >> 64);
+    if (hi != 0) {
+        return 128 - __builtin_clzll(hi);
+    }
+    uint64_t lo = (uint64_t)v;
+    return lo == 0 ? 0 : (64 - __builtin_clzll(lo));
+}
+
+static inline int
+mpmath_ctz_u128(mp_u128 v)
+{
+    uint64_t lo = (uint64_t)v;
+    if (lo != 0) {
+        return __builtin_ctzll(lo);
+    }
+    uint64_t hi = (uint64_t)(v >> 64);
+    return 64 + __builtin_ctzll(hi);
+}
+
+static inline Py_ssize_t
+mpmath_bitcount_pylong(PyObject *n_obj)
+{
+    if (!PyLong_Check(n_obj)) {
+        return -1;
+    }
+    PyLongObject *v = (PyLongObject *)n_obj;
+    if (_PyLong_IsZero(v)) {
+        return 0;
+    }
+    if (_PyLong_IsCompact(v)) {
+        Py_ssize_t val = _PyLong_CompactValue(v);
+        uint64_t uval = val < 0 ? (uint64_t)(-(val + 1)) + 1ULL : (uint64_t)val;
+        return mpmath_bitcount_u64(uval);
+    }
+    Py_ssize_t ndigits = _PyLong_DigitCount(v);
+    digit top = v->long_value.ob_digit[ndigits - 1];
+    return (ndigits - 1) * PyLong_SHIFT + mpmath_bitcount_u64((uint64_t)top);
+}
+
+static inline int
+mpmath_pylong_to_u128(PyObject *obj, int *out_sign, mp_u128 *out_val)
+{
+    if (!PyLong_Check(obj)) {
+        return 0;
+    }
+    PyLongObject *v = (PyLongObject *)obj;
+    if (_PyLong_IsZero(v)) {
+        *out_sign = 0;
+        *out_val = 0;
+        return 1;
+    }
+    if (_PyLong_IsCompact(v)) {
+        Py_ssize_t sval = _PyLong_CompactValue(v);
+        if (sval < 0) {
+            *out_sign = 1;
+            *out_val = (mp_u128)((uint64_t)(-(sval + 1)) + 1ULL);
+        }
+        else {
+            *out_sign = 0;
+            *out_val = (mp_u128)(uint64_t)sval;
+        }
+        return 1;
+    }
+    Py_ssize_t ndigits = _PyLong_DigitCount(v);
+    *out_sign = _PyLong_IsNegative(v) ? 1 : 0;
+    if (ndigits * PyLong_SHIFT <= 120) {
+        mp_u128 acc = 0;
+        for (Py_ssize_t i = ndigits - 1; i >= 0; i--) {
+            acc = (acc << PyLong_SHIFT) | (mp_u128)v->long_value.ob_digit[i];
+        }
+        *out_val = acc;
+        return 1;
+    }
+    if (ndigits == 5 && PyLong_SHIFT == 30) {
+        digit d4 = v->long_value.ob_digit[4];
+        if (d4 < (1U << 8)) {
+            mp_u128 acc = (mp_u128)d4;
+            for (Py_ssize_t i = 3; i >= 0; i--) {
+                acc = (acc << 30) | (mp_u128)v->long_value.ob_digit[i];
+            }
+            *out_val = acc;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static PyObject *
+mpmath_pylong_from_u128(mp_u128 val, int is_neg)
+{
+    if ((val >> 64) == 0) {
+        uint64_t lo = (uint64_t)val;
+        if (!is_neg && lo <= (uint64_t)PY_SSIZE_T_MAX) {
+            return PyLong_FromSsize_t((Py_ssize_t)lo);
+        }
+        if (is_neg && lo <= (uint64_t)PY_SSIZE_T_MAX) {
+            return PyLong_FromSsize_t(-(Py_ssize_t)lo);
+        }
+    }
+    /* Construct multi-digit PyLong directly in base 2^PyLong_SHIFT */
+    digit digits[6];
+    int ndigits = 0;
+    mp_u128 tmp = val;
+    while (tmp != 0) {
+        digits[ndigits++] = (digit)(tmp & PyLong_MASK);
+        tmp >>= PyLong_SHIFT;
+    }
+_Py_COMP_DIAG_PUSH
+_Py_COMP_DIAG_IGNORE_DEPR_DECLS
+    PyLongObject *res = _PyLong_New(ndigits);
+_Py_COMP_DIAG_POP
+    if (res == NULL) {
+        return NULL;
+    }
+    for (int i = 0; i < ndigits; i++) {
+        res->long_value.ob_digit[i] = digits[i];
+    }
+    _PyLong_SetSignAndDigitCount(res, is_neg ? -1 : 1, ndigits);
+    return (PyObject *)res;
+}
+
+static inline int
+mpmath_parse_rnd(PyObject *rnd_obj)
+{
+    if (rnd_obj == NULL || !PyUnicode_Check(rnd_obj)) {
+        return 0;
+    }
+    if (PyUnicode_GET_LENGTH(rnd_obj) != 1) {
+        return 0;
+    }
+    Py_UCS4 ch = PyUnicode_READ_CHAR(rnd_obj, 0);
+    if (ch == 'n' || ch == 'f' || ch == 'c' || ch == 'd' || ch == 'u') {
+        return (int)ch;
+    }
+    return 0;
+}
+
+static inline int
+mpmath_shifts_down(int rnd, int sign)
+{
+    switch (rnd) {
+        case 'f': return sign == 0;
+        case 'c': return sign != 0;
+        case 'd': return 1;
+        case 'u': return 0;
+        default:  return 1;
+    }
+}
+
+/* Inspect bit `bit_idx` of a positive PyLongObject */
+static inline int
+mpmath_pylong_get_bit(PyLongObject *v, Py_ssize_t bit_idx)
+{
+    Py_ssize_t d_idx = bit_idx / PyLong_SHIFT;
+    Py_ssize_t ndigits = _PyLong_DigitCount(v);
+    if (d_idx < 0 || d_idx >= ndigits) {
+        return 0;
+    }
+    int shift = (int)(bit_idx % PyLong_SHIFT);
+    return (int)((v->long_value.ob_digit[d_idx] >> shift) & 1);
+}
+
+/* Check whether any of bits [0, k-1] of positive PyLongObject `v` is non-zero */
+static inline int
+mpmath_pylong_has_nonzero_low_bits(PyLongObject *v, Py_ssize_t k)
+{
+    if (k <= 0) {
+        return 0;
+    }
+    Py_ssize_t ndigits = _PyLong_DigitCount(v);
+    Py_ssize_t full_digits = k / PyLong_SHIFT;
+    int rem_bits = (int)(k % PyLong_SHIFT);
+    if (full_digits >= ndigits) {
+        return !_PyLong_IsZero(v);
+    }
+    for (Py_ssize_t i = 0; i < full_digits; i++) {
+        if (v->long_value.ob_digit[i] != 0) {
+            return 1;
+        }
+    }
+    if (rem_bits > 0) {
+        digit mask = ((digit)1 << rem_bits) - 1;
+        if ((v->long_value.ob_digit[full_digits] & mask) != 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* Count trailing zero bits of a positive PyLongObject `v` */
+static inline Py_ssize_t
+mpmath_pylong_ctz(PyLongObject *v)
+{
+    Py_ssize_t ndigits = _PyLong_DigitCount(v);
+    for (Py_ssize_t i = 0; i < ndigits; i++) {
+        digit d = v->long_value.ob_digit[i];
+        if (d != 0) {
+            return i * PyLong_SHIFT + __builtin_ctzll((uint64_t)d);
+        }
+    }
+    return 0;
+}
+
+/* Core C implementation of _normalize and _normalize1 on mp_u128 */
+static PyObject *
+mpmath_normalize_u128(int sign, mp_u128 man, Py_ssize_t exp, Py_ssize_t bc,
+                      Py_ssize_t prec, int rnd)
+{
+    if (man == 0) {
+        return mpmath_get_special_tuple(0);
+    }
+    Py_ssize_t n = bc - prec;
+    if (n > 0) {
+        if (n >= 128) {
+            /* Shifting right by >= 128 bits when man < 2^128 */
+            int inc = 0;
+            if (rnd == 'n') {
+                if (n == 128) {
+                    int bit_n_1 = (int)(man >> 127);
+                    int has_low = (man & (((mp_u128)1 << 127) - 1)) != 0;
+                    if (bit_n_1 && has_low) {
+                        inc = 1;
+                    }
+                }
+            }
+            else if (!mpmath_shifts_down(rnd, sign)) {
+                inc = 1;
+            }
+            man = (mp_u128)inc;
+        }
+        else {
+            int inc = 0;
+            if (rnd == 'n') {
+                mp_u128 t = man >> (n - 1);
+                if (t & 1) {
+                    int sticky = (n > 1) && ((man & (((mp_u128)1 << (n - 1)) - 1)) != 0);
+                    if ((t & 2) || sticky) {
+                        inc = 1;
+                    }
+                }
+            }
+            else if (!mpmath_shifts_down(rnd, sign)) {
+                if ((man & (((mp_u128)1 << n) - 1)) != 0) {
+                    inc = 1;
+                }
+            }
+            man = (man >> n) + (mp_u128)inc;
+        }
+        exp += n;
+        bc = prec;
+    }
+    if ((man & 1) == 0) {
+        int tz = mpmath_ctz_u128(man);
+        man >>= tz;
+        exp += tz;
+        bc -= tz;
+    }
+    if (man == 1) {
+        bc = 1;
+    }
+    PyObject *man_o = mpmath_pylong_from_u128(man, 0);
+    return mpmath_make_4tuple_ssizet(sign, man_o, exp, bc);
+}
+
+/* Core C implementation of _normalize and _normalize1 for arbitrary PyLong */
+static PyObject *
+mpmath_normalize_pylong(int sign, PyObject *man_in, Py_ssize_t exp, Py_ssize_t bc,
+                        Py_ssize_t prec, int rnd, int man_is_odd)
+{
+    int m_sign = 0;
+    mp_u128 m_u128 = 0;
+    if (bc <= 126 && mpmath_pylong_to_u128(man_in, &m_sign, &m_u128) && m_sign == 0) {
+        return mpmath_normalize_u128(sign, m_u128, exp, bc, prec, rnd);
+    }
+    PyLongObject *v = (PyLongObject *)man_in;
+    if (_PyLong_IsZero(v)) {
+        return mpmath_get_special_tuple(0);
+    }
+    if (man_is_odd && bc <= prec) {
+        return mpmath_make_4tuple_ssizet(sign, Py_NewRef(man_in), exp, bc);
+    }
+    PyObject *man = Py_NewRef(man_in);
+    Py_ssize_t n = bc - prec;
+    if (n > 0) {
+        int inc = 0;
+        PyLongObject *lv = (PyLongObject *)man;
+        if (rnd == 'n') {
+            int bit_nm1 = mpmath_pylong_get_bit(lv, n - 1);
+            if (bit_nm1) {
+                int bit_n = mpmath_pylong_get_bit(lv, n);
+                if (bit_n || mpmath_pylong_has_nonzero_low_bits(lv, n - 1)) {
+                    inc = 1;
+                }
+            }
+        }
+        else if (!mpmath_shifts_down(rnd, sign)) {
+            if (mpmath_pylong_has_nonzero_low_bits(lv, n)) {
+                inc = 1;
+            }
+        }
+        PyObject *n_obj = PyLong_FromSsize_t(n);
+        if (n_obj == NULL) {
+            Py_DECREF(man);
+            return NULL;
+        }
+        PyObject *shifted = PyNumber_Rshift(man, n_obj);
+        Py_DECREF(n_obj);
+        Py_DECREF(man);
+        if (shifted == NULL) {
+            return NULL;
+        }
+        man = shifted;
+        if (inc) {
+            PyObject *one = _PyLong_GetSmallInt_internal(1);
+            PyObject *inc_man = PyNumber_Add(man, one);
+            Py_DECREF(man);
+            if (inc_man == NULL) {
+                return NULL;
+            }
+            man = inc_man;
+        }
+        exp += n;
+        bc = prec;
+    }
+    PyLongObject *lv2 = (PyLongObject *)man;
+    if (!_PyLong_IsZero(lv2) && (lv2->long_value.ob_digit[0] & 1) == 0) {
+        Py_ssize_t tz = mpmath_pylong_ctz(lv2);
+        if (tz > 0) {
+            PyObject *tz_obj = PyLong_FromSsize_t(tz);
+            if (tz_obj == NULL) {
+                Py_DECREF(man);
+                return NULL;
+            }
+            PyObject *stripped = PyNumber_Rshift(man, tz_obj);
+            Py_DECREF(tz_obj);
+            Py_DECREF(man);
+            if (stripped == NULL) {
+                return NULL;
+            }
+            man = stripped;
+            exp += tz;
+            bc -= tz;
+        }
+    }
+    if (_PyLong_IsCompact((PyLongObject *)man) &&
+        _PyLong_CompactValue((PyLongObject *)man) == 1)
+    {
+        bc = 1;
+    }
+    return mpmath_make_4tuple_ssizet(sign, man, exp, bc);
+}
+
+static PyObject *
+mpmath_c_from_man_exp(PyObject *man_obj, Py_ssize_t exp, Py_ssize_t prec, int rnd)
+{
+    int sign = 0;
+    mp_u128 uval = 0;
+    if (mpmath_pylong_to_u128(man_obj, &sign, &uval)) {
+        if (uval == 0) {
+            return mpmath_get_special_tuple(0);
+        }
+        int bc = mpmath_bitcount_u128(uval);
+        if (prec <= 0) {
+            if ((uval & 1) == 0) {
+                int tz = mpmath_ctz_u128(uval);
+                uval >>= tz;
+                exp += tz;
+                bc -= tz;
+            }
+            PyObject *m_o = mpmath_pylong_from_u128(uval, 0);
+            return mpmath_make_4tuple_ssizet(sign, m_o, exp, bc);
+        }
+        return mpmath_normalize_u128(sign, uval, exp, bc, prec, rnd);
+    }
+    if (!PyLong_Check(man_obj)) {
+        return NULL;
+    }
+    PyLongObject *lv = (PyLongObject *)man_obj;
+    if (_PyLong_IsZero(lv)) {
+        return mpmath_get_special_tuple(0);
+    }
+    PyObject *abs_man = NULL;
+    if (_PyLong_IsNegative(lv)) {
+        sign = 1;
+        abs_man = PyNumber_Negative(man_obj);
+        if (abs_man == NULL) {
+            return NULL;
+        }
+    }
+    else {
+        abs_man = Py_NewRef(man_obj);
+    }
+    Py_ssize_t bc = mpmath_bitcount_pylong(abs_man);
+    if (prec <= 0) {
+        PyLongObject *alv = (PyLongObject *)abs_man;
+        if ((alv->long_value.ob_digit[0] & 1) == 0) {
+            Py_ssize_t tz = mpmath_pylong_ctz(alv);
+            if (tz > 0) {
+                PyObject *tz_obj = PyLong_FromSsize_t(tz);
+                if (tz_obj == NULL) {
+                    Py_DECREF(abs_man);
+                    return NULL;
+                }
+                PyObject *stripped = PyNumber_Rshift(abs_man, tz_obj);
+                Py_DECREF(tz_obj);
+                Py_DECREF(abs_man);
+                if (stripped == NULL) {
+                    return NULL;
+                }
+                abs_man = stripped;
+                exp += tz;
+                bc -= tz;
+            }
+        }
+        return mpmath_make_4tuple_ssizet(sign, abs_man, exp, bc);
+    }
+    PyObject *res = mpmath_normalize_pylong(sign, abs_man, exp, bc, prec, rnd, 0);
+    Py_DECREF(abs_man);
+    return res;
+}
+
+static PyObject *
+mpmath_c_from_float(double x, Py_ssize_t prec, int rnd)
+{
+    if (isnan(x)) {
+        return mpmath_get_special_tuple(4); /* fnan */
+    }
+    if (isinf(x)) {
+        return mpmath_get_special_tuple(x > 0.0 ? 2 : 3); /* finf : fninf */
+    }
+    if (x == 0.0) {
+        return mpmath_get_special_tuple(0); /* fzero */
+    }
+    int e = 0;
+    double m = frexp(x, &e);
+    int sign = 0;
+    if (m < 0.0) {
+        sign = 1;
+        m = -m;
+    }
+    uint64_t man64 = (uint64_t)(m * (double)(1ULL << 53));
+    Py_ssize_t exp = (Py_ssize_t)e - 53;
+    int bc = mpmath_bitcount_u64(man64);
+    if (prec <= 0) {
+        if ((man64 & 1) == 0) {
+            int tz = __builtin_ctzll(man64);
+            man64 >>= tz;
+            exp += tz;
+            bc -= tz;
+        }
+        return mpmath_make_4tuple_ssizet(sign, PyLong_FromUnsignedLongLong(man64), exp, bc);
+    }
+    return mpmath_normalize_u128(sign, (mp_u128)man64, exp, bc, prec, rnd);
+}
+
+static inline int
+mpmath_unpack_raw(PyObject *tup, _PyMpmathRaw *out)
+{
+    if (!PyTuple_CheckExact(tup) || PyTuple_GET_SIZE(tup) != 4) {
+        return 0;
+    }
+    PyObject *s_o = PyTuple_GET_ITEM(tup, 0);
+    PyObject *m_o = PyTuple_GET_ITEM(tup, 1);
+    PyObject *e_o = PyTuple_GET_ITEM(tup, 2);
+    PyObject *b_o = PyTuple_GET_ITEM(tup, 3);
+    if (!PyLong_Check(s_o) || !PyLong_Check(m_o) ||
+        !PyLong_Check(e_o) || !PyLong_Check(b_o))
+    {
+        return 0;
+    }
+    if (!_PyLong_IsCompact((PyLongObject *)s_o) ||
+        !_PyLong_IsCompact((PyLongObject *)e_o) ||
+        !_PyLong_IsCompact((PyLongObject *)b_o))
+    {
+        return 0;
+    }
+    Py_ssize_t s_val = _PyLong_CompactValue((PyLongObject *)s_o);
+    if (s_val != 0 && s_val != 1) {
+        return 0;
+    }
+    out->sign = (int)s_val;
+    out->man_obj = m_o;
+    out->exp = _PyLong_CompactValue((PyLongObject *)e_o);
+    out->bc = _PyLong_CompactValue((PyLongObject *)b_o);
+    out->raw_tuple = tup;
+    if (_PyLong_IsZero((PyLongObject *)m_o)) {
+        out->is_zero_man = 1;
+        out->fits_u128 = 1;
+        out->man_u128 = 0;
+        return 1;
+    }
+    if (_PyLong_IsNegative((PyLongObject *)m_o)) {
+        return 0;
+    }
+    out->is_zero_man = 0;
+    int m_sign = 0;
+    if (out->bc <= 126 && mpmath_pylong_to_u128(m_o, &m_sign, &out->man_u128) && m_sign == 0) {
+        out->fits_u128 = 1;
+    }
+    else {
+        out->fits_u128 = 0;
+        out->man_u128 = 0;
+    }
+    return 1;
+}
+
+static inline int
+mpmath_raw_sign(const _PyMpmathRaw *r)
+{
+    if (r->is_zero_man) {
+        if (r->exp == -456 && r->bc == -2 && r->sign == 0) {
+            return 1;  /* finf */
+        }
+        if (r->exp == -789 && r->bc == -3 && r->sign == 1) {
+            return -1; /* fninf */
+        }
+        return 0;      /* fzero or fnan */
+    }
+    return r->sign ? -1 : 1;
+}
+
+static inline int
+mpmath_raw_is_nan(const _PyMpmathRaw *r)
+{
+    return r->is_zero_man && r->exp == -123 && r->bc == -1;
+}
+
+static inline int
+mpmath_raw_is_zero(const _PyMpmathRaw *r)
+{
+    return r->is_zero_man && r->exp == 0 && r->bc == 0 && r->sign == 0;
+}
+
+static inline int
+mpmath_raw_is_inf(const _PyMpmathRaw *r)
+{
+    return r->is_zero_man && r->exp == -456 && r->bc == -2 && r->sign == 0;
+}
+
+static inline int
+mpmath_raw_is_ninf(const _PyMpmathRaw *r)
+{
+    return r->is_zero_man && r->exp == -789 && r->bc == -3 && r->sign == 1;
+}
+
+static inline int
+mpmath_raw_equal_exact(const _PyMpmathRaw *s, const _PyMpmathRaw *t)
+{
+    if (s->sign != t->sign || s->exp != t->exp || s->bc != t->bc ||
+        s->is_zero_man != t->is_zero_man)
+    {
+        return 0;
+    }
+    if (s->is_zero_man) {
+        return 1;
+    }
+    if (s->fits_u128 && t->fits_u128) {
+        return s->man_u128 == t->man_u128;
+    }
+    int cmp = PyObject_RichCompareBool(s->man_obj, t->man_obj, Py_EQ);
+    if (cmp < 0) {
+        PyErr_Clear();
+        return 0;
+    }
+    return cmp;
+}
+
+static PyObject *
+mpmath_c_mpf_neg(const _PyMpmathRaw *s, Py_ssize_t prec, int rnd)
+{
+    if (s->is_zero_man) {
+        if (s->exp != 0) {
+            if (mpmath_raw_is_inf(s)) {
+                return mpmath_get_special_tuple(3); /* fninf */
+            }
+            if (mpmath_raw_is_ninf(s)) {
+                return mpmath_get_special_tuple(2); /* finf */
+            }
+        }
+        return Py_NewRef(s->raw_tuple);
+    }
+    if (prec <= 0) {
+        return mpmath_make_4tuple_ssizet(1 - s->sign, Py_NewRef(s->man_obj), s->exp, s->bc);
+    }
+    if (s->fits_u128 && s->bc <= prec && (s->man_u128 & 1)) {
+        return mpmath_make_4tuple_ssizet(1 - s->sign, Py_NewRef(s->man_obj), s->exp, s->bc);
+    }
+    return mpmath_normalize_pylong(1 - s->sign, s->man_obj, s->exp, s->bc, prec, rnd, 1);
+}
+
+static PyObject *
+mpmath_c_mpf_pos(const _PyMpmathRaw *s, Py_ssize_t prec, int rnd)
+{
+    if (prec > 0) {
+        if (s->is_zero_man && s->exp != 0) {
+            return Py_NewRef(s->raw_tuple);
+        }
+        if (s->is_zero_man) {
+            return mpmath_get_special_tuple(0);
+        }
+        if (s->bc <= prec && s->fits_u128 && (s->man_u128 & 1)) {
+            return Py_NewRef(s->raw_tuple);
+        }
+        return mpmath_normalize_pylong(s->sign, s->man_obj, s->exp, s->bc, prec, rnd, 1);
+    }
+    return Py_NewRef(s->raw_tuple);
+}
+
+static PyObject *
+mpmath_c_mpf_abs(const _PyMpmathRaw *s, Py_ssize_t prec, int rnd)
+{
+    if (s->is_zero_man && s->exp != 0) {
+        if (mpmath_raw_is_ninf(s)) {
+            return mpmath_get_special_tuple(2); /* finf */
+        }
+        return Py_NewRef(s->raw_tuple);
+    }
+    if (prec <= 0) {
+        if (s->sign) {
+            return mpmath_make_4tuple_ssizet(0, Py_NewRef(s->man_obj), s->exp, s->bc);
+        }
+        return Py_NewRef(s->raw_tuple);
+    }
+    if (s->is_zero_man) {
+        return mpmath_get_special_tuple(0);
+    }
+    if (s->bc <= prec && s->fits_u128 && (s->man_u128 & 1)) {
+        if (s->sign == 0) {
+            return Py_NewRef(s->raw_tuple);
+        }
+        return mpmath_make_4tuple_ssizet(0, Py_NewRef(s->man_obj), s->exp, s->bc);
+    }
+    return mpmath_normalize_pylong(0, s->man_obj, s->exp, s->bc, prec, rnd, 1);
+}
+
+static PyObject *
+mpmath_c_mpf_add(const _PyMpmathRaw *s_in, const _PyMpmathRaw *t_in,
+                 Py_ssize_t prec, int rnd, int is_sub)
+{
+    _PyMpmathRaw s = *s_in;
+    _PyMpmathRaw t = *t_in;
+    t.sign ^= (is_sub ? 1 : 0);
+
+    if (!s.is_zero_man && !t.is_zero_man) {
+        Py_ssize_t offset = s.exp - t.exp;
+        if (offset == 0) {
+            if (s.fits_u128 && t.fits_u128 && s.bc <= 126 && t.bc <= 126) {
+                mp_u128 man;
+                int rsign = s.sign;
+                if (s.sign == t.sign) {
+                    man = s.man_u128 + t.man_u128;
+                }
+                else {
+                    if (s.man_u128 >= t.man_u128) {
+                        man = s.man_u128 - t.man_u128;
+                    }
+                    else {
+                        man = t.man_u128 - s.man_u128;
+                        rsign = t.sign;
+                    }
+                }
+                int bc = mpmath_bitcount_u128(man);
+                return mpmath_normalize_u128(rsign, man, t.exp, bc, prec ? prec : bc, rnd);
+            }
+            PyObject *man_o = NULL;
+            int rsign = s.sign;
+            if (s.sign == t.sign) {
+                man_o = PyNumber_Add(t.man_obj, s.man_obj);
+            }
+            else {
+                int cmp = PyObject_RichCompareBool(s.man_obj, t.man_obj, Py_GE);
+                if (cmp < 0) {
+                    return NULL;
+                }
+                if (cmp) {
+                    man_o = PyNumber_Subtract(s.man_obj, t.man_obj);
+                    rsign = s.sign;
+                }
+                else {
+                    man_o = PyNumber_Subtract(t.man_obj, s.man_obj);
+                    rsign = t.sign;
+                }
+            }
+            if (man_o == NULL) {
+                return NULL;
+            }
+            Py_ssize_t bc = mpmath_bitcount_pylong(man_o);
+            PyObject *res = mpmath_normalize_pylong(rsign, man_o, t.exp, bc, prec ? prec : bc, rnd, 0);
+            Py_DECREF(man_o);
+            return res;
+        }
+        else if (offset > 0) {
+            if (offset > 100 && prec > 0) {
+                Py_ssize_t delta = s.bc + s.exp - t.bc - t.exp;
+                if (delta > prec + 4) {
+                    offset = prec + 4;
+                    if (s.fits_u128 && s.bc + offset <= 126) {
+                        mp_u128 sman = s.man_u128 << offset;
+                        if (t.sign == s.sign) {
+                            sman += 1;
+                        }
+                        else {
+                            sman -= 1;
+                        }
+                        int bc = mpmath_bitcount_u128(sman);
+                        return mpmath_normalize_u128(s.sign, sman, s.exp - offset, bc, prec, rnd);
+                    }
+                    PyObject *off_o = PyLong_FromSsize_t(offset);
+                    if (off_o == NULL) {
+                        return NULL;
+                    }
+                    PyObject *sh = PyNumber_Lshift(s.man_obj, off_o);
+                    Py_DECREF(off_o);
+                    if (sh == NULL) {
+                        return NULL;
+                    }
+                    PyObject *one = _PyLong_GetSmallInt_internal(1);
+                    PyObject *sman = (t.sign == s.sign)
+                        ? PyNumber_Add(sh, one)
+                        : PyNumber_Subtract(sh, one);
+                    Py_DECREF(sh);
+                    if (sman == NULL) {
+                        return NULL;
+                    }
+                    Py_ssize_t bc = mpmath_bitcount_pylong(sman);
+                    PyObject *res = mpmath_normalize_pylong(s.sign, sman, s.exp - offset, bc, prec, rnd, 1);
+                    Py_DECREF(sman);
+                    return res;
+                }
+            }
+            if (s.fits_u128 && t.fits_u128 && s.bc + offset <= 126 && t.bc <= 126) {
+                mp_u128 sh_s = s.man_u128 << offset;
+                mp_u128 man;
+                int rsign = s.sign;
+                if (s.sign == t.sign) {
+                    man = t.man_u128 + sh_s;
+                }
+                else {
+                    if (sh_s >= t.man_u128) {
+                        man = sh_s - t.man_u128;
+                        rsign = s.sign;
+                    }
+                    else {
+                        man = t.man_u128 - sh_s;
+                        rsign = t.sign;
+                    }
+                }
+                int bc = mpmath_bitcount_u128(man);
+                return mpmath_normalize_u128(rsign, man, t.exp, bc, prec ? prec : bc, rnd);
+            }
+            PyObject *off_o = PyLong_FromSsize_t(offset);
+            if (off_o == NULL) {
+                return NULL;
+            }
+            PyObject *sh_s = PyNumber_Lshift(s.man_obj, off_o);
+            Py_DECREF(off_o);
+            if (sh_s == NULL) {
+                return NULL;
+            }
+            PyObject *man_o = NULL;
+            int rsign = s.sign;
+            if (s.sign == t.sign) {
+                man_o = PyNumber_Add(t.man_obj, sh_s);
+            }
+            else {
+                int cmp = PyObject_RichCompareBool(sh_s, t.man_obj, Py_GE);
+                if (cmp < 0) {
+                    Py_DECREF(sh_s);
+                    return NULL;
+                }
+                if (cmp) {
+                    man_o = PyNumber_Subtract(sh_s, t.man_obj);
+                    rsign = s.sign;
+                }
+                else {
+                    man_o = PyNumber_Subtract(t.man_obj, sh_s);
+                    rsign = t.sign;
+                }
+            }
+            Py_DECREF(sh_s);
+            if (man_o == NULL) {
+                return NULL;
+            }
+            Py_ssize_t bc = mpmath_bitcount_pylong(man_o);
+            PyObject *res = mpmath_normalize_pylong(rsign, man_o, t.exp, bc, prec ? prec : bc, rnd, 1);
+            Py_DECREF(man_o);
+            return res;
+        }
+        else {
+            /* offset < 0 */
+            Py_ssize_t neg_offset = -offset;
+            if (offset < -100 && prec > 0) {
+                Py_ssize_t delta = t.bc + t.exp - s.bc - s.exp;
+                if (delta > prec + 4) {
+                    Py_ssize_t p_off = prec + 4;
+                    if (t.fits_u128 && t.bc + p_off <= 126) {
+                        mp_u128 tman = t.man_u128 << p_off;
+                        if (s.sign == t.sign) {
+                            tman += 1;
+                        }
+                        else {
+                            tman -= 1;
+                        }
+                        int bc = mpmath_bitcount_u128(tman);
+                        return mpmath_normalize_u128(t.sign, tman, t.exp - p_off, bc, prec, rnd);
+                    }
+                    PyObject *off_o = PyLong_FromSsize_t(p_off);
+                    if (off_o == NULL) {
+                        return NULL;
+                    }
+                    PyObject *sh = PyNumber_Lshift(t.man_obj, off_o);
+                    Py_DECREF(off_o);
+                    if (sh == NULL) {
+                        return NULL;
+                    }
+                    PyObject *one = _PyLong_GetSmallInt_internal(1);
+                    PyObject *tman = (s.sign == t.sign)
+                        ? PyNumber_Add(sh, one)
+                        : PyNumber_Subtract(sh, one);
+                    Py_DECREF(sh);
+                    if (tman == NULL) {
+                        return NULL;
+                    }
+                    Py_ssize_t bc = mpmath_bitcount_pylong(tman);
+                    PyObject *res = mpmath_normalize_pylong(t.sign, tman, t.exp - p_off, bc, prec, rnd, 1);
+                    Py_DECREF(tman);
+                    return res;
+                }
+            }
+            if (s.fits_u128 && t.fits_u128 && t.bc + neg_offset <= 126 && s.bc <= 126) {
+                mp_u128 sh_t = t.man_u128 << neg_offset;
+                mp_u128 man;
+                int rsign = s.sign;
+                if (s.sign == t.sign) {
+                    man = s.man_u128 + sh_t;
+                }
+                else {
+                    if (s.man_u128 >= sh_t) {
+                        man = s.man_u128 - sh_t;
+                        rsign = s.sign;
+                    }
+                    else {
+                        man = sh_t - s.man_u128;
+                        rsign = t.sign;
+                    }
+                }
+                int bc = mpmath_bitcount_u128(man);
+                return mpmath_normalize_u128(rsign, man, s.exp, bc, prec ? prec : bc, rnd);
+            }
+            PyObject *off_o = PyLong_FromSsize_t(neg_offset);
+            if (off_o == NULL) {
+                return NULL;
+            }
+            PyObject *sh_t = PyNumber_Lshift(t.man_obj, off_o);
+            Py_DECREF(off_o);
+            if (sh_t == NULL) {
+                return NULL;
+            }
+            PyObject *man_o = NULL;
+            int rsign = s.sign;
+            if (s.sign == t.sign) {
+                man_o = PyNumber_Add(s.man_obj, sh_t);
+            }
+            else {
+                int cmp = PyObject_RichCompareBool(s.man_obj, sh_t, Py_GE);
+                if (cmp < 0) {
+                    Py_DECREF(sh_t);
+                    return NULL;
+                }
+                if (cmp) {
+                    man_o = PyNumber_Subtract(s.man_obj, sh_t);
+                    rsign = s.sign;
+                }
+                else {
+                    man_o = PyNumber_Subtract(sh_t, s.man_obj);
+                    rsign = t.sign;
+                }
+            }
+            Py_DECREF(sh_t);
+            if (man_o == NULL) {
+                return NULL;
+            }
+            Py_ssize_t bc = mpmath_bitcount_pylong(man_o);
+            PyObject *res = mpmath_normalize_pylong(rsign, man_o, s.exp, bc, prec ? prec : bc, rnd, 1);
+            Py_DECREF(man_o);
+            return res;
+        }
+    }
+
+    /* Special values and zeros */
+    PyObject *t_neg_tuple = NULL;
+    if (is_sub) {
+        t_neg_tuple = mpmath_c_mpf_neg(t_in, 0, 'd');
+        if (t_neg_tuple == NULL || !mpmath_unpack_raw(t_neg_tuple, &t)) {
+            Py_XDECREF(t_neg_tuple);
+            return NULL;
+        }
+    }
+    PyObject *result = NULL;
+    if (s.is_zero_man) {
+        if (s.exp != 0) {
+            if (mpmath_raw_equal_exact(&s, &t) || !t.is_zero_man || t.exp == 0) {
+                result = Py_NewRef(s.raw_tuple);
+            }
+            else {
+                result = mpmath_get_special_tuple(4); /* fnan */
+            }
+        }
+        else if (!t.is_zero_man) {
+            result = mpmath_normalize_pylong(t.sign, t.man_obj, t.exp, t.bc,
+                                             prec ? prec : t.bc, rnd, 1);
+        }
+        else {
+            result = Py_NewRef(t.raw_tuple);
+        }
+    }
+    else if (t.exp != 0) {
+        result = Py_NewRef(t.raw_tuple);
+    }
+    else {
+        result = mpmath_normalize_pylong(s.sign, s.man_obj, s.exp, s.bc,
+                                         prec ? prec : s.bc, rnd, 1);
+    }
+    Py_XDECREF(t_neg_tuple);
+    return result;
+}
+
+static PyObject *
+mpmath_c_mpf_mul(const _PyMpmathRaw *s, const _PyMpmathRaw *t, Py_ssize_t prec, int rnd)
+{
+    int sign = s->sign ^ t->sign;
+    if (!s->is_zero_man && !t->is_zero_man) {
+        if (s->fits_u128 && t->fits_u128 && (s->bc + t->bc) <= 128) {
+            mp_u128 man = s->man_u128 * t->man_u128;
+            Py_ssize_t bc = s->bc + t->bc - 1;
+            bc += (Py_ssize_t)(man >> bc);
+            if (prec > 0) {
+                return mpmath_normalize_u128(sign, man, s->exp + t->exp, bc, prec, rnd);
+            }
+            PyObject *man_o = mpmath_pylong_from_u128(man, 0);
+            return mpmath_make_4tuple_ssizet(sign, man_o, s->exp + t->exp, bc);
+        }
+        PyObject *man_o = PyNumber_Multiply(s->man_obj, t->man_obj);
+        if (man_o == NULL) {
+            return NULL;
+        }
+        Py_ssize_t bc = mpmath_bitcount_pylong(man_o);
+        if (prec > 0) {
+            PyObject *res = mpmath_normalize_pylong(sign, man_o, s->exp + t->exp, bc, prec, rnd, 1);
+            Py_DECREF(man_o);
+            return res;
+        }
+        return mpmath_make_4tuple_ssizet(sign, man_o, s->exp + t->exp, bc);
+    }
+    int s_special = s->is_zero_man && (s->exp != 0);
+    int t_special = t->is_zero_man && (t->exp != 0);
+    if (!s_special && !t_special) {
+        return mpmath_get_special_tuple(0); /* fzero */
+    }
+    if (mpmath_raw_is_nan(s) || mpmath_raw_is_nan(t)) {
+        return mpmath_get_special_tuple(4); /* fnan */
+    }
+    const _PyMpmathRaw *sp = s;
+    const _PyMpmathRaw *tp = t;
+    if (t_special) {
+        sp = t;
+        tp = s;
+    }
+    if (mpmath_raw_is_zero(tp)) {
+        return mpmath_get_special_tuple(4); /* fnan */
+    }
+    int prod_sign = mpmath_raw_sign(sp) * mpmath_raw_sign(tp);
+    return mpmath_get_special_tuple(prod_sign > 0 ? 2 : 3);
+}
+
+static PyObject *
+mpmath_c_mpf_mul_int(const _PyMpmathRaw *s, PyObject *n_obj, Py_ssize_t prec, int rnd)
+{
+    if (s->is_zero_man) {
+        PyObject *t_tup = mpmath_c_from_man_exp(n_obj, 0, 0, 'd');
+        if (t_tup == NULL) {
+            return NULL;
+        }
+        _PyMpmathRaw t;
+        if (!mpmath_unpack_raw(t_tup, &t)) {
+            Py_DECREF(t_tup);
+            return NULL;
+        }
+        PyObject *res = mpmath_c_mpf_mul(s, &t, prec, rnd);
+        Py_DECREF(t_tup);
+        return res;
+    }
+    int n_sign = 0;
+    mp_u128 n_u128 = 0;
+    if (mpmath_pylong_to_u128(n_obj, &n_sign, &n_u128)) {
+        if (n_u128 == 0) {
+            return mpmath_get_special_tuple(0);
+        }
+        int n_bc = mpmath_bitcount_u128(n_u128);
+        if (s->fits_u128 && (s->bc + n_bc) <= 128) {
+            mp_u128 man = s->man_u128 * n_u128;
+            int bc = mpmath_bitcount_u128(man);
+            return mpmath_normalize_u128(s->sign ^ n_sign, man, s->exp, bc, prec, rnd);
+        }
+    }
+    if (!PyLong_Check(n_obj)) {
+        return NULL;
+    }
+    if (_PyLong_IsZero((PyLongObject *)n_obj)) {
+        return mpmath_get_special_tuple(0);
+    }
+    int sign = s->sign;
+    PyObject *abs_n = NULL;
+    if (_PyLong_IsNegative((PyLongObject *)n_obj)) {
+        sign ^= 1;
+        abs_n = PyNumber_Negative(n_obj);
+        if (abs_n == NULL) {
+            return NULL;
+        }
+    }
+    else {
+        abs_n = Py_NewRef(n_obj);
+    }
+    PyObject *man_o = PyNumber_Multiply(s->man_obj, abs_n);
+    Py_DECREF(abs_n);
+    if (man_o == NULL) {
+        return NULL;
+    }
+    Py_ssize_t bc = mpmath_bitcount_pylong(man_o);
+    PyObject *res = mpmath_normalize_pylong(sign, man_o, s->exp, bc, prec, rnd, 0);
+    Py_DECREF(man_o);
+    return res;
+}
+
+static PyObject *
+mpmath_c_mpf_div(const _PyMpmathRaw *s, const _PyMpmathRaw *t, Py_ssize_t prec, int rnd)
+{
+    if (s->is_zero_man || t->is_zero_man) {
+        if (mpmath_raw_is_zero(s)) {
+            if (mpmath_raw_is_zero(t)) {
+                PyErr_SetNone(PyExc_ZeroDivisionError);
+                return NULL;
+            }
+            if (mpmath_raw_is_nan(t)) {
+                return mpmath_get_special_tuple(4);
+            }
+            return mpmath_get_special_tuple(0);
+        }
+        if (mpmath_raw_is_zero(t)) {
+            PyErr_SetNone(PyExc_ZeroDivisionError);
+            return NULL;
+        }
+        int s_special = s->is_zero_man && (s->exp != 0);
+        int t_special = t->is_zero_man && (t->exp != 0);
+        if (s_special && t_special) {
+            return mpmath_get_special_tuple(4);
+        }
+        if (mpmath_raw_is_nan(s) || mpmath_raw_is_nan(t)) {
+            return mpmath_get_special_tuple(4);
+        }
+        if (!t_special) {
+            int prod_sign = mpmath_raw_sign(s) * mpmath_raw_sign(t);
+            return mpmath_get_special_tuple(prod_sign > 0 ? 2 : 3);
+        }
+        return mpmath_get_special_tuple(0);
+    }
+    int sign = s->sign ^ t->sign;
+    if (t->fits_u128 && t->man_u128 == 1) {
+        if (s->fits_u128) {
+            return mpmath_normalize_u128(sign, s->man_u128, s->exp - t->exp, s->bc, prec, rnd);
+        }
+        return mpmath_normalize_pylong(sign, s->man_obj, s->exp - t->exp, s->bc, prec, rnd, 1);
+    }
+    Py_ssize_t extra = prec - s->bc + t->bc + 5;
+    if (extra < 5) {
+        extra = 5;
+    }
+    if (s->fits_u128 && t->fits_u128 && (s->bc + extra) <= 126) {
+        mp_u128 num = s->man_u128 << extra;
+        mp_u128 quot = num / t->man_u128;
+        mp_u128 rem = num % t->man_u128;
+        if (rem != 0) {
+            quot = (quot << 1) | 1;
+            extra += 1;
+        }
+        int bc = mpmath_bitcount_u128(quot);
+        return mpmath_normalize_u128(sign, quot, s->exp - t->exp - extra, bc, prec, rnd);
+    }
+    PyObject *ext_o = PyLong_FromSsize_t(extra);
+    if (ext_o == NULL) {
+        return NULL;
+    }
+    PyObject *num_o = PyNumber_Lshift(s->man_obj, ext_o);
+    Py_DECREF(ext_o);
+    if (num_o == NULL) {
+        return NULL;
+    }
+    PyObject *dm = PyNumber_Divmod(num_o, t->man_obj);
+    Py_DECREF(num_o);
+    if (dm == NULL) {
+        return NULL;
+    }
+    PyObject *quot_o = PyTuple_GET_ITEM(dm, 0);
+    PyObject *rem_o = PyTuple_GET_ITEM(dm, 1);
+    if (!_PyLong_IsZero((PyLongObject *)rem_o)) {
+        PyObject *one = _PyLong_GetSmallInt_internal(1);
+        PyObject *q_sh = PyNumber_Lshift(quot_o, one);
+        if (q_sh == NULL) {
+            Py_DECREF(dm);
+            return NULL;
+        }
+        PyObject *q_inc = PyNumber_Add(q_sh, one);
+        Py_DECREF(q_sh);
+        Py_DECREF(dm);
+        if (q_inc == NULL) {
+            return NULL;
+        }
+        extra += 1;
+        Py_ssize_t bc = mpmath_bitcount_pylong(q_inc);
+        PyObject *res = mpmath_normalize_pylong(sign, q_inc, s->exp - t->exp - extra, bc, prec, rnd, 1);
+        Py_DECREF(q_inc);
+        return res;
+    }
+    Py_ssize_t bc = mpmath_bitcount_pylong(quot_o);
+    PyObject *res = mpmath_normalize_pylong(sign, quot_o, s->exp - t->exp - extra, bc, prec, rnd, 0);
+    Py_DECREF(dm);
+    return res;
+}
+
+static PyObject *
+mpmath_c_mpf_rdiv_int(PyObject *n_obj, const _PyMpmathRaw *t, Py_ssize_t prec, int rnd)
+{
+    int n_sign = 0;
+    mp_u128 n_u128 = 0;
+    int n_fits = mpmath_pylong_to_u128(n_obj, &n_sign, &n_u128);
+    if ((n_fits && n_u128 == 0) || t->is_zero_man) {
+        PyObject *s_tup = mpmath_c_from_man_exp(n_obj, 0, 0, 'd');
+        if (s_tup == NULL) {
+            return NULL;
+        }
+        _PyMpmathRaw s;
+        if (!mpmath_unpack_raw(s_tup, &s)) {
+            Py_DECREF(s_tup);
+            return NULL;
+        }
+        PyObject *res = mpmath_c_mpf_div(&s, t, prec, rnd);
+        Py_DECREF(s_tup);
+        return res;
+    }
+    int sign = t->sign ^ n_sign;
+    Py_ssize_t extra = prec + t->bc + 5;
+    if (n_fits && t->fits_u128) {
+        int n_bc = mpmath_bitcount_u128(n_u128);
+        if (n_bc + extra <= 126) {
+            mp_u128 num = n_u128 << extra;
+            mp_u128 quot = num / t->man_u128;
+            mp_u128 rem = num % t->man_u128;
+            if (rem != 0) {
+                quot = (quot << 1) | 1;
+                extra += 1;
+            }
+            int bc = mpmath_bitcount_u128(quot);
+            return mpmath_normalize_u128(sign, quot, -t->exp - extra, bc, prec, rnd);
+        }
+    }
+    PyObject *abs_n = _PyLong_IsNegative((PyLongObject *)n_obj)
+        ? PyNumber_Negative(n_obj)
+        : Py_NewRef(n_obj);
+    if (abs_n == NULL) {
+        return NULL;
+    }
+    PyObject *ext_o = PyLong_FromSsize_t(extra);
+    if (ext_o == NULL) {
+        Py_DECREF(abs_n);
+        return NULL;
+    }
+    PyObject *num_o = PyNumber_Lshift(abs_n, ext_o);
+    Py_DECREF(ext_o);
+    Py_DECREF(abs_n);
+    if (num_o == NULL) {
+        return NULL;
+    }
+    PyObject *dm = PyNumber_Divmod(num_o, t->man_obj);
+    Py_DECREF(num_o);
+    if (dm == NULL) {
+        return NULL;
+    }
+    PyObject *quot_o = PyTuple_GET_ITEM(dm, 0);
+    PyObject *rem_o = PyTuple_GET_ITEM(dm, 1);
+    if (!_PyLong_IsZero((PyLongObject *)rem_o)) {
+        PyObject *one = _PyLong_GetSmallInt_internal(1);
+        PyObject *q_sh = PyNumber_Lshift(quot_o, one);
+        if (q_sh == NULL) {
+            Py_DECREF(dm);
+            return NULL;
+        }
+        PyObject *q_inc = PyNumber_Add(q_sh, one);
+        Py_DECREF(q_sh);
+        Py_DECREF(dm);
+        if (q_inc == NULL) {
+            return NULL;
+        }
+        extra += 1;
+        Py_ssize_t bc = mpmath_bitcount_pylong(q_inc);
+        PyObject *res = mpmath_normalize_pylong(sign, q_inc, -t->exp - extra, bc, prec, rnd, 1);
+        Py_DECREF(q_inc);
+        return res;
+    }
+    Py_ssize_t bc = mpmath_bitcount_pylong(quot_o);
+    PyObject *res = mpmath_normalize_pylong(sign, quot_o, -t->exp - extra, bc, prec, rnd, 0);
+    Py_DECREF(dm);
+    return res;
+}
+
+static int
+mpmath_c_mpf_cmp(const _PyMpmathRaw *s, const _PyMpmathRaw *t, int *out_cmp)
+{
+    if (s->is_zero_man || t->is_zero_man) {
+        if (mpmath_raw_is_zero(s)) {
+            *out_cmp = -mpmath_raw_sign(t);
+            return 1;
+        }
+        if (mpmath_raw_is_zero(t)) {
+            *out_cmp = mpmath_raw_sign(s);
+            return 1;
+        }
+        if (mpmath_raw_equal_exact(s, t)) {
+            *out_cmp = 0;
+            return 1;
+        }
+        if (mpmath_raw_is_nan(t) || mpmath_raw_is_inf(s) || mpmath_raw_is_ninf(t)) {
+            *out_cmp = 1;
+            return 1;
+        }
+        *out_cmp = -1;
+        return 1;
+    }
+    if (s->sign != t->sign) {
+        *out_cmp = (s->sign == 0) ? 1 : -1;
+        return 1;
+    }
+    if (s->exp == t->exp) {
+        if (s->fits_u128 && t->fits_u128) {
+            if (s->man_u128 == t->man_u128) {
+                *out_cmp = 0;
+            }
+            else if (s->man_u128 > t->man_u128) {
+                *out_cmp = s->sign ? -1 : 1;
+            }
+            else {
+                *out_cmp = s->sign ? 1 : -1;
+            }
+            return 1;
+        }
+        int eq = PyObject_RichCompareBool(s->man_obj, t->man_obj, Py_EQ);
+        if (eq < 0) {
+            return 0;
+        }
+        if (eq) {
+            *out_cmp = 0;
+            return 1;
+        }
+        int gt = PyObject_RichCompareBool(s->man_obj, t->man_obj, Py_GT);
+        if (gt < 0) {
+            return 0;
+        }
+        *out_cmp = gt ? (s->sign ? -1 : 1) : (s->sign ? 1 : -1);
+        return 1;
+    }
+    Py_ssize_t a = s->bc + s->exp;
+    Py_ssize_t b = t->bc + t->exp;
+    if (a != b) {
+        if (s->sign) {
+            *out_cmp = (a < b) ? 1 : -1;
+        }
+        else {
+            *out_cmp = (a < b) ? -1 : 1;
+        }
+        return 1;
+    }
+    PyObject *delta = mpmath_c_mpf_add(s, t, 5, 'f', 1);
+    if (delta == NULL) {
+        return 0;
+    }
+    _PyMpmathRaw d_raw;
+    if (!mpmath_unpack_raw(delta, &d_raw)) {
+        Py_DECREF(delta);
+        return 0;
+    }
+    *out_cmp = d_raw.sign ? -1 : 1;
+    Py_DECREF(delta);
+    return 1;
+}
+
+/* =========================================================================
+ * Multi-limb fixed-point kernel for exp_basecase, exp_fixed, cos_sin_basecase,
+ * log_taylor_cached, and isqrt (supports up to 8x64 = 512 bits in stack limbs)
+ * ========================================================================= */
+
+#define MP_MAX_LIMBS 8
+
+/* Unsigned 128x128 -> (prod >> shift) when shift <= 124 and a, b < 2^(shift+3) */
+static inline mp_u128
+mpmath_mul_rshift_u128(mp_u128 a, mp_u128 b, int shift)
+{
+    if (((a | b) >> 64) == 0) {
+        return (a * b) >> shift;
+    }
+    uint64_t a0 = (uint64_t)a, a1 = (uint64_t)(a >> 64);
+    uint64_t b0 = (uint64_t)b, b1 = (uint64_t)(b >> 64);
+    mp_u128 p00 = (mp_u128)a0 * b0;
+    mp_u128 p01 = (mp_u128)a0 * b1;
+    mp_u128 p10 = (mp_u128)a1 * b0;
+    mp_u128 p11 = (mp_u128)a1 * b1;
+
+    uint64_t w0 = (uint64_t)p00;
+    mp_u128 mid = (p00 >> 64) + (uint64_t)p01 + (uint64_t)p10;
+    uint64_t w1 = (uint64_t)mid;
+    mp_u128 hi = (mid >> 64) + (p01 >> 64) + (p10 >> 64) + p11;
+    uint64_t w2 = (uint64_t)hi;
+    uint64_t w3 = (uint64_t)(hi >> 64);
+
+    if (shift < 64) {
+        mp_u128 lo128 = ((mp_u128)w1 << 64) | w0;
+        mp_u128 hi128 = ((mp_u128)w3 << 64) | w2;
+        return (lo128 >> shift) | (hi128 << (128 - shift));
+    }
+    else {
+        int s = shift - 64;
+        mp_u128 mid128 = ((mp_u128)w2 << 64) | w1;
+        if (s == 0) {
+            return mid128;
+        }
+        return (mid128 >> s) | ((mp_u128)w3 << (128 - s));
+    }
+}
+
+/* Signed Python floor right-shift of (a * b) >> shift for |a|, |b| < 2^120 */
+static inline mp_i128
+mpmath_mul_rshift_i128(mp_i128 a, mp_i128 b, int shift, mp_u128 u_abs_a, int a_neg, mp_u128 u_abs_b, int b_neg)
+{
+    if (u_abs_a == 0 || u_abs_b == 0) {
+        return 0;
+    }
+    int prod_neg = a_neg ^ b_neg;
+    if (((u_abs_a | u_abs_b) >> 64) == 0) {
+        mp_u128 p = u_abs_a * u_abs_b;
+        mp_u128 q = p >> shift;
+        if (prod_neg) {
+            mp_u128 mask = (shift >= 128) ? ~(mp_u128)0 : (((mp_u128)1 << shift) - 1);
+            if ((p & mask) != 0) {
+                q += 1;
+            }
+            return -(mp_i128)q;
+        }
+        return (mp_i128)q;
+    }
+    uint64_t a0 = (uint64_t)u_abs_a, a1 = (uint64_t)(u_abs_a >> 64);
+    uint64_t b0 = (uint64_t)u_abs_b, b1 = (uint64_t)(u_abs_b >> 64);
+    mp_u128 p00 = (mp_u128)a0 * b0;
+    mp_u128 p01 = (mp_u128)a0 * b1;
+    mp_u128 p10 = (mp_u128)a1 * b0;
+    mp_u128 p11 = (mp_u128)a1 * b1;
+
+    uint64_t w0 = (uint64_t)p00;
+    mp_u128 mid = (p00 >> 64) + (uint64_t)p01 + (uint64_t)p10;
+    uint64_t w1 = (uint64_t)mid;
+    mp_u128 hi = (mid >> 64) + (p01 >> 64) + (p10 >> 64) + p11;
+    uint64_t w2 = (uint64_t)hi;
+    uint64_t w3 = (uint64_t)(hi >> 64);
+
+    mp_u128 q;
+    int has_rem = 0;
+    if (shift < 64) {
+        mp_u128 lo128 = ((mp_u128)w1 << 64) | w0;
+        mp_u128 hi128 = ((mp_u128)w3 << 64) | w2;
+        q = (lo128 >> shift) | (hi128 << (128 - shift));
+        if (shift > 0 && (w0 & ((1ULL << shift) - 1)) != 0) {
+            has_rem = 1;
+        }
+    }
+    else {
+        int s = shift - 64;
+        mp_u128 mid128 = ((mp_u128)w2 << 64) | w1;
+        q = (s == 0) ? mid128 : ((mid128 >> s) | ((mp_u128)w3 << (128 - s)));
+        if (w0 != 0 || (s > 0 && (w1 & ((1ULL << s) - 1)) != 0)) {
+            has_rem = 1;
+        }
+    }
+    if (prod_neg) {
+        if (has_rem) {
+            q += 1;
+        }
+        return -(mp_i128)q;
+    }
+    return (mp_i128)q;
+}
+
+static inline int
+mpmath_exp_basecase_u128(mp_u128 x_abs, int x_neg, int prec, mp_u128 *out_res)
+{
+    int r = (int)sqrt((double)prec);
+    int wp = prec + r;
+    if (wp > 120) {
+        return 0;
+    }
+    if (x_abs >= ((mp_u128)1 << (wp + 2))) {
+        return 0;
+    }
+    mp_u128 s0 = (mp_u128)1 << wp;
+    mp_u128 s1 = s0;
+    uint64_t k = 2;
+    mp_u128 x2 = mpmath_mul_rshift_u128(x_abs, x_abs, wp);
+    mp_u128 a = x2;
+    while (a != 0) {
+        a /= k;
+        s0 += a;
+        k++;
+        a /= k;
+        s1 += a;
+        k++;
+        a = mpmath_mul_rshift_u128(a, x2, wp);
+    }
+    mp_i128 s1_signed = mpmath_mul_rshift_i128(0, 0, wp, s1, 0, x_abs, x_neg);
+    mp_u128 s = (s1_signed >= 0)
+        ? (s0 + (mp_u128)s1_signed)
+        : (s0 - (mp_u128)(-s1_signed));
+    int u = r;
+    while (r > 0) {
+        s = mpmath_mul_rshift_u128(s, s, wp);
+        r--;
+    }
+    *out_res = s >> u;
+    return 1;
+}
+
+/* Multi-limb (up to 8x64 = 512 bits) exp_basecase for 100 < prec <= 440 (e.g. dps=100) */
+static inline int
+mpmath_limbs_is_zero(const uint64_t *a, int n)
+{
+    for (int i = 0; i < n; i++) {
+        if (a[i] != 0) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static inline void
+mpmath_limbs_div_u64(uint64_t *a, int n, uint64_t k)
+{
+    mp_u128 rem = 0;
+    for (int i = n - 1; i >= 0; i--) {
+        mp_u128 cur = (rem << 64) | a[i];
+        a[i] = (uint64_t)(cur / k);
+        rem = cur % k;
+    }
+}
+
+static inline void
+mpmath_limbs_add(uint64_t *dst, const uint64_t *src, int n)
+{
+    uint64_t carry = 0;
+    for (int i = 0; i < n; i++) {
+        mp_u128 sum = (mp_u128)dst[i] + src[i] + carry;
+        dst[i] = (uint64_t)sum;
+        carry = (uint64_t)(sum >> 64);
+    }
+}
+
+static inline void
+mpmath_limbs_sub(uint64_t *dst, const uint64_t *src, int n)
+{
+    uint64_t borrow = 0;
+    for (int i = 0; i < n; i++) {
+        mp_u128 diff = (mp_u128)dst[i] - src[i] - borrow;
+        dst[i] = (uint64_t)diff;
+        borrow = (diff >> 127) ? 1 : 0;
+    }
+}
+
+static inline int
+mpmath_limbs_mul_rshift(uint64_t *out, const uint64_t *a, const uint64_t *b, int n, int wp)
+{
+    uint64_t prod[2 * MP_MAX_LIMBS];
+    memset(prod, 0, sizeof(uint64_t) * 2 * n);
+    for (int i = 0; i < n; i++) {
+        uint64_t ai = a[i];
+        if (ai == 0) {
+            continue;
+        }
+        uint64_t carry = 0;
+        for (int j = 0; j < n; j++) {
+            mp_u128 cur = (mp_u128)ai * b[j] + prod[i + j] + carry;
+            prod[i + j] = (uint64_t)cur;
+            carry = (uint64_t)(cur >> 64);
+        }
+        prod[i + n] += carry;
+    }
+    int word_shift = wp / 64;
+    int bit_shift = wp % 64;
+    int has_rem = 0;
+    for (int i = 0; i < word_shift; i++) {
+        if (prod[i] != 0) {
+            has_rem = 1;
+            break;
+        }
+    }
+    if (!has_rem && bit_shift > 0 && (prod[word_shift] & ((1ULL << bit_shift) - 1)) != 0) {
+        has_rem = 1;
+    }
+    for (int i = 0; i < n; i++) {
+        int src_i = i + word_shift;
+        uint64_t lo = (src_i < 2 * n) ? prod[src_i] : 0;
+        if (bit_shift == 0) {
+            out[i] = lo;
+        }
+        else {
+            uint64_t hi = (src_i + 1 < 2 * n) ? prod[src_i + 1] : 0;
+            out[i] = (lo >> bit_shift) | (hi << (64 - bit_shift));
+        }
+    }
+    return has_rem;
+}
+
+static int
+mpmath_pylong_to_limbs(PyObject *obj, uint64_t *limbs, int n_limbs, int *out_neg)
+{
+    if (!PyLong_Check(obj)) {
+        return 0;
+    }
+    memset(limbs, 0, sizeof(uint64_t) * n_limbs);
+    PyLongObject *v = (PyLongObject *)obj;
+    if (_PyLong_IsZero(v)) {
+        *out_neg = 0;
+        return 1;
+    }
+    *out_neg = _PyLong_IsNegative(v) ? 1 : 0;
+    Py_ssize_t ndigits = _PyLong_DigitCount(v);
+    Py_ssize_t total_bits = (ndigits - 1) * PyLong_SHIFT +
+                            mpmath_bitcount_u64((uint64_t)v->long_value.ob_digit[ndigits - 1]);
+    if (total_bits > n_limbs * 64 - 4) {
+        return 0;
+    }
+    for (Py_ssize_t i = 0; i < ndigits; i++) {
+        uint64_t d = (uint64_t)v->long_value.ob_digit[i];
+        Py_ssize_t bit_pos = i * PyLong_SHIFT;
+        int w_idx = (int)(bit_pos / 64);
+        int b_off = (int)(bit_pos % 64);
+        limbs[w_idx] |= (d << b_off);
+        if (b_off + PyLong_SHIFT > 64 && w_idx + 1 < n_limbs) {
+            limbs[w_idx + 1] |= (d >> (64 - b_off));
+        }
+    }
+    return 1;
+}
+
+static PyObject *
+mpmath_pylong_from_limbs(const uint64_t *limbs, int n_limbs)
+{
+    int top_bit = 0;
+    for (int i = n_limbs - 1; i >= 0; i--) {
+        if (limbs[i] != 0) {
+            top_bit = i * 64 + mpmath_bitcount_u64(limbs[i]);
+            break;
+        }
+    }
+    if (top_bit == 0) {
+        return PyLong_FromLong(0);
+    }
+    if (top_bit <= 126) {
+        mp_u128 u = limbs[0] | ((mp_u128)limbs[1] << 64);
+        return mpmath_pylong_from_u128(u, 0);
+    }
+    int ndigits = (top_bit + PyLong_SHIFT - 1) / PyLong_SHIFT;
+_Py_COMP_DIAG_PUSH
+_Py_COMP_DIAG_IGNORE_DEPR_DECLS
+    PyLongObject *res = _PyLong_New(ndigits);
+_Py_COMP_DIAG_POP
+    if (res == NULL) {
+        return NULL;
+    }
+    for (int i = 0; i < ndigits; i++) {
+        int bit_pos = i * PyLong_SHIFT;
+        int w_idx = bit_pos / 64;
+        int b_off = bit_pos % 64;
+        uint64_t val = limbs[w_idx] >> b_off;
+        if (b_off + PyLong_SHIFT > 64 && w_idx + 1 < n_limbs) {
+            val |= limbs[w_idx + 1] << (64 - b_off);
+        }
+        res->long_value.ob_digit[i] = (digit)(val & PyLong_MASK);
+    }
+    while (ndigits > 0 && res->long_value.ob_digit[ndigits - 1] == 0) {
+        ndigits--;
+    }
+    _PyLong_SetSignAndDigitCount(res, ndigits == 0 ? 0 : 1, ndigits);
+    return (PyObject *)res;
+}
+
+static PyObject *
+mpmath_c_exp_basecase(PyObject *x_obj, Py_ssize_t prec)
+{
+    if (prec <= 0 || prec > 440) {
+        return NULL;
+    }
+    int r = (int)sqrt((double)prec);
+    int wp = (int)prec + r;
+    int x_neg = 0;
+    mp_u128 x_u128 = 0;
+    if (wp <= 120 && mpmath_pylong_to_u128(x_obj, &x_neg, &x_u128)) {
+        mp_u128 res_u128 = 0;
+        if (mpmath_exp_basecase_u128(x_u128, x_neg, (int)prec, &res_u128)) {
+            return mpmath_pylong_from_u128(res_u128, 0);
+        }
+    }
+    int n_limbs = (wp + 4 + 63) / 64;
+    if (n_limbs > MP_MAX_LIMBS) {
+        return NULL;
+    }
+    uint64_t x_limbs[MP_MAX_LIMBS];
+    if (!mpmath_pylong_to_limbs(x_obj, x_limbs, n_limbs, &x_neg)) {
+        return NULL;
+    }
+    uint64_t s0[MP_MAX_LIMBS], s1[MP_MAX_LIMBS], x2[MP_MAX_LIMBS], a[MP_MAX_LIMBS], tmp[MP_MAX_LIMBS];
+    memset(s0, 0, sizeof(uint64_t) * n_limbs);
+    memset(s1, 0, sizeof(uint64_t) * n_limbs);
+    s0[wp / 64] = 1ULL << (wp % 64);
+    s1[wp / 64] = 1ULL << (wp % 64);
+
+    mpmath_limbs_mul_rshift(x2, x_limbs, x_limbs, n_limbs, wp);
+    memcpy(a, x2, sizeof(uint64_t) * n_limbs);
+    uint64_t k = 2;
+    while (!mpmath_limbs_is_zero(a, n_limbs)) {
+        mpmath_limbs_div_u64(a, n_limbs, k);
+        mpmath_limbs_add(s0, a, n_limbs);
+        k++;
+        mpmath_limbs_div_u64(a, n_limbs, k);
+        mpmath_limbs_add(s1, a, n_limbs);
+        k++;
+        mpmath_limbs_mul_rshift(tmp, a, x2, n_limbs, wp);
+        memcpy(a, tmp, sizeof(uint64_t) * n_limbs);
+    }
+    int has_rem = mpmath_limbs_mul_rshift(tmp, s1, x_limbs, n_limbs, wp);
+    if (x_neg && !mpmath_limbs_is_zero(x_limbs, n_limbs)) {
+        if (has_rem) {
+            uint64_t one_limb[MP_MAX_LIMBS];
+            memset(one_limb, 0, sizeof(uint64_t) * n_limbs);
+            one_limb[0] = 1;
+            mpmath_limbs_add(tmp, one_limb, n_limbs);
+        }
+        mpmath_limbs_sub(s0, tmp, n_limbs);
+    }
+    else {
+        mpmath_limbs_add(s0, tmp, n_limbs);
+    }
+    int u = r;
+    while (r > 0) {
+        mpmath_limbs_mul_rshift(tmp, s0, s0, n_limbs, wp);
+        memcpy(s0, tmp, sizeof(uint64_t) * n_limbs);
+        r--;
+    }
+    /* Return s0 >> u */
+    if (u > 0) {
+        for (int i = 0; i < n_limbs; i++) {
+            uint64_t lo = s0[i] >> u;
+            uint64_t hi = (i + 1 < n_limbs) ? (s0[i + 1] << (64 - u)) : 0;
+            s0[i] = lo | hi;
+        }
+    }
+    return mpmath_pylong_from_limbs(s0, n_limbs);
+}
+
+static PyObject *
+mpmath_c_exp_fixed(PyObject *x_obj, Py_ssize_t prec, PyObject *ln2_obj)
+{
+    if (ln2_obj == NULL || ln2_obj == Py_None || prec <= 0 || prec > 110) {
+        return NULL;
+    }
+    int x_neg = 0, ln2_neg = 0;
+    mp_u128 x_abs = 0, ln2_u128 = 0;
+    if (!mpmath_pylong_to_u128(x_obj, &x_neg, &x_abs) ||
+        !mpmath_pylong_to_u128(ln2_obj, &ln2_neg, &ln2_u128) ||
+        ln2_neg || ln2_u128 == 0)
+    {
+        return NULL;
+    }
+    int64_t n;
+    mp_u128 t;
+    if (!x_neg) {
+        n = (int64_t)(x_abs / ln2_u128);
+        t = x_abs % ln2_u128;
+    }
+    else {
+        mp_u128 q = x_abs / ln2_u128;
+        mp_u128 rem = x_abs % ln2_u128;
+        if (rem != 0) {
+            n = -(int64_t)q - 1;
+            t = ln2_u128 - rem;
+        }
+        else {
+            n = -(int64_t)q;
+            t = 0;
+        }
+    }
+    mp_u128 v = 0;
+    if (!mpmath_exp_basecase_u128(t, 0, (int)prec, &v)) {
+        return NULL;
+    }
+    if (n >= 0) {
+        if (prec + n <= 124) {
+            return mpmath_pylong_from_u128(v << n, 0);
+        }
+        PyObject *v_o = mpmath_pylong_from_u128(v, 0);
+        if (v_o == NULL) {
+            return NULL;
+        }
+        PyObject *n_o = PyLong_FromLongLong(n);
+        if (n_o == NULL) {
+            Py_DECREF(v_o);
+            return NULL;
+        }
+        PyObject *res = PyNumber_Lshift(v_o, n_o);
+        Py_DECREF(v_o);
+        Py_DECREF(n_o);
+        return res;
+    }
+    else {
+        int64_t rsh = -n;
+        if (rsh >= 128) {
+            return PyLong_FromLong(0);
+        }
+        return mpmath_pylong_from_u128(v >> rsh, 0);
+    }
+}
+
+static PyObject *
+mpmath_c_cos_sin_basecase(PyFunctionObject *func, PyObject *x_obj, Py_ssize_t prec)
+{
+    /* COS_SIN_CACHE_PREC = 400, COS_SIN_CACHE_STEP = 8 */
+    if (prec <= 8 || prec > 114) {
+        return NULL;
+    }
+    int x_neg = 0;
+    mp_u128 x_u128 = 0;
+    if (!mpmath_pylong_to_u128(x_obj, &x_neg, &x_u128) || x_neg) {
+        return NULL;
+    }
+    int precs = (int)prec - 8;
+    mp_u128 t_u128 = x_u128 >> precs;
+    if (t_u128 > 4096) {
+        return NULL;
+    }
+    PyObject *globals = PyFunction_GET_GLOBALS((PyObject *)func);
+    if (!PyDict_CheckExact(globals)) {
+        return NULL;
+    }
+    PyObject *cache = PyDict_GetItemString(globals, "cos_sin_cache");
+    if (cache == NULL || !PyDict_CheckExact(cache)) {
+        return NULL;
+    }
+    PyObject *n_key = PyLong_FromUnsignedLongLong((uint64_t)t_u128);
+    if (n_key == NULL) {
+        return NULL;
+    }
+    PyObject *entry = PyDict_GetItemWithError(cache, n_key);
+    Py_DECREF(n_key);
+    if (entry == NULL || !PyTuple_CheckExact(entry) || PyTuple_GET_SIZE(entry) != 2) {
+        PyErr_Clear();
+        return NULL;
+    }
+    PyObject *cos_t_400 = PyTuple_GET_ITEM(entry, 0);
+    PyObject *sin_t_400 = PyTuple_GET_ITEM(entry, 1);
+    PyObject *off_o = PyLong_FromSsize_t(400 - prec);
+    if (off_o == NULL) {
+        return NULL;
+    }
+    PyObject *ct_o = PyNumber_Rshift(cos_t_400, off_o);
+    PyObject *st_o = (ct_o != NULL) ? PyNumber_Rshift(sin_t_400, off_o) : NULL;
+    Py_DECREF(off_o);
+    if (ct_o == NULL || st_o == NULL) {
+        Py_XDECREF(ct_o);
+        Py_XDECREF(st_o);
+        PyErr_Clear();
+        return NULL;
+    }
+    int ct_neg = 0, st_neg = 0;
+    mp_u128 ct_u128 = 0, st_u128 = 0;
+    int ok = mpmath_pylong_to_u128(ct_o, &ct_neg, &ct_u128) &&
+             mpmath_pylong_to_u128(st_o, &st_neg, &st_u128) &&
+             !ct_neg && !st_neg;
+    Py_DECREF(ct_o);
+    Py_DECREF(st_o);
+    if (!ok) {
+        return NULL;
+    }
+    mp_u128 x_rem = x_u128 - (t_u128 << precs);
+    mp_i128 cos_v = (mp_i128)((mp_u128)1 << prec);
+    mp_i128 sin_v = (mp_i128)x_rem;
+    uint64_t k = 2;
+    mp_u128 a_abs = mpmath_mul_rshift_u128(x_rem, x_rem, (int)prec);
+    int a_neg = (a_abs != 0) ? 1 : 0;
+
+    while (a_abs != 0) {
+        /* a //= k; cos += a; k += 1; a = (a * x) >> prec */
+        if (a_neg) {
+            a_abs = (a_abs + k - 1) / k;
+            cos_v -= (mp_i128)a_abs;
+        }
+        else {
+            a_abs = a_abs / k;
+            cos_v += (mp_i128)a_abs;
+        }
+        k++;
+        if (a_abs == 0) {
+            a_neg = 0;
+        }
+        else {
+            mp_i128 a_next = mpmath_mul_rshift_i128(0, 0, (int)prec, a_abs, a_neg, x_rem, 0);
+            if (a_next < 0) {
+                a_abs = (mp_u128)(-a_next);
+                a_neg = 1;
+            }
+            else {
+                a_abs = (mp_u128)a_next;
+                a_neg = 0;
+            }
+        }
+        /* a //= k; sin += a; k += 1; a = -((a * x) >> prec) */
+        if (a_neg) {
+            a_abs = (a_abs + k - 1) / k;
+            sin_v -= (mp_i128)a_abs;
+        }
+        else {
+            a_abs = a_abs / k;
+            sin_v += (mp_i128)a_abs;
+        }
+        k++;
+        if (a_abs == 0) {
+            a_neg = 0;
+        }
+        else {
+            mp_i128 ax = mpmath_mul_rshift_i128(0, 0, (int)prec, a_abs, a_neg, x_rem, 0);
+            mp_i128 a_next = -ax;
+            if (a_next < 0) {
+                a_abs = (mp_u128)(-a_next);
+                a_neg = 1;
+            }
+            else {
+                a_abs = (mp_u128)a_next;
+                a_neg = 0;
+            }
+        }
+    }
+    if (cos_v < 0 || sin_v < 0) {
+        return NULL;
+    }
+    mp_u128 u_cos = (mp_u128)cos_v;
+    mp_u128 u_sin = (mp_u128)sin_v;
+    /* Both cos*cos_t - sin*sin_t and sin*cos_t + cos*sin_t are >= 0 on [0, pi/2) */
+    if (((u_cos | u_sin | ct_u128 | st_u128) >> 62) == 0) {
+        mp_i128 c_prod = (mp_i128)(u_cos * ct_u128) - (mp_i128)(u_sin * st_u128);
+        mp_i128 s_prod = (mp_i128)(u_sin * ct_u128) + (mp_i128)(u_cos * st_u128);
+        mp_i128 c_out = c_prod >> prec;
+        mp_i128 s_out = s_prod >> prec;
+        PyObject *c_o = mpmath_pylong_from_u128(
+            c_out < 0 ? (mp_u128)(-c_out) : (mp_u128)c_out, c_out < 0);
+        PyObject *s_o = mpmath_pylong_from_u128(
+            s_out < 0 ? (mp_u128)(-s_out) : (mp_u128)s_out, s_out < 0);
+        if (c_o == NULL || s_o == NULL) {
+            Py_XDECREF(c_o);
+            Py_XDECREF(s_o);
+            return NULL;
+        }
+        PyObject *res = PyTuple_New(2);
+        if (res == NULL) {
+            Py_DECREF(c_o);
+            Py_DECREF(s_o);
+            return NULL;
+        }
+        PyTuple_SET_ITEM(res, 0, c_o);
+        PyTuple_SET_ITEM(res, 1, s_o);
+        return res;
+    }
+    return NULL;
+}
+
+static PyObject *
+mpmath_c_isqrt_fast(PyObject *x_obj, int is_fast)
+{
+    int x_neg = 0;
+    mp_u128 x = 0;
+    if (!mpmath_pylong_to_u128(x_obj, &x_neg, &x) || x_neg) {
+        return NULL;
+    }
+    if (x == 0) {
+        return PyLong_FromLong(0);
+    }
+    if ((x >> 50) == 0) {
+        uint64_t r = (uint64_t)sqrt((double)(uint64_t)x);
+        return PyLong_FromUnsignedLongLong(r);
+    }
+    if (is_fast) {
+        uint64_t y = (uint64_t)sqrt((double)x);
+        if ((x >> 100) != 0 && y != 0) {
+            mp_u128 uy = ((mp_u128)y + x / y) >> 1;
+            return mpmath_pylong_from_u128(uy, 0);
+        }
+        return PyLong_FromUnsignedLongLong(y);
+    }
+    mp_u128 r = (mp_u128)(sqrt((double)x) * 1.00000000000001) + 1;
+    while (1) {
+        mp_u128 y = (r + x / r) >> 1;
+        if (y >= r) {
+            return mpmath_pylong_from_u128(r, 0);
+        }
+        r = y;
+    }
+}
+
+static PyObject *
+mpmath_c_mpf_exp_full(const _PyMpmathRaw *s, Py_ssize_t prec, int rnd)
+{
+    if (s->is_zero_man) {
+        if (s->exp == 0) {
+            return mpmath_get_special_tuple(1); /* fone */
+        }
+        if (mpmath_raw_is_ninf(s)) {
+            return mpmath_get_special_tuple(0); /* fzero */
+        }
+        return Py_NewRef(s->raw_tuple);
+    }
+    Py_ssize_t mag = s->bc + s->exp;
+    Py_ssize_t wp = prec + 14;
+    if (prec > 420 || mag < -wp || mag > 1) {
+        return NULL;
+    }
+    Py_ssize_t offset = s->exp + wp;
+    if (s->fits_u128 && wp + (int)sqrt((double)wp) <= 120) {
+        mp_u128 t_abs = 0;
+        int t_neg = s->sign;
+        if (offset >= 0) {
+            if (s->bc + offset > 120) {
+                return NULL;
+            }
+            t_abs = s->man_u128 << offset;
+        }
+        else {
+            Py_ssize_t rsh = -offset;
+            if (rsh >= 128) {
+                t_abs = s->sign ? 1 : 0;
+            }
+            else {
+                t_abs = s->man_u128 >> rsh;
+                if (s->sign && (s->man_u128 & (((mp_u128)1 << rsh) - 1)) != 0) {
+                    t_abs += 1;
+                }
+            }
+            if (t_abs == 0) {
+                t_neg = 0;
+            }
+        }
+        mp_u128 man_u128 = 0;
+        if (mpmath_exp_basecase_u128(t_abs, t_neg, (int)wp, &man_u128)) {
+            int bc = mpmath_bitcount_u128(man_u128);
+            return mpmath_normalize_u128(0, man_u128, -wp, bc, prec, rnd);
+        }
+    }
+    return NULL;
+}
+
+static PyObject *
+mpmath_c_log_taylor_cached(PyFunctionObject *func, PyObject *x_obj, Py_ssize_t prec)
+{
+    /* LOG_TAYLOR_SHIFT = 7 */
+    if (prec < 10 || prec > 114) {
+        return NULL;
+    }
+    int x_neg = 0;
+    mp_u128 x_u128 = 0;
+    if (!mpmath_pylong_to_u128(x_obj, &x_neg, &x_u128) || x_neg || x_u128 == 0) {
+        return NULL;
+    }
+    mp_u128 n_u128 = x_u128 >> (prec - 7);
+    if (n_u128 > 4096) {
+        return NULL;
+    }
+    PyObject *globals = PyFunction_GET_GLOBALS((PyObject *)func);
+    if (!PyDict_CheckExact(globals)) {
+        return NULL;
+    }
+    PyObject *steps = PyDict_GetItemString(globals, "cache_prec_steps");
+    PyObject *cache = PyDict_GetItemString(globals, "log_taylor_cache");
+    if (steps == NULL || !PyList_CheckExact(steps) ||
+        prec >= PyList_GET_SIZE(steps) ||
+        cache == NULL || !PyDict_CheckExact(cache))
+    {
+        return NULL;
+    }
+    PyObject *cached_prec_o = PyList_GET_ITEM(steps, prec);
+    if (!PyLong_CheckExact(cached_prec_o) || !_PyLong_IsCompact((PyLongObject *)cached_prec_o)) {
+        return NULL;
+    }
+    Py_ssize_t cached_prec = _PyLong_CompactValue((PyLongObject *)cached_prec_o);
+    Py_ssize_t dprec = cached_prec - prec;
+    if (dprec < 0) {
+        return NULL;
+    }
+    PyObject *n_o = PyLong_FromUnsignedLongLong((uint64_t)n_u128);
+    if (n_o == NULL) {
+        return NULL;
+    }
+    PyObject *key = PyTuple_Pack(2, n_o, cached_prec_o);
+    Py_DECREF(n_o);
+    if (key == NULL) {
+        return NULL;
+    }
+    PyObject *entry = PyDict_GetItemWithError(cache, key);
+    Py_DECREF(key);
+    if (entry == NULL || !PyTuple_CheckExact(entry) || PyTuple_GET_SIZE(entry) != 2) {
+        PyErr_Clear();
+        return NULL;
+    }
+    PyObject *log_a_cached = PyTuple_GET_ITEM(entry, 1);
+    PyObject *dprec_o = PyLong_FromSsize_t(dprec);
+    if (dprec_o == NULL) {
+        return NULL;
+    }
+    PyObject *log_a_o = PyNumber_Rshift(log_a_cached, dprec_o);
+    Py_DECREF(dprec_o);
+    if (log_a_o == NULL) {
+        PyErr_Clear();
+        return NULL;
+    }
+    int la_neg = 0;
+    mp_u128 la_u128 = 0;
+    int ok = mpmath_pylong_to_u128(log_a_o, &la_neg, &la_u128);
+    Py_DECREF(log_a_o);
+    if (!ok) {
+        return NULL;
+    }
+    mp_u128 a = n_u128 << (prec - 7);
+    if (a == 0 || x_u128 < a) {
+        return NULL;
+    }
+    mp_u128 diff = x_u128 - a;
+    if (mpmath_bitcount_u128(diff) + prec > 126) {
+        return NULL;
+    }
+    mp_u128 u = (diff << prec) / a;
+    if (mpmath_bitcount_u128(u) + prec > 126) {
+        return NULL;
+    }
+    mp_u128 denom = ((mp_u128)2 << prec) + u;
+    mp_u128 v = (u << prec) / denom;
+    mp_u128 v2 = mpmath_mul_rshift_u128(v, v, (int)prec);
+    mp_u128 v4 = mpmath_mul_rshift_u128(v2, v2, (int)prec);
+    mp_u128 s0 = v;
+    mp_u128 s1 = v / 3;
+    v = mpmath_mul_rshift_u128(v, v4, (int)prec);
+    uint64_t k = 5;
+    while (v != 0) {
+        s0 += v / k;
+        k += 2;
+        s1 += v / k;
+        v = mpmath_mul_rshift_u128(v, v4, (int)prec);
+        k += 2;
+    }
+    s1 = mpmath_mul_rshift_u128(s1, v2, (int)prec);
+    mp_u128 s = (s0 + s1) << 1;
+    mp_i128 log_a_signed = la_neg ? -(mp_i128)la_u128 : (mp_i128)la_u128;
+    mp_i128 total = log_a_signed + (mp_i128)s;
+    return mpmath_pylong_from_u128(
+        total < 0 ? (mp_u128)(-total) : (mp_u128)total, total < 0);
+}
+
+static int
+mpmath_get_constant_fixed_u128(PyObject *globals, const char *fn_name,
+                               Py_ssize_t prec, mp_u128 *out_val)
+{
+    if (globals == NULL || !PyDict_CheckExact(globals) || prec <= 0 || prec > 120) {
+        return 0;
+    }
+    PyObject *g = PyDict_GetItemString(globals, fn_name);
+    if (g == NULL || !PyFunction_Check(g)) {
+        return 0;
+    }
+    PyObject *closure = ((PyFunctionObject *)g)->func_closure;
+    if (closure == NULL || !PyTuple_CheckExact(closure) || PyTuple_GET_SIZE(closure) < 1) {
+        return 0;
+    }
+    PyObject *cell = PyTuple_GET_ITEM(closure, 0);
+    if (!PyCell_Check(cell) || PyCell_GET(cell) == NULL || !PyFunction_Check(PyCell_GET(cell))) {
+        return 0;
+    }
+    PyObject *f_dict = ((PyFunctionObject *)PyCell_GET(cell))->func_dict;
+    if (f_dict == NULL || !PyDict_CheckExact(f_dict)) {
+        return 0;
+    }
+    PyObject *mp_o = PyDict_GetItemString(f_dict, "memo_prec");
+    PyObject *mv_o = PyDict_GetItemString(f_dict, "memo_val");
+    if (mp_o == NULL || mv_o == NULL || !PyLong_Check(mp_o) || !PyLong_Check(mv_o) ||
+        !_PyLong_IsCompact((PyLongObject *)mp_o))
+    {
+        return 0;
+    }
+    Py_ssize_t memo_prec = _PyLong_CompactValue((PyLongObject *)mp_o);
+    if (prec > memo_prec) {
+        return 0;
+    }
+    PyObject *sh_o = PyLong_FromSsize_t(memo_prec - prec);
+    if (sh_o == NULL) {
+        return 0;
+    }
+    PyObject *val_o = PyNumber_Rshift(mv_o, sh_o);
+    Py_DECREF(sh_o);
+    if (val_o == NULL) {
+        PyErr_Clear();
+        return 0;
+    }
+    int v_neg = 0;
+    int ok = mpmath_pylong_to_u128(val_o, &v_neg, out_val) && !v_neg;
+    Py_DECREF(val_o);
+    return ok;
+}
+
+static PyObject *
+mpmath_c_mpf_cos_sin_full(PyFunctionObject *func, const _PyMpmathRaw *s,
+                          Py_ssize_t prec, int rnd, int which)
+{
+    /* which: 1 = cos, 2 = sin */
+    if (s->is_zero_man) {
+        if (s->exp == 0) {
+            return mpmath_get_special_tuple(which == 1 ? 1 : 0);
+        }
+        return mpmath_get_special_tuple(4); /* fnan */
+    }
+    Py_ssize_t mag = s->bc + s->exp;
+    Py_ssize_t wp = prec + 10;
+    if (prec > 80 || mag < -20 || mag > 10 || !s->fits_u128) {
+        return NULL;
+    }
+    PyObject *globals = PyFunction_GET_GLOBALS((PyObject *)func);
+    mp_u128 t_u128 = 0;
+    int n_mod4 = 0;
+    if (mag > 0) {
+        Py_ssize_t wpmod = wp + mag + 20;
+        mp_u128 pi2 = 0;
+        if (!mpmath_get_constant_fixed_u128(globals, "pi_fixed", wpmod - 1, &pi2) || pi2 == 0) {
+            return NULL;
+        }
+        mp_u128 pi4 = pi2 >> 1;
+        Py_ssize_t offset = wpmod + s->exp;
+        mp_u128 t_full = 0;
+        if (offset >= 0) {
+            if (s->bc + offset > 122) {
+                return NULL;
+            }
+            t_full = s->man_u128 << offset;
+        }
+        else {
+            if (-offset >= 126) {
+                return NULL;
+            }
+            t_full = s->man_u128 >> (-offset);
+        }
+        mp_u128 n_q = t_full / pi2;
+        mp_u128 y = t_full % pi2;
+        mp_u128 small = (y > pi4) ? (pi2 - y) : y;
+        if ((small >> (wp + mag - 10)) == 0) {
+            return NULL;
+        }
+        n_mod4 = (int)(n_q & 3);
+        t_u128 = y >> mag;
+        wp = wpmod - mag;
+    }
+    else {
+        wp += (-mag);
+        if (wp > 110) {
+            return NULL;
+        }
+        Py_ssize_t offset = s->exp + wp;
+        if (offset >= 0) {
+            if (s->bc + offset > 120) {
+                return NULL;
+            }
+            t_u128 = s->man_u128 << offset;
+        }
+        else {
+            if (-offset >= 126) {
+                t_u128 = 0;
+            }
+            else {
+                t_u128 = s->man_u128 >> (-offset);
+            }
+        }
+        n_mod4 = 0;
+    }
+    PyObject *t_o = mpmath_pylong_from_u128(t_u128, 0);
+    if (t_o == NULL) {
+        return NULL;
+    }
+    PyObject *cs_tup = mpmath_c_cos_sin_basecase(func, t_o, wp);
+    Py_DECREF(t_o);
+    if (cs_tup == NULL) {
+        return NULL;
+    }
+    int c_neg = 0, s_neg = 0;
+    mp_u128 c_u = 0, s_u = 0;
+    int ok = mpmath_pylong_to_u128(PyTuple_GET_ITEM(cs_tup, 0), &c_neg, &c_u) &&
+             mpmath_pylong_to_u128(PyTuple_GET_ITEM(cs_tup, 1), &s_neg, &s_u);
+    Py_DECREF(cs_tup);
+    if (!ok) {
+        return NULL;
+    }
+    mp_i128 c_v = c_neg ? -(mp_i128)c_u : (mp_i128)c_u;
+    mp_i128 s_v = s_neg ? -(mp_i128)s_u : (mp_i128)s_u;
+    if (n_mod4 == 1) {
+        mp_i128 tmp = c_v;
+        c_v = -s_v;
+        s_v = tmp;
+    }
+    else if (n_mod4 == 2) {
+        c_v = -c_v;
+        s_v = -s_v;
+    }
+    else if (n_mod4 == 3) {
+        mp_i128 tmp = c_v;
+        c_v = s_v;
+        s_v = -tmp;
+    }
+    if (s->sign) {
+        s_v = -s_v;
+    }
+    mp_i128 target = (which == 1) ? c_v : s_v;
+    int rsign = target < 0 ? 1 : 0;
+    mp_u128 u_target = target < 0 ? (mp_u128)(-target) : (mp_u128)target;
+    int bc = mpmath_bitcount_u128(u_target);
+    return mpmath_normalize_u128(rsign, u_target, -wp, bc, prec, rnd);
+}
+
+static PyObject *
+mpmath_c_mpf_log_full(PyFunctionObject *func, const _PyMpmathRaw *s,
+                      Py_ssize_t prec, int rnd)
+{
+    if (s->is_zero_man || s->sign || !s->fits_u128 || prec > 80) {
+        return NULL;
+    }
+    if (s->man_u128 == 1 && s->exp == 0) {
+        return mpmath_get_special_tuple(0); /* fzero */
+    }
+    Py_ssize_t wp = prec + 20;
+    if (s->man_u128 == 1) {
+        return NULL;
+    }
+    Py_ssize_t mag = s->exp + s->bc;
+    Py_ssize_t abs_mag = mag < 0 ? -mag : mag;
+    if (abs_mag > 1000) {
+        return NULL;
+    }
+    if (abs_mag <= 1) {
+        int tsign = 1 - (int)abs_mag;
+        mp_u128 tman = tsign
+            ? (((mp_u128)1 << s->bc) - s->man_u128)
+            : (s->man_u128 - ((mp_u128)1 << (s->bc - 1)));
+        int tbc = mpmath_bitcount_u128(tman);
+        Py_ssize_t cancellation = s->bc - tbc;
+        if (cancellation > wp || cancellation > 30) {
+            return NULL;
+        }
+        wp += cancellation;
+    }
+    if (wp > 110 || wp < s->bc) {
+        return NULL;
+    }
+    mp_u128 x_shifted = s->man_u128 << (wp - s->bc);
+    PyObject *x_o = mpmath_pylong_from_u128(x_shifted, 0);
+    if (x_o == NULL) {
+        return NULL;
+    }
+    PyObject *m_o = mpmath_c_log_taylor_cached(func, x_o, wp);
+    Py_DECREF(x_o);
+    if (m_o == NULL) {
+        return NULL;
+    }
+    int m_neg = 0;
+    mp_u128 m_u = 0;
+    int ok = mpmath_pylong_to_u128(m_o, &m_neg, &m_u);
+    Py_DECREF(m_o);
+    if (!ok) {
+        return NULL;
+    }
+    mp_i128 m_signed = m_neg ? -(mp_i128)m_u : (mp_i128)m_u;
+    if (mag != 0) {
+        PyObject *globals = PyFunction_GET_GLOBALS((PyObject *)func);
+        mp_u128 ln2_u = 0;
+        if (!mpmath_get_constant_fixed_u128(globals, "ln2_fixed", wp, &ln2_u)) {
+            return NULL;
+        }
+        m_signed += (mp_i128)mag * (mp_i128)ln2_u;
+    }
+    int rsign = m_signed < 0 ? 1 : 0;
+    mp_u128 u_res = m_signed < 0 ? (mp_u128)(-m_signed) : (mp_i128)m_signed;
+    int bc = mpmath_bitcount_u128(u_res);
+    return mpmath_normalize_u128(rsign, u_res, -wp, bc, prec, rnd);
+}
+
+static PyObject *
+mpmath_c_mpf_sum(PyObject *xs_obj, Py_ssize_t prec, int rnd, int absolute)
+{
+    if (!PyList_CheckExact(xs_obj) || prec > 110) {
+        return NULL;
+    }
+    Py_ssize_t n = PyList_GET_SIZE(xs_obj);
+    Py_ssize_t max_extra_prec = (prec > 0) ? (prec * 2) : 1000000;
+    mp_i128 acc_man = 0;
+    Py_ssize_t acc_exp = 0;
+
+    for (Py_ssize_t i = 0; i < n; i++) {
+        PyObject *item = PyList_GET_ITEM(xs_obj, i);
+        _PyMpmathRaw x;
+        if (!mpmath_unpack_raw(item, &x)) {
+            return NULL;
+        }
+        if (x.is_zero_man) {
+            if (x.exp != 0) {
+                return NULL; /* special value inf/nan */
+            }
+            continue;
+        }
+        if (!x.fits_u128 || x.bc > 118) {
+            return NULL;
+        }
+        int xsign = (x.sign && !absolute) ? 1 : 0;
+        mp_i128 xman = xsign ? -(mp_i128)x.man_u128 : (mp_i128)x.man_u128;
+        Py_ssize_t delta = x.exp - acc_exp;
+        if (x.exp >= acc_exp) {
+            mp_u128 abs_acc = acc_man < 0 ? (mp_u128)(-acc_man) : (mp_u128)acc_man;
+            int acc_bc = mpmath_bitcount_u128(abs_acc);
+            if (delta > max_extra_prec && (acc_man == 0 || delta - acc_bc > max_extra_prec)) {
+                acc_man = xman;
+                acc_exp = x.exp;
+            }
+            else if (x.bc + delta <= 122) {
+                acc_man += (xsign ? -((mp_i128)(x.man_u128 << delta)) : (mp_i128)(x.man_u128 << delta));
+            }
+            else {
+                return NULL;
+            }
+        }
+        else {
+            delta = -delta;
+            if (delta - x.bc > max_extra_prec) {
+                if (acc_man == 0) {
+                    acc_man = xman;
+                    acc_exp = x.exp;
+                }
+            }
+            else {
+                mp_u128 abs_acc = acc_man < 0 ? (mp_u128)(-acc_man) : (mp_u128)acc_man;
+                int acc_bc = mpmath_bitcount_u128(abs_acc);
+                if (acc_bc + delta <= 122) {
+                    mp_i128 sh_acc = (acc_man < 0)
+                        ? -((mp_i128)(abs_acc << delta))
+                        : (mp_i128)(abs_acc << delta);
+                    acc_man = sh_acc + xman;
+                    acc_exp = x.exp;
+                }
+                else {
+                    return NULL;
+                }
+            }
+        }
+        mp_u128 cur_abs = acc_man < 0 ? (mp_u128)(-acc_man) : (mp_u128)acc_man;
+        if (mpmath_bitcount_u128(cur_abs) > 122) {
+            return NULL;
+        }
+    }
+    if (acc_man == 0) {
+        return mpmath_get_special_tuple(0);
+    }
+    int rsign = acc_man < 0 ? 1 : 0;
+    mp_u128 u_acc = acc_man < 0 ? (mp_u128)(-acc_man) : (mp_u128)acc_man;
+    int bc = mpmath_bitcount_u128(u_acc);
+    if (prec <= 0) {
+        if ((u_acc & 1) == 0) {
+            int tz = mpmath_ctz_u128(u_acc);
+            u_acc >>= tz;
+            acc_exp += tz;
+            bc -= tz;
+        }
+        return mpmath_make_4tuple_ssizet(rsign, mpmath_pylong_from_u128(u_acc, 0), acc_exp, bc);
+    }
+    return mpmath_normalize_u128(rsign, u_acc, acc_exp, bc, prec, rnd);
+}
+
+/* =========================================================================
+ * Type & Function Verification Caches + Public Entry Points
+ * ========================================================================= */
+
+enum {
+    MP_FN_NONE = 0,
+    MP_FN_BITCOUNT = 1,
+    MP_FN_NORMALIZE = 2,
+    MP_FN_NORMALIZE1 = 3,
+    MP_FN_FROM_MAN_EXP = 4,
+    MP_FN_FROM_INT = 5,
+    MP_FN_FROM_FLOAT = 6,
+    MP_FN_MPF_ADD = 7,
+    MP_FN_MPF_SUB = 8,
+    MP_FN_MPF_MUL = 9,
+    MP_FN_MPF_MUL_INT = 10,
+    MP_FN_MPF_DIV = 11,
+    MP_FN_MPF_RDIV_INT = 12,
+    MP_FN_MPF_POS = 13,
+    MP_FN_MPF_NEG = 14,
+    MP_FN_MPF_ABS = 15,
+    MP_FN_MPF_SIGN = 16,
+    MP_FN_MPF_CMP = 17,
+    MP_FN_MPF_EQ = 18,
+    MP_FN_MPF_LT = 19,
+    MP_FN_MPF_LE = 20,
+    MP_FN_MPF_GT = 21,
+    MP_FN_MPF_GE = 22,
+    MP_FN_EXP_BASECASE = 23,
+    MP_FN_EXP_FIXED = 24,
+    MP_FN_COS_SIN_BASECASE = 25,
+    MP_FN_ISQRT_SMALL = 26,
+    MP_FN_ISQRT_FAST = 27,
+    MP_FN_MPF_EXP = 28,
+    MP_FN_WRAP_EXP = 29,
+    MP_FN_LOG_TAYLOR_CACHED = 30,
+    MP_FN_MPF_SUM = 31,
+    MP_FN_MPF_COS = 32,
+    MP_FN_MPF_SIN = 33,
+    MP_FN_MPF_LOG = 34,
+    MP_FN_WRAP_COS = 35,
+    MP_FN_WRAP_SIN = 36,
+    MP_FN_WRAP_LOG = 37,
+};
+
+typedef struct {
+    PyFunctionObject *func;
+    uint32_t version;
+    int kind;
+    PyTypeObject *ctx_mpf_type;
+    PyFunctionObject *inner_mpf_f;
+} _PyMpmathFnCacheEntry;
+
+#define MP_FN_CACHE_SIZE 64
+static _PyMpmathFnCacheEntry mp_fn_cache[MP_FN_CACHE_SIZE];
+
+typedef struct {
+    PyTypeObject *tp;
+    uint32_t tp_version;
+    PyObject *prec_rnd_list; /* borrowed _ctxdata[2] */
+} _PyMpmathTypeCacheEntry;
+
+static _PyMpmathTypeCacheEntry mp_type_cache[4];
+static PyCodeObject *mp_orig_code_add = NULL;
+static PyCodeObject *mp_orig_code_sub = NULL;
+static PyCodeObject *mp_orig_code_rsub = NULL;
+static PyCodeObject *mp_orig_code_mul = NULL;
+static PyCodeObject *mp_orig_code_div = NULL;
+static PyCodeObject *mp_orig_code_rdiv = NULL;
+static PyCodeObject *mp_orig_code_neg = NULL;
+static PyCodeObject *mp_orig_code_eq = NULL;
+static PyCodeObject *mp_orig_code_ne = NULL;
+static PyCodeObject *mp_orig_code_lt = NULL;
+static PyCodeObject *mp_orig_code_le = NULL;
+static PyCodeObject *mp_orig_code_gt = NULL;
+static PyCodeObject *mp_orig_code_ge = NULL;
+
+static int
+mpmath_check_dunder_method(PyTypeObject *tp, const char *dunder_name,
+                           const char *expected_co_name, PyCodeObject **saved_code)
+{
+    PyObject *name_o = PyUnicode_InternFromString(dunder_name);
+    if (name_o == NULL) {
+        PyErr_Clear();
+        return 0;
+    }
+    PyObject *fn = _PyType_Lookup(tp, name_o);
+    Py_DECREF(name_o);
+    if (fn == NULL || !PyFunction_Check(fn)) {
+        return 0;
+    }
+    PyFunctionObject *f = (PyFunctionObject *)fn;
+    PyCodeObject *code = (PyCodeObject *)f->func_code;
+    if (!PyUnicode_CheckExact(code->co_name) ||
+        PyUnicode_CompareWithASCIIString(code->co_name, expected_co_name) != 0)
+    {
+        return 0;
+    }
+    if (!PyDict_CheckExact(f->func_globals)) {
+        return 0;
+    }
+    PyObject *mod_name = PyDict_GetItemWithError(f->func_globals, &_Py_ID(__name__));
+    if (mod_name == NULL || !PyUnicode_CheckExact(mod_name) ||
+        PyUnicode_CompareWithASCIIString(mod_name, "mpmath.ctx_mp_python") != 0)
+    {
+        PyErr_Clear();
+        return 0;
+    }
+    if (*saved_code == NULL) {
+        *saved_code = code;
+    }
+    else if (*saved_code != code) {
+        return 0;
+    }
+    return 1;
+}
+
+static inline int
+mpmath_verify_mpf_type(PyTypeObject *tp, Py_ssize_t *out_prec, int *out_rnd)
+{
+    for (int i = 0; i < 4; i++) {
+        if (mp_type_cache[i].tp == tp &&
+            tp->tp_version_tag != 0 &&
+            mp_type_cache[i].tp_version == tp->tp_version_tag)
+        {
+            PyObject *pr = mp_type_cache[i].prec_rnd_list;
+            if (PyList_CheckExact(pr) && PyList_GET_SIZE(pr) == 2) {
+                PyObject *p_o = PyList_GET_ITEM(pr, 0);
+                PyObject *r_o = PyList_GET_ITEM(pr, 1);
+                if (PyLong_CheckExact(p_o) && _PyLong_IsCompact((PyLongObject *)p_o)) {
+                    Py_ssize_t prec = _PyLong_CompactValue((PyLongObject *)p_o);
+                    int rnd = mpmath_parse_rnd(r_o);
+                    if (prec >= 1 && rnd != 0) {
+                        *out_prec = prec;
+                        *out_rnd = rnd;
+                        return 1;
+                    }
+                }
+            }
+            return 0;
+        }
+    }
+    if (!(tp->tp_flags & Py_TPFLAGS_HEAPTYPE) ||
+        tp->tp_basicsize != (Py_ssize_t)(sizeof(PyObject) + sizeof(PyObject *)) ||
+        tp->tp_dictoffset != 0)
+    {
+        return 0;
+    }
+    if (!mpmath_ensure_strings()) {
+        return 0;
+    }
+    PyObject *slot_descr = _PyType_Lookup(tp, mp_str_mpf_slot);
+    if (slot_descr == NULL || !Py_IS_TYPE(slot_descr, &PyMemberDescr_Type)) {
+        return 0;
+    }
+    if (((PyMemberDescrObject *)slot_descr)->d_member->offset != (Py_ssize_t)sizeof(PyObject)) {
+        return 0;
+    }
+    PyObject *ctxdata = _PyType_Lookup(tp, mp_str_ctxdata);
+    if (ctxdata == NULL || !PyList_CheckExact(ctxdata) || PyList_GET_SIZE(ctxdata) != 3) {
+        return 0;
+    }
+    if (PyList_GET_ITEM(ctxdata, 0) != (PyObject *)tp) {
+        return 0;
+    }
+    PyObject *pr = PyList_GET_ITEM(ctxdata, 2);
+    if (!PyList_CheckExact(pr) || PyList_GET_SIZE(pr) != 2) {
+        return 0;
+    }
+    if (!mpmath_check_dunder_method(tp, "__add__", "__add__", &mp_orig_code_add) ||
+        !mpmath_check_dunder_method(tp, "__radd__", "__add__", &mp_orig_code_add) ||
+        !mpmath_check_dunder_method(tp, "__sub__", "__sub__", &mp_orig_code_sub) ||
+        !mpmath_check_dunder_method(tp, "__rsub__", "__rsub__", &mp_orig_code_rsub) ||
+        !mpmath_check_dunder_method(tp, "__mul__", "__mul__", &mp_orig_code_mul) ||
+        !mpmath_check_dunder_method(tp, "__rmul__", "__mul__", &mp_orig_code_mul) ||
+        !mpmath_check_dunder_method(tp, "__truediv__", "__div__", &mp_orig_code_div) ||
+        !mpmath_check_dunder_method(tp, "__rtruediv__", "__rdiv__", &mp_orig_code_rdiv) ||
+        !mpmath_check_dunder_method(tp, "__neg__", "__neg__", &mp_orig_code_neg) ||
+        !mpmath_check_dunder_method(tp, "__eq__", "__eq__", &mp_orig_code_eq) ||
+        !mpmath_check_dunder_method(tp, "__ne__", "__ne__", &mp_orig_code_ne) ||
+        !mpmath_check_dunder_method(tp, "__lt__", "__lt__", &mp_orig_code_lt) ||
+        !mpmath_check_dunder_method(tp, "__le__", "__le__", &mp_orig_code_le) ||
+        !mpmath_check_dunder_method(tp, "__gt__", "__gt__", &mp_orig_code_gt) ||
+        !mpmath_check_dunder_method(tp, "__ge__", "__ge__", &mp_orig_code_ge))
+    {
+        return 0;
+    }
+    if (tp->tp_version_tag == 0) {
+        return 0;
+    }
+    PyObject *p_o = PyList_GET_ITEM(pr, 0);
+    PyObject *r_o = PyList_GET_ITEM(pr, 1);
+    if (!PyLong_CheckExact(p_o) || !_PyLong_IsCompact((PyLongObject *)p_o)) {
+        return 0;
+    }
+    Py_ssize_t prec = _PyLong_CompactValue((PyLongObject *)p_o);
+    int rnd = mpmath_parse_rnd(r_o);
+    if (prec < 1 || rnd == 0) {
+        return 0;
+    }
+    int slot = ((uintptr_t)tp >> 4) & 3;
+    mp_type_cache[slot].tp = tp;
+    mp_type_cache[slot].tp_version = tp->tp_version_tag;
+    mp_type_cache[slot].prec_rnd_list = pr;
+    *out_prec = prec;
+    *out_rnd = rnd;
+    return 1;
+}
+
+static inline PyObject *
+mpmath_get_mpf_slot(PyObject *obj)
+{
+    return *(PyObject **)((char *)obj + sizeof(PyObject));
+}
+
+static inline void
+mpmath_set_mpf_slot(PyObject *obj, PyObject *tup_steal)
+{
+    PyObject **slot = (PyObject **)((char *)obj + sizeof(PyObject));
+    PyObject *old = *slot;
+    *slot = tup_steal;
+    Py_XDECREF(old);
+}
+
+static inline PyObject *
+mpmath_alloc_mpf(PyTypeObject *tp, PyObject *tup_steal)
+{
+    if (tup_steal == NULL) {
+        return NULL;
+    }
+    PyObject *obj = PyBaseObject_Type.tp_alloc(tp, 0);
+    if (obj == NULL) {
+        Py_DECREF(tup_steal);
+        return NULL;
+    }
+    *(PyObject **)((char *)obj + sizeof(PyObject)) = tup_steal;
+    return obj;
+}
+
+static int
+mpmath_classify_func(PyFunctionObject *func, PyTypeObject **out_ctx_mpf_type,
+                     PyFunctionObject **out_inner_f)
+{
+    *out_ctx_mpf_type = NULL;
+    *out_inner_f = NULL;
+    uint32_t ver = func->func_version;
+    if (ver == 0) {
+        ver = _PyFunction_GetVersionForCurrentState(func);
+    }
+    size_t idx = ((uintptr_t)func >> 4) & (MP_FN_CACHE_SIZE - 1);
+    if (mp_fn_cache[idx].func == func && mp_fn_cache[idx].version == ver && ver != 0) {
+        *out_ctx_mpf_type = mp_fn_cache[idx].ctx_mpf_type;
+        *out_inner_f = mp_fn_cache[idx].inner_mpf_f;
+        return mp_fn_cache[idx].kind;
+    }
+    if (!PyDict_CheckExact(func->func_globals)) {
+        return MP_FN_NONE;
+    }
+    PyObject *mod_name = PyDict_GetItemWithError(func->func_globals, &_Py_ID(__name__));
+    if (mod_name == NULL || !PyUnicode_CheckExact(mod_name)) {
+        PyErr_Clear();
+        return MP_FN_NONE;
+    }
+    PyCodeObject *code = (PyCodeObject *)func->func_code;
+    if (!PyUnicode_CheckExact(code->co_name)) {
+        return MP_FN_NONE;
+    }
+    int kind = MP_FN_NONE;
+    PyTypeObject *ctx_mpf_tp = NULL;
+    PyFunctionObject *inner_f = NULL;
+
+    if (PyUnicode_CompareWithASCIIString(mod_name, "mpmath.libmp.libmpf") == 0) {
+        if (PyUnicode_CompareWithASCIIString(code->co_name, "_normalize") == 0) {
+            kind = MP_FN_NORMALIZE;
+        }
+        else if (PyUnicode_CompareWithASCIIString(code->co_name, "_normalize1") == 0) {
+            kind = MP_FN_NORMALIZE1;
+        }
+        else if (PyUnicode_CompareWithASCIIString(code->co_name, "from_man_exp") == 0) {
+            kind = MP_FN_FROM_MAN_EXP;
+        }
+        else if (PyUnicode_CompareWithASCIIString(code->co_name, "from_int") == 0) {
+            kind = MP_FN_FROM_INT;
+        }
+        else if (PyUnicode_CompareWithASCIIString(code->co_name, "from_float") == 0) {
+            kind = MP_FN_FROM_FLOAT;
+        }
+        else if (PyUnicode_CompareWithASCIIString(code->co_name, "mpf_add") == 0) {
+            kind = MP_FN_MPF_ADD;
+        }
+        else if (PyUnicode_CompareWithASCIIString(code->co_name, "mpf_sub") == 0) {
+            kind = MP_FN_MPF_SUB;
+        }
+        else if (PyUnicode_CompareWithASCIIString(code->co_name, "mpf_sum") == 0) {
+            kind = MP_FN_MPF_SUM;
+        }
+        else if (PyUnicode_CompareWithASCIIString(code->co_name, "python_mpf_mul") == 0) {
+            kind = MP_FN_MPF_MUL;
+        }
+        else if (PyUnicode_CompareWithASCIIString(code->co_name, "python_mpf_mul_int") == 0) {
+            kind = MP_FN_MPF_MUL_INT;
+        }
+        else if (PyUnicode_CompareWithASCIIString(code->co_name, "mpf_div") == 0) {
+            kind = MP_FN_MPF_DIV;
+        }
+        else if (PyUnicode_CompareWithASCIIString(code->co_name, "mpf_rdiv_int") == 0) {
+            kind = MP_FN_MPF_RDIV_INT;
+        }
+        else if (PyUnicode_CompareWithASCIIString(code->co_name, "mpf_pos") == 0) {
+            kind = MP_FN_MPF_POS;
+        }
+        else if (PyUnicode_CompareWithASCIIString(code->co_name, "mpf_neg") == 0) {
+            kind = MP_FN_MPF_NEG;
+        }
+        else if (PyUnicode_CompareWithASCIIString(code->co_name, "mpf_abs") == 0) {
+            kind = MP_FN_MPF_ABS;
+        }
+        else if (PyUnicode_CompareWithASCIIString(code->co_name, "mpf_sign") == 0) {
+            kind = MP_FN_MPF_SIGN;
+        }
+        else if (PyUnicode_CompareWithASCIIString(code->co_name, "mpf_cmp") == 0) {
+            kind = MP_FN_MPF_CMP;
+        }
+        else if (PyUnicode_CompareWithASCIIString(code->co_name, "mpf_eq") == 0) {
+            kind = MP_FN_MPF_EQ;
+        }
+        else if (PyUnicode_CompareWithASCIIString(code->co_name, "mpf_lt") == 0) {
+            kind = MP_FN_MPF_LT;
+        }
+        else if (PyUnicode_CompareWithASCIIString(code->co_name, "mpf_le") == 0) {
+            kind = MP_FN_MPF_LE;
+        }
+        else if (PyUnicode_CompareWithASCIIString(code->co_name, "mpf_gt") == 0) {
+            kind = MP_FN_MPF_GT;
+        }
+        else if (PyUnicode_CompareWithASCIIString(code->co_name, "mpf_ge") == 0) {
+            kind = MP_FN_MPF_GE;
+        }
+    }
+    else if (PyUnicode_CompareWithASCIIString(mod_name, "mpmath.libmp.libintmath") == 0) {
+        if (PyUnicode_CompareWithASCIIString(code->co_name, "python_bitcount") == 0) {
+            kind = MP_FN_BITCOUNT;
+        }
+        else if (PyUnicode_CompareWithASCIIString(code->co_name, "isqrt_small_python") == 0) {
+            kind = MP_FN_ISQRT_SMALL;
+        }
+        else if (PyUnicode_CompareWithASCIIString(code->co_name, "isqrt_fast_python") == 0) {
+            kind = MP_FN_ISQRT_FAST;
+        }
+    }
+    else if (PyUnicode_CompareWithASCIIString(mod_name, "mpmath.libmp.libelefun") == 0) {
+        if (PyUnicode_CompareWithASCIIString(code->co_name, "exp_basecase") == 0) {
+            kind = MP_FN_EXP_BASECASE;
+        }
+        else if (PyUnicode_CompareWithASCIIString(code->co_name, "exp_fixed") == 0) {
+            kind = MP_FN_EXP_FIXED;
+        }
+        else if (PyUnicode_CompareWithASCIIString(code->co_name, "cos_sin_basecase") == 0) {
+            kind = MP_FN_COS_SIN_BASECASE;
+        }
+        else if (PyUnicode_CompareWithASCIIString(code->co_name, "log_taylor_cached") == 0) {
+            kind = MP_FN_LOG_TAYLOR_CACHED;
+        }
+        else if (PyUnicode_CompareWithASCIIString(code->co_name, "mpf_exp") == 0) {
+            kind = MP_FN_MPF_EXP;
+        }
+        else if (PyUnicode_CompareWithASCIIString(code->co_name, "mpf_cos") == 0) {
+            kind = MP_FN_MPF_COS;
+        }
+        else if (PyUnicode_CompareWithASCIIString(code->co_name, "mpf_sin") == 0) {
+            kind = MP_FN_MPF_SIN;
+        }
+        else if (PyUnicode_CompareWithASCIIString(code->co_name, "mpf_log") == 0) {
+            kind = MP_FN_MPF_LOG;
+        }
+    }
+    else if (PyUnicode_CompareWithASCIIString(mod_name, "mpmath.ctx_mp_python") == 0) {
+        if (PyUnicode_CompareWithASCIIString(code->co_name, "f") == 0 &&
+            func->func_closure != NULL && PyTuple_CheckExact(func->func_closure))
+        {
+            Py_ssize_t ncells = PyTuple_GET_SIZE(func->func_closure);
+            PyObject *found_ctx = NULL;
+            int wrap_kind = MP_FN_NONE;
+            for (Py_ssize_t i = 0; i < ncells; i++) {
+                PyObject *cell = PyTuple_GET_ITEM(func->func_closure, i);
+                if (!PyCell_Check(cell) || PyCell_GET(cell) == NULL) {
+                    continue;
+                }
+                PyObject *val = PyCell_GET(cell);
+                if (PyFunction_Check(val)) {
+                    PyCodeObject *fc = (PyCodeObject *)((PyFunctionObject *)val)->func_code;
+                    if (PyUnicode_CheckExact(fc->co_name)) {
+                        if (PyUnicode_CompareWithASCIIString(fc->co_name, "mpf_exp") == 0) {
+                            wrap_kind = MP_FN_WRAP_EXP;
+                            inner_f = (PyFunctionObject *)val;
+                        }
+                        else if (PyUnicode_CompareWithASCIIString(fc->co_name, "mpf_cos") == 0) {
+                            wrap_kind = MP_FN_WRAP_COS;
+                            inner_f = (PyFunctionObject *)val;
+                        }
+                        else if (PyUnicode_CompareWithASCIIString(fc->co_name, "mpf_sin") == 0) {
+                            wrap_kind = MP_FN_WRAP_SIN;
+                            inner_f = (PyFunctionObject *)val;
+                        }
+                        else if (PyUnicode_CompareWithASCIIString(fc->co_name, "mpf_log") == 0) {
+                            wrap_kind = MP_FN_WRAP_LOG;
+                            inner_f = (PyFunctionObject *)val;
+                        }
+                    }
+                }
+                else if (mpmath_ensure_strings() && PyObject_HasAttr(val, mp_str_mpf)) {
+                    found_ctx = val;
+                }
+            }
+            if (wrap_kind != MP_FN_NONE && found_ctx != NULL) {
+                PyObject *mpf_attr = PyObject_GetAttr(found_ctx, mp_str_mpf);
+                if (mpf_attr != NULL && PyType_Check(mpf_attr)) {
+                    ctx_mpf_tp = (PyTypeObject *)mpf_attr;
+                    kind = wrap_kind;
+                }
+                Py_XDECREF(mpf_attr);
+                PyErr_Clear();
+            }
+        }
+    }
+
+    if (ver != 0) {
+        mp_fn_cache[idx].func = func;
+        mp_fn_cache[idx].version = ver;
+        mp_fn_cache[idx].kind = kind;
+        mp_fn_cache[idx].ctx_mpf_type = ctx_mpf_tp;
+        mp_fn_cache[idx].inner_mpf_f = inner_f;
+    }
+    *out_ctx_mpf_type = ctx_mpf_tp;
+    *out_inner_f = inner_f;
+    return kind;
+}
+
+int
+_PyEval_IsMpmathFastCall(PyObject *func)
+{
+    if (func == NULL || !PyFunction_Check(func)) {
+        return 0;
+    }
+    PyTypeObject *dummy = NULL;
+    PyFunctionObject *dummy_f = NULL;
+    return mpmath_classify_func((PyFunctionObject *)func, &dummy, &dummy_f) != MP_FN_NONE;
+}
+
+PyObject *
+_PyEval_TryFastMpmathCall(PyObject *callable, PyObject *const *args,
+                          Py_ssize_t total_args, int *handled)
+{
+    *handled = 0;
+    if (!_Py_mpmath_opt_enabled || !PyFunction_Check(callable)) {
+        return NULL;
+    }
+    PyFunctionObject *func = (PyFunctionObject *)callable;
+    PyTypeObject *ctx_mpf_tp = NULL;
+    PyFunctionObject *inner_f = NULL;
+    int kind = mpmath_classify_func(func, &ctx_mpf_tp, &inner_f);
+    if (kind == MP_FN_NONE) {
+        return NULL;
+    }
+
+    switch (kind) {
+        case MP_FN_BITCOUNT: {
+            if (total_args != 1) {
+                return NULL;
+            }
+            Py_ssize_t bc = mpmath_bitcount_pylong(args[0]);
+            if (bc < 0) {
+                return NULL;
+            }
+            *handled = 1;
+            return PyLong_FromSsize_t(bc);
+        }
+
+        case MP_FN_ISQRT_SMALL:
+        case MP_FN_ISQRT_FAST: {
+            if (total_args != 1) {
+                return NULL;
+            }
+            PyObject *res = mpmath_c_isqrt_fast(args[0], kind == MP_FN_ISQRT_FAST);
+            if (res != NULL) {
+                *handled = 1;
+                return res;
+            }
+            return NULL;
+        }
+
+        case MP_FN_NORMALIZE:
+        case MP_FN_NORMALIZE1: {
+            if (total_args != 6) {
+                return NULL;
+            }
+            if (!PyLong_Check(args[0]) || !PyLong_Check(args[1]) ||
+                !PyLong_Check(args[2]) || !PyLong_Check(args[3]) ||
+                !PyLong_Check(args[4]))
+            {
+                return NULL;
+            }
+            if (!_PyLong_IsCompact((PyLongObject *)args[0]) ||
+                !_PyLong_IsCompact((PyLongObject *)args[2]) ||
+                !_PyLong_IsCompact((PyLongObject *)args[3]) ||
+                !_PyLong_IsCompact((PyLongObject *)args[4]))
+            {
+                return NULL;
+            }
+            Py_ssize_t sign = _PyLong_CompactValue((PyLongObject *)args[0]);
+            Py_ssize_t exp = _PyLong_CompactValue((PyLongObject *)args[2]);
+            Py_ssize_t bc = _PyLong_CompactValue((PyLongObject *)args[3]);
+            Py_ssize_t prec = _PyLong_CompactValue((PyLongObject *)args[4]);
+            int rnd = mpmath_parse_rnd(args[5]);
+            if ((sign != 0 && sign != 1) || prec < 1 || rnd == 0 ||
+                _PyLong_IsNegative((PyLongObject *)args[1]))
+            {
+                return NULL;
+            }
+            PyObject *res = mpmath_normalize_pylong(
+                (int)sign, args[1], exp, bc, prec, rnd, kind == MP_FN_NORMALIZE1);
+            if (res != NULL || PyErr_Occurred()) {
+                *handled = 1;
+                return res;
+            }
+            return NULL;
+        }
+
+        case MP_FN_FROM_MAN_EXP: {
+            if (total_args < 2 || total_args > 4) {
+                return NULL;
+            }
+            if (!PyLong_Check(args[0]) || !PyLong_Check(args[1]) ||
+                !_PyLong_IsCompact((PyLongObject *)args[1]))
+            {
+                return NULL;
+            }
+            Py_ssize_t exp = _PyLong_CompactValue((PyLongObject *)args[1]);
+            Py_ssize_t prec = 0;
+            if (total_args >= 3 && args[2] != Py_None && args[2] != Py_False) {
+                if (!PyLong_Check(args[2]) || !_PyLong_IsCompact((PyLongObject *)args[2])) {
+                    return NULL;
+                }
+                prec = _PyLong_CompactValue((PyLongObject *)args[2]);
+            }
+            int rnd = 'd';
+            if (total_args == 4) {
+                rnd = mpmath_parse_rnd(args[3]);
+                if (rnd == 0) {
+                    return NULL;
+                }
+            }
+            PyObject *res = mpmath_c_from_man_exp(args[0], exp, prec, rnd);
+            if (res != NULL || PyErr_Occurred()) {
+                *handled = 1;
+                return res;
+            }
+            return NULL;
+        }
+
+        case MP_FN_FROM_INT: {
+            if (total_args < 1 || total_args > 3 || !PyLong_Check(args[0])) {
+                return NULL;
+            }
+            Py_ssize_t prec = 0;
+            if (total_args >= 2 && args[1] != Py_None && args[1] != Py_False) {
+                if (!PyLong_Check(args[1]) || !_PyLong_IsCompact((PyLongObject *)args[1])) {
+                    return NULL;
+                }
+                prec = _PyLong_CompactValue((PyLongObject *)args[1]);
+            }
+            int rnd = 'd';
+            if (total_args == 3) {
+                rnd = mpmath_parse_rnd(args[2]);
+                if (rnd == 0) {
+                    return NULL;
+                }
+            }
+            PyObject *res = mpmath_c_from_man_exp(args[0], 0, prec, rnd);
+            if (res != NULL || PyErr_Occurred()) {
+                *handled = 1;
+                return res;
+            }
+            return NULL;
+        }
+
+        case MP_FN_FROM_FLOAT: {
+            if (total_args < 1 || total_args > 3 || !PyFloat_Check(args[0])) {
+                return NULL;
+            }
+            Py_ssize_t prec = 53;
+            if (total_args >= 2 && args[1] != Py_None) {
+                if (!PyLong_Check(args[1]) || !_PyLong_IsCompact((PyLongObject *)args[1])) {
+                    return NULL;
+                }
+                prec = _PyLong_CompactValue((PyLongObject *)args[1]);
+            }
+            int rnd = 'd';
+            if (total_args == 3) {
+                rnd = mpmath_parse_rnd(args[2]);
+                if (rnd == 0) {
+                    return NULL;
+                }
+            }
+            PyObject *res = mpmath_c_from_float(PyFloat_AS_DOUBLE(args[0]), prec, rnd);
+            if (res != NULL || PyErr_Occurred()) {
+                *handled = 1;
+                return res;
+            }
+            return NULL;
+        }
+
+        case MP_FN_MPF_ADD:
+        case MP_FN_MPF_SUB: {
+            int max_args = (kind == MP_FN_MPF_ADD) ? 5 : 4;
+            if (total_args < 2 || total_args > max_args) {
+                return NULL;
+            }
+            _PyMpmathRaw s, t;
+            if (!mpmath_unpack_raw(args[0], &s) || !mpmath_unpack_raw(args[1], &t)) {
+                return NULL;
+            }
+            Py_ssize_t prec = 0;
+            if (total_args >= 3 && args[2] != Py_None && args[2] != Py_False) {
+                if (!PyLong_Check(args[2]) || !_PyLong_IsCompact((PyLongObject *)args[2])) {
+                    return NULL;
+                }
+                prec = _PyLong_CompactValue((PyLongObject *)args[2]);
+            }
+            int rnd = 'd';
+            if (total_args >= 4) {
+                rnd = mpmath_parse_rnd(args[3]);
+                if (rnd == 0) {
+                    return NULL;
+                }
+            }
+            int is_sub = (kind == MP_FN_MPF_SUB) ? 1 : 0;
+            if (kind == MP_FN_MPF_ADD && total_args == 5) {
+                int sub_flag = PyObject_IsTrue(args[4]);
+                if (sub_flag < 0) {
+                    return NULL;
+                }
+                is_sub = sub_flag;
+            }
+            PyObject *res = mpmath_c_mpf_add(&s, &t, prec, rnd, is_sub);
+            if (res != NULL || PyErr_Occurred()) {
+                *handled = 1;
+                return res;
+            }
+            return NULL;
+        }
+
+        case MP_FN_MPF_MUL: {
+            if (total_args < 2 || total_args > 4) {
+                return NULL;
+            }
+            _PyMpmathRaw s, t;
+            if (!mpmath_unpack_raw(args[0], &s) || !mpmath_unpack_raw(args[1], &t)) {
+                return NULL;
+            }
+            Py_ssize_t prec = 0;
+            if (total_args >= 3 && args[2] != Py_None && args[2] != Py_False) {
+                if (!PyLong_Check(args[2]) || !_PyLong_IsCompact((PyLongObject *)args[2])) {
+                    return NULL;
+                }
+                prec = _PyLong_CompactValue((PyLongObject *)args[2]);
+            }
+            int rnd = 'd';
+            if (total_args == 4) {
+                rnd = mpmath_parse_rnd(args[3]);
+                if (rnd == 0) {
+                    return NULL;
+                }
+            }
+            PyObject *res = mpmath_c_mpf_mul(&s, &t, prec, rnd);
+            if (res != NULL || PyErr_Occurred()) {
+                *handled = 1;
+                return res;
+            }
+            return NULL;
+        }
+
+        case MP_FN_MPF_MUL_INT: {
+            if (total_args < 3 || total_args > 4) {
+                return NULL;
+            }
+            _PyMpmathRaw s;
+            if (!mpmath_unpack_raw(args[0], &s) || !PyLong_Check(args[1]) ||
+                !PyLong_Check(args[2]) || !_PyLong_IsCompact((PyLongObject *)args[2]))
+            {
+                return NULL;
+            }
+            Py_ssize_t prec = _PyLong_CompactValue((PyLongObject *)args[2]);
+            int rnd = 'd';
+            if (total_args == 4) {
+                rnd = mpmath_parse_rnd(args[3]);
+                if (rnd == 0) {
+                    return NULL;
+                }
+            }
+            PyObject *res = mpmath_c_mpf_mul_int(&s, args[1], prec, rnd);
+            if (res != NULL || PyErr_Occurred()) {
+                *handled = 1;
+                return res;
+            }
+            return NULL;
+        }
+
+        case MP_FN_MPF_DIV: {
+            if (total_args < 3 || total_args > 4) {
+                return NULL;
+            }
+            _PyMpmathRaw s, t;
+            if (!mpmath_unpack_raw(args[0], &s) || !mpmath_unpack_raw(args[1], &t) ||
+                !PyLong_Check(args[2]) || !_PyLong_IsCompact((PyLongObject *)args[2]))
+            {
+                return NULL;
+            }
+            Py_ssize_t prec = _PyLong_CompactValue((PyLongObject *)args[2]);
+            int rnd = 'd';
+            if (total_args == 4) {
+                rnd = mpmath_parse_rnd(args[3]);
+                if (rnd == 0) {
+                    return NULL;
+                }
+            }
+            PyObject *res = mpmath_c_mpf_div(&s, &t, prec, rnd);
+            if (res != NULL || PyErr_Occurred()) {
+                *handled = 1;
+                return res;
+            }
+            return NULL;
+        }
+
+        case MP_FN_MPF_RDIV_INT: {
+            if (total_args < 3 || total_args > 4) {
+                return NULL;
+            }
+            _PyMpmathRaw t;
+            if (!PyLong_Check(args[0]) || !mpmath_unpack_raw(args[1], &t) ||
+                !PyLong_Check(args[2]) || !_PyLong_IsCompact((PyLongObject *)args[2]))
+            {
+                return NULL;
+            }
+            Py_ssize_t prec = _PyLong_CompactValue((PyLongObject *)args[2]);
+            int rnd = 'd';
+            if (total_args == 4) {
+                rnd = mpmath_parse_rnd(args[3]);
+                if (rnd == 0) {
+                    return NULL;
+                }
+            }
+            PyObject *res = mpmath_c_mpf_rdiv_int(args[0], &t, prec, rnd);
+            if (res != NULL || PyErr_Occurred()) {
+                *handled = 1;
+                return res;
+            }
+            return NULL;
+        }
+
+        case MP_FN_MPF_POS:
+        case MP_FN_MPF_NEG:
+        case MP_FN_MPF_ABS: {
+            if (total_args < 1 || total_args > 3) {
+                return NULL;
+            }
+            _PyMpmathRaw s;
+            if (!mpmath_unpack_raw(args[0], &s)) {
+                return NULL;
+            }
+            Py_ssize_t prec = 0;
+            if (total_args >= 2 && args[1] != Py_None && args[1] != Py_False) {
+                if (!PyLong_Check(args[1]) || !_PyLong_IsCompact((PyLongObject *)args[1])) {
+                    return NULL;
+                }
+                prec = _PyLong_CompactValue((PyLongObject *)args[1]);
+            }
+            int rnd = 'd';
+            if (total_args == 3) {
+                rnd = mpmath_parse_rnd(args[2]);
+                if (rnd == 0) {
+                    return NULL;
+                }
+            }
+            PyObject *res = NULL;
+            if (kind == MP_FN_MPF_POS) {
+                res = mpmath_c_mpf_pos(&s, prec, rnd);
+            }
+            else if (kind == MP_FN_MPF_NEG) {
+                res = mpmath_c_mpf_neg(&s, prec, rnd);
+            }
+            else {
+                res = mpmath_c_mpf_abs(&s, prec, rnd);
+            }
+            if (res != NULL || PyErr_Occurred()) {
+                *handled = 1;
+                return res;
+            }
+            return NULL;
+        }
+
+        case MP_FN_MPF_SIGN: {
+            if (total_args != 1) {
+                return NULL;
+            }
+            _PyMpmathRaw s;
+            if (!mpmath_unpack_raw(args[0], &s)) {
+                return NULL;
+            }
+            *handled = 1;
+            return _PyLong_GetSmallInt_internal(mpmath_raw_sign(&s));
+        }
+
+        case MP_FN_MPF_CMP:
+        case MP_FN_MPF_EQ:
+        case MP_FN_MPF_LT:
+        case MP_FN_MPF_LE:
+        case MP_FN_MPF_GT:
+        case MP_FN_MPF_GE: {
+            if (total_args != 2) {
+                return NULL;
+            }
+            _PyMpmathRaw s, t;
+            if (!mpmath_unpack_raw(args[0], &s) || !mpmath_unpack_raw(args[1], &t)) {
+                return NULL;
+            }
+            if (kind == MP_FN_MPF_EQ) {
+                *handled = 1;
+                if (mpmath_raw_is_nan(&s) || mpmath_raw_is_nan(&t)) {
+                    Py_RETURN_FALSE;
+                }
+                return PyBool_FromLong(mpmath_raw_equal_exact(&s, &t));
+            }
+            if (kind != MP_FN_MPF_CMP && (mpmath_raw_is_nan(&s) || mpmath_raw_is_nan(&t))) {
+                *handled = 1;
+                Py_RETURN_FALSE;
+            }
+            int cmp_val = 0;
+            if (!mpmath_c_mpf_cmp(&s, &t, &cmp_val)) {
+                return NULL;
+            }
+            *handled = 1;
+            switch (kind) {
+                case MP_FN_MPF_CMP: return _PyLong_GetSmallInt_internal(cmp_val);
+                case MP_FN_MPF_LT:  return PyBool_FromLong(cmp_val < 0);
+                case MP_FN_MPF_LE:  return PyBool_FromLong(cmp_val <= 0);
+                case MP_FN_MPF_GT:  return PyBool_FromLong(cmp_val > 0);
+                case MP_FN_MPF_GE:  return PyBool_FromLong(cmp_val >= 0);
+                default:            return NULL;
+            }
+        }
+
+        case MP_FN_EXP_BASECASE: {
+            if (total_args != 2 || !PyLong_Check(args[0]) ||
+                !PyLong_Check(args[1]) || !_PyLong_IsCompact((PyLongObject *)args[1]))
+            {
+                return NULL;
+            }
+            Py_ssize_t prec = _PyLong_CompactValue((PyLongObject *)args[1]);
+            PyObject *res = mpmath_c_exp_basecase(args[0], prec);
+            if (res != NULL) {
+                *handled = 1;
+                return res;
+            }
+            PyErr_Clear();
+            return NULL;
+        }
+
+        case MP_FN_EXP_FIXED: {
+            if (total_args != 3 || !PyLong_Check(args[0]) ||
+                !PyLong_Check(args[1]) || !_PyLong_IsCompact((PyLongObject *)args[1]))
+            {
+                return NULL;
+            }
+            Py_ssize_t prec = _PyLong_CompactValue((PyLongObject *)args[1]);
+            PyObject *res = mpmath_c_exp_fixed(args[0], prec, args[2]);
+            if (res != NULL) {
+                *handled = 1;
+                return res;
+            }
+            PyErr_Clear();
+            return NULL;
+        }
+
+        case MP_FN_COS_SIN_BASECASE: {
+            if (total_args != 2 || !PyLong_Check(args[0]) ||
+                !PyLong_Check(args[1]) || !_PyLong_IsCompact((PyLongObject *)args[1]))
+            {
+                return NULL;
+            }
+            Py_ssize_t prec = _PyLong_CompactValue((PyLongObject *)args[1]);
+            PyObject *res = mpmath_c_cos_sin_basecase(func, args[0], prec);
+            if (res != NULL) {
+                *handled = 1;
+                return res;
+            }
+            PyErr_Clear();
+            return NULL;
+        }
+
+        case MP_FN_LOG_TAYLOR_CACHED: {
+            if (total_args != 2 || !PyLong_Check(args[0]) ||
+                !PyLong_Check(args[1]) || !_PyLong_IsCompact((PyLongObject *)args[1]))
+            {
+                return NULL;
+            }
+            Py_ssize_t prec = _PyLong_CompactValue((PyLongObject *)args[1]);
+            PyObject *res = mpmath_c_log_taylor_cached(func, args[0], prec);
+            if (res != NULL) {
+                *handled = 1;
+                return res;
+            }
+            PyErr_Clear();
+            return NULL;
+        }
+
+        case MP_FN_MPF_EXP:
+        case MP_FN_MPF_COS:
+        case MP_FN_MPF_SIN:
+        case MP_FN_MPF_LOG: {
+            if (total_args < 2 || total_args > 3) {
+                return NULL;
+            }
+            _PyMpmathRaw s;
+            if (!mpmath_unpack_raw(args[0], &s) ||
+                !PyLong_Check(args[1]) || !_PyLong_IsCompact((PyLongObject *)args[1]))
+            {
+                return NULL;
+            }
+            Py_ssize_t prec = _PyLong_CompactValue((PyLongObject *)args[1]);
+            int rnd = 'd';
+            if (total_args == 3) {
+                rnd = mpmath_parse_rnd(args[2]);
+                if (rnd == 0) {
+                    return NULL;
+                }
+            }
+            PyObject *res = NULL;
+            if (kind == MP_FN_MPF_EXP) {
+                res = mpmath_c_mpf_exp_full(&s, prec, rnd);
+            }
+            else if (kind == MP_FN_MPF_COS || kind == MP_FN_MPF_SIN) {
+                res = mpmath_c_mpf_cos_sin_full(func, &s, prec, rnd, kind == MP_FN_MPF_COS ? 1 : 2);
+            }
+            else {
+                res = mpmath_c_mpf_log_full(func, &s, prec, rnd);
+            }
+            if (res != NULL) {
+                *handled = 1;
+                return res;
+            }
+            PyErr_Clear();
+            return NULL;
+        }
+
+        case MP_FN_MPF_SUM: {
+            if (total_args < 1 || total_args > 4) {
+                return NULL;
+            }
+            Py_ssize_t prec = 0;
+            if (total_args >= 2 && args[1] != Py_None && args[1] != Py_False) {
+                if (!PyLong_Check(args[1]) || !_PyLong_IsCompact((PyLongObject *)args[1])) {
+                    return NULL;
+                }
+                prec = _PyLong_CompactValue((PyLongObject *)args[1]);
+            }
+            int rnd = 'd';
+            if (total_args >= 3) {
+                rnd = mpmath_parse_rnd(args[2]);
+                if (rnd == 0) {
+                    return NULL;
+                }
+            }
+            int absolute = 0;
+            if (total_args == 4) {
+                int af = PyObject_IsTrue(args[3]);
+                if (af < 0) {
+                    return NULL;
+                }
+                absolute = af;
+            }
+            PyObject *res = mpmath_c_mpf_sum(args[0], prec, rnd, absolute);
+            if (res != NULL) {
+                *handled = 1;
+                return res;
+            }
+            PyErr_Clear();
+            return NULL;
+        }
+
+        case MP_FN_WRAP_EXP:
+        case MP_FN_WRAP_COS:
+        case MP_FN_WRAP_SIN:
+        case MP_FN_WRAP_LOG: {
+            if (total_args != 1 || ctx_mpf_tp == NULL || inner_f == NULL) {
+                return NULL;
+            }
+            Py_ssize_t prec = 0;
+            int rnd = 0;
+            if (!mpmath_verify_mpf_type(ctx_mpf_tp, &prec, &rnd)) {
+                return NULL;
+            }
+            PyObject *arg = args[0];
+            _PyMpmathRaw s;
+            PyObject *tmp_tup = NULL;
+            if (Py_TYPE(arg) == ctx_mpf_tp) {
+                PyObject *slot = mpmath_get_mpf_slot(arg);
+                if (slot == NULL || !mpmath_unpack_raw(slot, &s)) {
+                    return NULL;
+                }
+            }
+            else if (PyLong_CheckExact(arg)) {
+                tmp_tup = mpmath_c_from_man_exp(arg, 0, prec, rnd);
+                if (tmp_tup == NULL || !mpmath_unpack_raw(tmp_tup, &s)) {
+                    Py_XDECREF(tmp_tup);
+                    PyErr_Clear();
+                    return NULL;
+                }
+            }
+            else if (PyFloat_CheckExact(arg)) {
+                tmp_tup = mpmath_c_from_float(PyFloat_AS_DOUBLE(arg), prec, rnd);
+                if (tmp_tup == NULL || !mpmath_unpack_raw(tmp_tup, &s)) {
+                    Py_XDECREF(tmp_tup);
+                    PyErr_Clear();
+                    return NULL;
+                }
+            }
+            else {
+                return NULL;
+            }
+            PyObject *res_tup = NULL;
+            if (kind == MP_FN_WRAP_EXP) {
+                res_tup = mpmath_c_mpf_exp_full(&s, prec, rnd);
+            }
+            else if (kind == MP_FN_WRAP_COS || kind == MP_FN_WRAP_SIN) {
+                res_tup = mpmath_c_mpf_cos_sin_full(
+                    inner_f, &s, prec, rnd, kind == MP_FN_WRAP_COS ? 1 : 2);
+            }
+            else {
+                res_tup = mpmath_c_mpf_log_full(inner_f, &s, prec, rnd);
+            }
+            Py_XDECREF(tmp_tup);
+            if (res_tup != NULL) {
+                PyObject *mpf_obj = mpmath_alloc_mpf(ctx_mpf_tp, res_tup);
+                if (mpf_obj != NULL) {
+                    *handled = 1;
+                    return mpf_obj;
+                }
+            }
+            PyErr_Clear();
+            return NULL;
+        }
+
+        default:
+            return NULL;
+    }
+}
+
+/* Matrix helper: check if obj is an unpatched mpmath matrix instance */
+static PyTypeObject *mp_cached_matrix_tp = NULL;
+static uint32_t mp_cached_matrix_ver = 0;
+static PyObject *mp_cached_matrix_zero = NULL;
+static PyTypeObject *mp_cached_matrix_mpf_tp = NULL;
+
+static int
+mpmath_verify_matrix_obj(PyObject *obj, PyObject **out_data_dict,
+                         Py_ssize_t *out_rows, Py_ssize_t *out_cols)
+{
+    PyTypeObject *tp = Py_TYPE(obj);
+    if (tp != mp_cached_matrix_tp || tp->tp_version_tag == 0 ||
+        tp->tp_version_tag != mp_cached_matrix_ver)
+    {
+        if (!(tp->tp_flags & Py_TPFLAGS_HEAPTYPE) ||
+            strcmp(tp->tp_name, "matrix") != 0)
+        {
+            return 0;
+        }
+        if (!mpmath_ensure_strings()) {
+            return 0;
+        }
+        PyObject *ctx = _PyType_Lookup(tp, mp_str_ctx);
+        if (ctx == NULL) {
+            return 0;
+        }
+        PyObject *zero_o = PyObject_GetAttr(ctx, mp_str_zero);
+        PyObject *mpf_o = PyObject_GetAttr(ctx, mp_str_mpf);
+        if (zero_o == NULL || mpf_o == NULL || !PyType_Check(mpf_o) ||
+            Py_TYPE(zero_o) != (PyTypeObject *)mpf_o)
+        {
+            Py_XDECREF(zero_o);
+            Py_XDECREF(mpf_o);
+            PyErr_Clear();
+            return 0;
+        }
+        Py_ssize_t dummy_p = 0;
+        int dummy_r = 0;
+        if (!mpmath_verify_mpf_type((PyTypeObject *)mpf_o, &dummy_p, &dummy_r)) {
+            Py_DECREF(zero_o);
+            Py_DECREF(mpf_o);
+            return 0;
+        }
+        Py_XSETREF(mp_cached_matrix_zero, zero_o);
+        mp_cached_matrix_mpf_tp = (PyTypeObject *)mpf_o;
+        Py_DECREF(mpf_o);
+        mp_cached_matrix_tp = tp;
+        mp_cached_matrix_ver = tp->tp_version_tag;
+    }
+    PyObject *d_o = PyObject_GenericGetAttr(obj, mp_str_data);
+    PyObject *r_o = PyObject_GenericGetAttr(obj, mp_str_rows);
+    PyObject *c_o = PyObject_GenericGetAttr(obj, mp_str_cols);
+    if (d_o == NULL || r_o == NULL || c_o == NULL ||
+        !PyDict_CheckExact(d_o) ||
+        !PyLong_CheckExact(r_o) || !_PyLong_IsCompact((PyLongObject *)r_o) ||
+        !PyLong_CheckExact(c_o) || !_PyLong_IsCompact((PyLongObject *)c_o))
+    {
+        Py_XDECREF(d_o);
+        Py_XDECREF(r_o);
+        Py_XDECREF(c_o);
+        PyErr_Clear();
+        return 0;
+    }
+    *out_rows = _PyLong_CompactValue((PyLongObject *)r_o);
+    *out_cols = _PyLong_CompactValue((PyLongObject *)c_o);
+    *out_data_dict = d_o; /* new ref */
+    Py_DECREF(r_o);
+    Py_DECREF(c_o);
+    return 1;
+}
+
+int
+_PyEval_MpmathBinOpGuard(PyObject *lhs, PyObject *rhs, int oparg)
+{
+    if (oparg == NB_SUBSCR) {
+        if (PyTuple_CheckExact(rhs) && PyTuple_GET_SIZE(rhs) == 2) {
+            PyObject *i_o = PyTuple_GET_ITEM(rhs, 0);
+            PyObject *j_o = PyTuple_GET_ITEM(rhs, 1);
+            if (!PyLong_CheckExact(i_o) || !PyLong_CheckExact(j_o)) {
+                return 0;
+            }
+        }
+        else if (!PyLong_CheckExact(rhs)) {
+            return 0;
+        }
+        PyObject *data_dict = NULL;
+        Py_ssize_t rows = 0, cols = 0;
+        if (!mpmath_verify_matrix_obj(lhs, &data_dict, &rows, &cols)) {
+            return 0;
+        }
+        Py_DECREF(data_dict);
+        if (PyLong_CheckExact(rhs) && rows != 1 && cols != 1) {
+            return 0;
+        }
+        return 1;
+    }
+    if (oparg != NB_ADD && oparg != NB_INPLACE_ADD &&
+        oparg != NB_SUBTRACT && oparg != NB_INPLACE_SUBTRACT &&
+        oparg != NB_MULTIPLY && oparg != NB_INPLACE_MULTIPLY &&
+        oparg != NB_TRUE_DIVIDE && oparg != NB_INPLACE_TRUE_DIVIDE)
+    {
+        return 0;
+    }
+    Py_ssize_t prec = 0;
+    int rnd = 0;
+    if (mpmath_verify_mpf_type(Py_TYPE(lhs), &prec, &rnd)) {
+        if (Py_TYPE(rhs) == Py_TYPE(lhs) || PyLong_CheckExact(rhs) || PyFloat_CheckExact(rhs)) {
+            return 1;
+        }
+        return 0;
+    }
+    if (mpmath_verify_mpf_type(Py_TYPE(rhs), &prec, &rnd)) {
+        if (PyLong_CheckExact(lhs) || PyFloat_CheckExact(lhs)) {
+            return 1;
+        }
+        return 0;
+    }
+    if ((oparg == NB_MULTIPLY || oparg == NB_INPLACE_MULTIPLY) &&
+        Py_TYPE(lhs) == Py_TYPE(rhs))
+    {
+        PyObject *d1 = NULL, *d2 = NULL;
+        Py_ssize_t r1 = 0, c1 = 0, r2 = 0, c2 = 0;
+        if (mpmath_verify_matrix_obj(lhs, &d1, &r1, &c1)) {
+            Py_DECREF(d1);
+            if (mpmath_verify_matrix_obj(rhs, &d2, &r2, &c2)) {
+                Py_DECREF(d2);
+                return (c1 == r2 && r1 > 0 && c1 > 0 && c2 > 0 &&
+                        r1 <= 32 && c1 <= 32 && c2 <= 32);
+            }
+        }
+    }
+    return 0;
+}
+
+static PyObject *
+mpmath_c_matrix_mul(PyObject *lhs, PyObject *rhs)
+{
+    if (Py_TYPE(lhs) != Py_TYPE(rhs)) {
+        return NULL;
+    }
+    PyObject *d1 = NULL, *d2 = NULL;
+    Py_ssize_t r1 = 0, c1 = 0, r2 = 0, c2 = 0;
+    if (!mpmath_verify_matrix_obj(lhs, &d1, &r1, &c1)) {
+        return NULL;
+    }
+    if (!mpmath_verify_matrix_obj(rhs, &d2, &r2, &c2)) {
+        Py_DECREF(d1);
+        return NULL;
+    }
+    if (c1 != r2 || r1 <= 0 || c1 <= 0 || c2 <= 0 ||
+        r1 > 32 || c1 > 32 || c2 > 32)
+    {
+        Py_DECREF(d1);
+        Py_DECREF(d2);
+        return NULL;
+    }
+    Py_ssize_t prec = 0;
+    int rnd = 0;
+    if (!mpmath_verify_mpf_type(mp_cached_matrix_mpf_tp, &prec, &rnd) || prec > 110) {
+        Py_DECREF(d1);
+        Py_DECREF(d2);
+        return NULL;
+    }
+    /* Extract dense raw grids A[r1][c1] and B[r2][c2] */
+    _PyMpmathRaw A[32][32];
+    _PyMpmathRaw B[32][32];
+    for (Py_ssize_t i = 0; i < r1; i++) {
+        for (Py_ssize_t k = 0; k < c1; k++) {
+            A[i][k].is_zero_man = 1;
+        }
+    }
+    for (Py_ssize_t k = 0; k < r2; k++) {
+        for (Py_ssize_t j = 0; j < c2; j++) {
+            B[k][j].is_zero_man = 1;
+        }
+    }
+    Py_ssize_t pos = 0;
+    PyObject *key = NULL, *val = NULL;
+    while (PyDict_Next(d1, &pos, &key, &val)) {
+        if (!PyTuple_CheckExact(key) || PyTuple_GET_SIZE(key) != 2 ||
+            Py_TYPE(val) != mp_cached_matrix_mpf_tp)
+        {
+            Py_DECREF(d1);
+            Py_DECREF(d2);
+            return NULL;
+        }
+        PyObject *io = PyTuple_GET_ITEM(key, 0);
+        PyObject *ko = PyTuple_GET_ITEM(key, 1);
+        if (!PyLong_CheckExact(io) || !_PyLong_IsCompact((PyLongObject *)io) ||
+            !PyLong_CheckExact(ko) || !_PyLong_IsCompact((PyLongObject *)ko))
+        {
+            Py_DECREF(d1);
+            Py_DECREF(d2);
+            return NULL;
+        }
+        Py_ssize_t ii = _PyLong_CompactValue((PyLongObject *)io);
+        Py_ssize_t kk = _PyLong_CompactValue((PyLongObject *)ko);
+        if (ii < 0 || ii >= r1 || kk < 0 || kk >= c1) {
+            Py_DECREF(d1);
+            Py_DECREF(d2);
+            return NULL;
+        }
+        PyObject *slot = mpmath_get_mpf_slot(val);
+        if (slot == NULL || !mpmath_unpack_raw(slot, &A[ii][kk]) ||
+            (A[ii][kk].is_zero_man && A[ii][kk].exp != 0) || !A[ii][kk].fits_u128 ||
+            A[ii][kk].bc > 62)
+        {
+            Py_DECREF(d1);
+            Py_DECREF(d2);
+            return NULL;
+        }
+    }
+    pos = 0;
+    while (PyDict_Next(d2, &pos, &key, &val)) {
+        if (!PyTuple_CheckExact(key) || PyTuple_GET_SIZE(key) != 2 ||
+            Py_TYPE(val) != mp_cached_matrix_mpf_tp)
+        {
+            Py_DECREF(d1);
+            Py_DECREF(d2);
+            return NULL;
+        }
+        PyObject *ko = PyTuple_GET_ITEM(key, 0);
+        PyObject *jo = PyTuple_GET_ITEM(key, 1);
+        if (!PyLong_CheckExact(ko) || !_PyLong_IsCompact((PyLongObject *)ko) ||
+            !PyLong_CheckExact(jo) || !_PyLong_IsCompact((PyLongObject *)jo))
+        {
+            Py_DECREF(d1);
+            Py_DECREF(d2);
+            return NULL;
+        }
+        Py_ssize_t kk = _PyLong_CompactValue((PyLongObject *)ko);
+        Py_ssize_t jj = _PyLong_CompactValue((PyLongObject *)jo);
+        if (kk < 0 || kk >= r2 || jj < 0 || jj >= c2) {
+            Py_DECREF(d1);
+            Py_DECREF(d2);
+            return NULL;
+        }
+        PyObject *slot = mpmath_get_mpf_slot(val);
+        if (slot == NULL || !mpmath_unpack_raw(slot, &B[kk][jj]) ||
+            (B[kk][jj].is_zero_man && B[kk][jj].exp != 0) || !B[kk][jj].fits_u128 ||
+            B[kk][jj].bc > 62)
+        {
+            Py_DECREF(d1);
+            Py_DECREF(d2);
+            return NULL;
+        }
+    }
+    Py_DECREF(d1);
+    Py_DECREF(d2);
+
+    PyObject *out_data = PyDict_New();
+    if (out_data == NULL) {
+        return NULL;
+    }
+    Py_ssize_t max_extra_prec = prec * 2;
+    for (Py_ssize_t i = 0; i < r1; i++) {
+        for (Py_ssize_t j = 0; j < c2; j++) {
+            mp_i128 acc_man = 0;
+            Py_ssize_t acc_exp = 0;
+            for (Py_ssize_t k = 0; k < c1; k++) {
+                if (A[i][k].is_zero_man || B[k][j].is_zero_man) {
+                    continue;
+                }
+                int xsign = A[i][k].sign ^ B[k][j].sign;
+                mp_u128 xman_u = A[i][k].man_u128 * B[k][j].man_u128;
+                int xbc = mpmath_bitcount_u128(xman_u);
+                Py_ssize_t xexp = A[i][k].exp + B[k][j].exp;
+                mp_i128 xman = xsign ? -(mp_i128)xman_u : (mp_i128)xman_u;
+
+                Py_ssize_t delta = xexp - acc_exp;
+                if (xexp >= acc_exp) {
+                    mp_u128 abs_acc = acc_man < 0 ? (mp_u128)(-acc_man) : (mp_u128)acc_man;
+                    int acc_bc = mpmath_bitcount_u128(abs_acc);
+                    if (delta > max_extra_prec && (acc_man == 0 || delta - acc_bc > max_extra_prec)) {
+                        acc_man = xman;
+                        acc_exp = xexp;
+                    }
+                    else if (xbc + delta <= 124) {
+                        acc_man += (xsign ? -((mp_i128)(xman_u << delta)) : (mp_i128)(xman_u << delta));
+                    }
+                    else {
+                        Py_DECREF(out_data);
+                        return NULL;
+                    }
+                }
+                else {
+                    delta = -delta;
+                    if (delta - xbc > max_extra_prec) {
+                        if (acc_man == 0) {
+                            acc_man = xman;
+                            acc_exp = xexp;
+                        }
+                    }
+                    else {
+                        mp_u128 abs_acc = acc_man < 0 ? (mp_u128)(-acc_man) : (mp_u128)acc_man;
+                        int acc_bc = mpmath_bitcount_u128(abs_acc);
+                        if (acc_bc + delta <= 124) {
+                            mp_i128 sh_acc = (acc_man < 0)
+                                ? -((mp_i128)(abs_acc << delta))
+                                : (mp_i128)(abs_acc << delta);
+                            acc_man = sh_acc + xman;
+                            acc_exp = xexp;
+                        }
+                        else {
+                            Py_DECREF(out_data);
+                            return NULL;
+                        }
+                    }
+                }
+            }
+            if (acc_man != 0) {
+                int rsign = acc_man < 0 ? 1 : 0;
+                mp_u128 u_acc = acc_man < 0 ? (mp_u128)(-acc_man) : (mp_u128)acc_man;
+                int bc = mpmath_bitcount_u128(u_acc);
+                PyObject *tup = mpmath_normalize_u128(rsign, u_acc, acc_exp, bc, prec, rnd);
+                PyObject *mpf_val = mpmath_alloc_mpf(mp_cached_matrix_mpf_tp, tup);
+                PyObject *ij_key = PyTuple_Pack(2, mpmath_small_int((int)i), mpmath_small_int((int)j));
+                if (mpf_val == NULL || ij_key == NULL ||
+                    PyDict_SetItem(out_data, ij_key, mpf_val) < 0)
+                {
+                    Py_XDECREF(mpf_val);
+                    Py_XDECREF(ij_key);
+                    Py_DECREF(out_data);
+                    return NULL;
+                }
+                Py_DECREF(mpf_val);
+                Py_DECREF(ij_key);
+            }
+        }
+    }
+    PyTypeObject *mat_tp = Py_TYPE(lhs);
+    PyObject *new_mat = PyBaseObject_Type.tp_alloc(mat_tp, 0);
+    if (new_mat == NULL) {
+        Py_DECREF(out_data);
+        return NULL;
+    }
+    PyObject *r_o = PyLong_FromSsize_t(r1);
+    PyObject *c_o = PyLong_FromSsize_t(c2);
+    if (r_o == NULL || c_o == NULL ||
+        PyObject_GenericSetAttr(new_mat, mp_str_data, out_data) < 0 ||
+        PyObject_GenericSetAttr(new_mat, mp_str_rows, r_o) < 0 ||
+        PyObject_GenericSetAttr(new_mat, mp_str_cols, c_o) < 0 ||
+        PyObject_GenericSetAttr(new_mat, mp_str_LU, Py_None) < 0)
+    {
+        Py_XDECREF(r_o);
+        Py_XDECREF(c_o);
+        Py_DECREF(out_data);
+        Py_DECREF(new_mat);
+        return NULL;
+    }
+    Py_DECREF(r_o);
+    Py_DECREF(c_o);
+    Py_DECREF(out_data);
+    return new_mat;
+}
+
+PyObject *
+_PyEval_TryFastMpmathBinOpInPlace(PyObject *lhs, PyObject *rhs, int oparg,
+                                  int can_reuse_lhs, int can_reuse_rhs, int *reused_side)
+{
+    *reused_side = 0;
+    if (!_Py_mpmath_opt_enabled) {
+        return NULL;
+    }
+    if (oparg == NB_SUBSCR) {
+        PyObject *data_dict = NULL;
+        Py_ssize_t rows = 0, cols = 0;
+        if (!mpmath_verify_matrix_obj(lhs, &data_dict, &rows, &cols)) {
+            return NULL;
+        }
+        Py_ssize_t i_idx = -1, j_idx = -1;
+        PyObject *lookup_key = NULL;
+        PyObject *tmp_key = NULL;
+        if (PyTuple_CheckExact(rhs) && PyTuple_GET_SIZE(rhs) == 2) {
+            PyObject *i_o = PyTuple_GET_ITEM(rhs, 0);
+            PyObject *j_o = PyTuple_GET_ITEM(rhs, 1);
+            if (!PyLong_CheckExact(i_o) || !_PyLong_IsCompact((PyLongObject *)i_o) ||
+                !PyLong_CheckExact(j_o) || !_PyLong_IsCompact((PyLongObject *)j_o))
+            {
+                Py_DECREF(data_dict);
+                return NULL;
+            }
+            i_idx = _PyLong_CompactValue((PyLongObject *)i_o);
+            j_idx = _PyLong_CompactValue((PyLongObject *)j_o);
+            lookup_key = rhs;
+        }
+        else if (PyLong_CheckExact(rhs) && _PyLong_IsCompact((PyLongObject *)rhs)) {
+            Py_ssize_t k_idx = _PyLong_CompactValue((PyLongObject *)rhs);
+            if (rows == 1) {
+                i_idx = 0;
+                j_idx = k_idx;
+                tmp_key = PyTuple_Pack(2, mpmath_small_int(0), rhs);
+            }
+            else if (cols == 1) {
+                i_idx = k_idx;
+                j_idx = 0;
+                tmp_key = PyTuple_Pack(2, rhs, mpmath_small_int(0));
+            }
+            if (tmp_key == NULL) {
+                Py_DECREF(data_dict);
+                return NULL;
+            }
+            lookup_key = tmp_key;
+        }
+        else {
+            Py_DECREF(data_dict);
+            return NULL;
+        }
+        if (i_idx < 0 || i_idx >= rows || j_idx < 0 || j_idx >= cols) {
+            Py_XDECREF(tmp_key);
+            Py_DECREF(data_dict);
+            return NULL;
+        }
+        PyObject *val = PyDict_GetItemWithError(data_dict, lookup_key);
+        Py_XDECREF(tmp_key);
+        Py_DECREF(data_dict);
+        if (val != NULL) {
+            return Py_NewRef(val);
+        }
+        if (PyErr_Occurred()) {
+            return NULL;
+        }
+        return Py_NewRef(mp_cached_matrix_zero);
+    }
+
+    if (oparg != NB_ADD && oparg != NB_INPLACE_ADD &&
+        oparg != NB_SUBTRACT && oparg != NB_INPLACE_SUBTRACT &&
+        oparg != NB_MULTIPLY && oparg != NB_INPLACE_MULTIPLY &&
+        oparg != NB_TRUE_DIVIDE && oparg != NB_INPLACE_TRUE_DIVIDE)
+    {
+        return NULL;
+    }
+
+    PyTypeObject *mpf_tp = NULL;
+    Py_ssize_t prec = 0;
+    int rnd = 0;
+    int lhs_is_mpf = mpmath_verify_mpf_type(Py_TYPE(lhs), &prec, &rnd);
+    int rhs_is_mpf = 0;
+
+    if (lhs_is_mpf) {
+        mpf_tp = Py_TYPE(lhs);
+        if (Py_TYPE(rhs) == mpf_tp) {
+            rhs_is_mpf = 1;
+        }
+        else if (!PyLong_CheckExact(rhs) && !PyFloat_CheckExact(rhs)) {
+            return NULL;
+        }
+    }
+    else if ((PyLong_CheckExact(lhs) || PyFloat_CheckExact(lhs)) &&
+             mpmath_verify_mpf_type(Py_TYPE(rhs), &prec, &rnd))
+    {
+        rhs_is_mpf = 1;
+        mpf_tp = Py_TYPE(rhs);
+    }
+    else if ((oparg == NB_MULTIPLY || oparg == NB_INPLACE_MULTIPLY) &&
+             Py_TYPE(lhs) == Py_TYPE(rhs))
+    {
+        return mpmath_c_matrix_mul(lhs, rhs);
+    }
+    else {
+        return NULL;
+    }
+
+    _PyMpmathRaw s, t;
+    PyObject *s_tmp = NULL;
+    PyObject *t_tmp = NULL;
+    PyObject *res_tup = NULL;
+
+    if (lhs_is_mpf) {
+        PyObject *s_slot = mpmath_get_mpf_slot(lhs);
+        if (s_slot == NULL || !mpmath_unpack_raw(s_slot, &s)) {
+            return NULL;
+        }
+        if (rhs_is_mpf) {
+            PyObject *t_slot = mpmath_get_mpf_slot(rhs);
+            if (t_slot == NULL || !mpmath_unpack_raw(t_slot, &t)) {
+                return NULL;
+            }
+        }
+        else if (PyLong_CheckExact(rhs)) {
+            if (oparg == NB_MULTIPLY || oparg == NB_INPLACE_MULTIPLY) {
+                res_tup = mpmath_c_mpf_mul_int(&s, rhs, prec, rnd);
+                goto wrap_result;
+            }
+            t_tmp = mpmath_c_from_man_exp(rhs, 0, 0, 'd');
+            if (t_tmp == NULL || !mpmath_unpack_raw(t_tmp, &t)) {
+                Py_XDECREF(t_tmp);
+                return NULL;
+            }
+        }
+        else {
+            t_tmp = mpmath_c_from_float(PyFloat_AS_DOUBLE(rhs), 53, 'd');
+            if (t_tmp == NULL || !mpmath_unpack_raw(t_tmp, &t)) {
+                Py_XDECREF(t_tmp);
+                return NULL;
+            }
+        }
+    }
+    else {
+        /* lhs is int or float, rhs is mpf */
+        PyObject *t_slot = mpmath_get_mpf_slot(rhs);
+        if (t_slot == NULL || !mpmath_unpack_raw(t_slot, &t)) {
+            return NULL;
+        }
+        if (PyLong_CheckExact(lhs)) {
+            if (oparg == NB_MULTIPLY || oparg == NB_INPLACE_MULTIPLY) {
+                res_tup = mpmath_c_mpf_mul_int(&t, lhs, prec, rnd);
+                goto wrap_result;
+            }
+            if (oparg == NB_TRUE_DIVIDE || oparg == NB_INPLACE_TRUE_DIVIDE) {
+                res_tup = mpmath_c_mpf_rdiv_int(lhs, &t, prec, rnd);
+                goto wrap_result;
+            }
+            s_tmp = mpmath_c_from_man_exp(lhs, 0, 0, 'd');
+            if (s_tmp == NULL || !mpmath_unpack_raw(s_tmp, &s)) {
+                Py_XDECREF(s_tmp);
+                return NULL;
+            }
+        }
+        else {
+            s_tmp = mpmath_c_from_float(PyFloat_AS_DOUBLE(lhs), 53, 'd');
+            if (s_tmp == NULL || !mpmath_unpack_raw(s_tmp, &s)) {
+                Py_XDECREF(s_tmp);
+                return NULL;
+            }
+        }
+    }
+
+    switch (oparg) {
+        case NB_ADD:
+        case NB_INPLACE_ADD:
+            res_tup = mpmath_c_mpf_add(&s, &t, prec, rnd, 0);
+            break;
+        case NB_SUBTRACT:
+        case NB_INPLACE_SUBTRACT:
+            res_tup = mpmath_c_mpf_add(&s, &t, prec, rnd, 1);
+            break;
+        case NB_MULTIPLY:
+        case NB_INPLACE_MULTIPLY:
+            res_tup = mpmath_c_mpf_mul(&s, &t, prec, rnd);
+            break;
+        case NB_TRUE_DIVIDE:
+        case NB_INPLACE_TRUE_DIVIDE:
+            res_tup = mpmath_c_mpf_div(&s, &t, prec, rnd);
+            break;
+        default:
+            break;
+    }
+
+wrap_result:
+    Py_XDECREF(s_tmp);
+    Py_XDECREF(t_tmp);
+    if (res_tup == NULL) {
+        return NULL;
+    }
+    if (lhs_is_mpf && can_reuse_lhs) {
+        mpmath_set_mpf_slot(lhs, res_tup);
+        *reused_side = 1;
+        return lhs;
+    }
+    if (rhs_is_mpf && can_reuse_rhs) {
+        mpmath_set_mpf_slot(rhs, res_tup);
+        *reused_side = 2;
+        return rhs;
+    }
+    return mpmath_alloc_mpf(mpf_tp, res_tup);
+}
+
+PyObject *
+_PyEval_TryFastMpmathBinOp(PyObject *lhs, PyObject *rhs, int oparg)
+{
+    int reused = 0;
+    return _PyEval_TryFastMpmathBinOpInPlace(lhs, rhs, oparg, 0, 0, &reused);
+}
+
+int
+_PyEval_TryFastMpmathMatrixSetItem(PyObject *container_o, PyObject *sub_o, PyObject *v_o)
+{
+    if (!_Py_mpmath_opt_enabled) {
+        return 0;
+    }
+    PyObject *data_dict = NULL;
+    Py_ssize_t rows = 0, cols = 0;
+    if (!mpmath_verify_matrix_obj(container_o, &data_dict, &rows, &cols)) {
+        return 0;
+    }
+    if (Py_TYPE(v_o) != mp_cached_matrix_mpf_tp) {
+        Py_DECREF(data_dict);
+        return 0;
+    }
+    Py_ssize_t i_idx = -1, j_idx = -1;
+    PyObject *lookup_key = NULL;
+    PyObject *tmp_key = NULL;
+    if (PyTuple_CheckExact(sub_o) && PyTuple_GET_SIZE(sub_o) == 2) {
+        PyObject *i_o = PyTuple_GET_ITEM(sub_o, 0);
+        PyObject *j_o = PyTuple_GET_ITEM(sub_o, 1);
+        if (!PyLong_CheckExact(i_o) || !_PyLong_IsCompact((PyLongObject *)i_o) ||
+            !PyLong_CheckExact(j_o) || !_PyLong_IsCompact((PyLongObject *)j_o))
+        {
+            Py_DECREF(data_dict);
+            return 0;
+        }
+        i_idx = _PyLong_CompactValue((PyLongObject *)i_o);
+        j_idx = _PyLong_CompactValue((PyLongObject *)j_o);
+        lookup_key = sub_o;
+    }
+    else if (PyLong_CheckExact(sub_o) && _PyLong_IsCompact((PyLongObject *)sub_o)) {
+        Py_ssize_t k_idx = _PyLong_CompactValue((PyLongObject *)sub_o);
+        if (rows == 1) {
+            i_idx = 0;
+            j_idx = k_idx;
+            tmp_key = PyTuple_Pack(2, mpmath_small_int(0), sub_o);
+        }
+        else if (cols == 1) {
+            i_idx = k_idx;
+            j_idx = 0;
+            tmp_key = PyTuple_Pack(2, sub_o, mpmath_small_int(0));
+        }
+        if (tmp_key == NULL) {
+            Py_DECREF(data_dict);
+            return 0;
+        }
+        lookup_key = tmp_key;
+    }
+    else {
+        Py_DECREF(data_dict);
+        return 0;
+    }
+    if (i_idx < 0 || i_idx >= rows || j_idx < 0 || j_idx >= cols) {
+        Py_XDECREF(tmp_key);
+        Py_DECREF(data_dict);
+        return 0;
+    }
+    PyObject *slot = mpmath_get_mpf_slot(v_o);
+    _PyMpmathRaw r;
+    if (slot == NULL || !mpmath_unpack_raw(slot, &r)) {
+        Py_XDECREF(tmp_key);
+        Py_DECREF(data_dict);
+        return 0;
+    }
+    int rc = 0;
+    if (!mpmath_raw_is_zero(&r)) {
+        rc = PyDict_SetItem(data_dict, lookup_key, v_o);
+    }
+    else {
+        rc = PyDict_DelItem(data_dict, lookup_key);
+        if (rc < 0 && PyErr_ExceptionMatches(PyExc_KeyError)) {
+            PyErr_Clear();
+            rc = 0;
+        }
+    }
+    Py_XDECREF(tmp_key);
+    Py_DECREF(data_dict);
+    if (rc < 0) {
+        PyErr_Clear();
+        return 0;
+    }
+    /* Clear _LU cache if non-None */
+    PyObject *lu = PyObject_GenericGetAttr(container_o, mp_str_LU);
+    if (lu != NULL) {
+        if (lu != Py_None) {
+            PyObject_GenericSetAttr(container_o, mp_str_LU, Py_None);
+        }
+        Py_DECREF(lu);
+    }
+    PyErr_Clear();
+    return 1;
+}
+
+PyObject *
+_PyEval_TryFastMpmathUnaryNeg(PyObject *self, int can_reuse)
+{
+    if (!_Py_mpmath_opt_enabled) {
+        return NULL;
+    }
+    Py_ssize_t prec = 0;
+    int rnd = 0;
+    if (!mpmath_verify_mpf_type(Py_TYPE(self), &prec, &rnd)) {
+        return NULL;
+    }
+    PyObject *slot = mpmath_get_mpf_slot(self);
+    _PyMpmathRaw s;
+    if (slot == NULL || !mpmath_unpack_raw(slot, &s)) {
+        return NULL;
+    }
+    PyObject *res_tup = mpmath_c_mpf_neg(&s, prec, rnd);
+    if (res_tup == NULL) {
+        return NULL;
+    }
+    if (can_reuse) {
+        mpmath_set_mpf_slot(self, res_tup);
+        return self;
+    }
+    return mpmath_alloc_mpf(Py_TYPE(self), res_tup);
+}
+
+PyObject *
+_PyEval_TryFastMpmathCompare(PyObject *lhs, PyObject *rhs, int op)
+{
+    if (!_Py_mpmath_opt_enabled) {
+        return NULL;
+    }
+    Py_ssize_t prec = 0;
+    int rnd = 0;
+    int lhs_is_mpf = mpmath_verify_mpf_type(Py_TYPE(lhs), &prec, &rnd);
+    int rhs_is_mpf = 0;
+
+    if (lhs_is_mpf) {
+        if (Py_TYPE(rhs) == Py_TYPE(lhs)) {
+            rhs_is_mpf = 1;
+        }
+        else if (!PyLong_CheckExact(rhs) && !PyFloat_CheckExact(rhs)) {
+            return NULL;
+        }
+    }
+    else if ((PyLong_CheckExact(lhs) || PyFloat_CheckExact(lhs)) &&
+             mpmath_verify_mpf_type(Py_TYPE(rhs), &prec, &rnd))
+    {
+        rhs_is_mpf = 1;
+    }
+    else {
+        return NULL;
+    }
+
+    _PyMpmathRaw s, t;
+    PyObject *s_tmp = NULL;
+    PyObject *t_tmp = NULL;
+
+    if (lhs_is_mpf) {
+        PyObject *s_slot = mpmath_get_mpf_slot(lhs);
+        if (s_slot == NULL || !mpmath_unpack_raw(s_slot, &s)) {
+            return NULL;
+        }
+        if (rhs_is_mpf) {
+            PyObject *t_slot = mpmath_get_mpf_slot(rhs);
+            if (t_slot == NULL || !mpmath_unpack_raw(t_slot, &t)) {
+                return NULL;
+            }
+        }
+        else if (PyLong_CheckExact(rhs)) {
+            t_tmp = mpmath_c_from_man_exp(rhs, 0, 0, 'd');
+            if (t_tmp == NULL || !mpmath_unpack_raw(t_tmp, &t)) {
+                Py_XDECREF(t_tmp);
+                return NULL;
+            }
+        }
+        else {
+            t_tmp = mpmath_c_from_float(PyFloat_AS_DOUBLE(rhs), 53, 'd');
+            if (t_tmp == NULL || !mpmath_unpack_raw(t_tmp, &t)) {
+                Py_XDECREF(t_tmp);
+                return NULL;
+            }
+        }
+    }
+    else {
+        PyObject *t_slot = mpmath_get_mpf_slot(rhs);
+        if (t_slot == NULL || !mpmath_unpack_raw(t_slot, &t)) {
+            return NULL;
+        }
+        if (PyLong_CheckExact(lhs)) {
+            s_tmp = mpmath_c_from_man_exp(lhs, 0, 0, 'd');
+            if (s_tmp == NULL || !mpmath_unpack_raw(s_tmp, &s)) {
+                Py_XDECREF(s_tmp);
+                return NULL;
+            }
+        }
+        else {
+            s_tmp = mpmath_c_from_float(PyFloat_AS_DOUBLE(lhs), 53, 'd');
+            if (s_tmp == NULL || !mpmath_unpack_raw(s_tmp, &s)) {
+                Py_XDECREF(s_tmp);
+                return NULL;
+            }
+        }
+    }
+
+    if (op == Py_EQ || op == Py_NE) {
+        int eq = 0;
+        if (!mpmath_raw_is_nan(&s) && !mpmath_raw_is_nan(&t)) {
+            eq = mpmath_raw_equal_exact(&s, &t);
+        }
+        Py_XDECREF(s_tmp);
+        Py_XDECREF(t_tmp);
+        return PyBool_FromLong((op == Py_EQ) ? eq : !eq);
+    }
+
+    if (mpmath_raw_is_nan(&s) || mpmath_raw_is_nan(&t)) {
+        Py_XDECREF(s_tmp);
+        Py_XDECREF(t_tmp);
+        Py_RETURN_FALSE;
+    }
+
+    int cmp_val = 0;
+    int ok = mpmath_c_mpf_cmp(&s, &t, &cmp_val);
+    Py_XDECREF(s_tmp);
+    Py_XDECREF(t_tmp);
+    if (!ok) {
+        return NULL;
+    }
+    switch (op) {
+        case Py_LT: return PyBool_FromLong(cmp_val < 0);
+        case Py_LE: return PyBool_FromLong(cmp_val <= 0);
+        case Py_GT: return PyBool_FromLong(cmp_val > 0);
+        case Py_GE: return PyBool_FromLong(cmp_val >= 0);
+        default:    return NULL;
+    }
+}
+
+

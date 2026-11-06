@@ -464,13 +464,43 @@ dummy_func(
         macro(UNARY_NEGATIVE) = _UNARY_NEGATIVE + POP_TOP;
 
         op(_UNARY_NEGATIVE, (value -- res, v)) {
-            PyObject *res_o = PyNumber_Negative(PyStackRef_AsPyObjectBorrow(value));
-            if (res_o == NULL) {
-                ERROR_NO_POP();
+            PyObject *val_o = PyStackRef_AsPyObjectBorrow(value);
+            if (_Py_mpmath_opt_enabled && !PyFloat_CheckExact(val_o) && !PyLong_CheckExact(val_o)) {
+                int can_reuse = PyStackRef_RefcountOnObject(value) && _PyObject_IsUniquelyReferenced(val_o);
+                PyObject *mp_res = _PyEval_TryFastMpmathUnaryNeg(val_o, can_reuse);
+                if (mp_res != NULL) {
+                    if (mp_res == val_o) {
+                        res = value;
+                        v = PyStackRef_FromPyObjectBorrow(val_o);
+                    }
+                    else {
+                        res = PyStackRef_FromPyObjectSteal(mp_res);
+                        v = value;
+                    }
+                    DEAD(value);
+                }
+                else {
+                    if (PyErr_Occurred()) {
+                        ERROR_NO_POP();
+                    }
+                    PyObject *res_o = PyNumber_Negative(val_o);
+                    if (res_o == NULL) {
+                        ERROR_NO_POP();
+                    }
+                    res = PyStackRef_FromPyObjectSteal(res_o);
+                    v = value;
+                    DEAD(value);
+                }
             }
-            res = PyStackRef_FromPyObjectSteal(res_o);
-            v = value;
-            DEAD(value);
+            else {
+                PyObject *res_o = PyNumber_Negative(val_o);
+                if (res_o == NULL) {
+                    ERROR_NO_POP();
+                }
+                res = PyStackRef_FromPyObjectSteal(res_o);
+                v = value;
+                DEAD(value);
+            }
         }
 
         // Inplace negation: negate a uniquely-referenced float in place.
@@ -3843,6 +3873,13 @@ dummy_func(
                     ERROR_IF(true);
                 }
             }
+            if (res_o == NULL && _Py_mpmath_opt_enabled) {
+                res_o = _PyEval_TryFastMpmathCompare(left_o, right_o, oparg >> 5);
+                if (res_o == NULL && _PyErr_Occurred(tstate)) {
+                    DECREF_INPUTS();
+                    ERROR_IF(true);
+                }
+            }
             if (res_o == NULL) {
                 res_o = PyObject_RichCompare(left_o, right_o, oparg >> 5);
             }
@@ -5223,6 +5260,29 @@ dummy_func(
                     }
                 }
             }
+            if (!dm_done && _Py_mpmath_opt_enabled && !tstate->c_tracefunc && !tstate->c_profilefunc &&
+                PyStackRef_IsNull(self_or_null) && total_args >= 1 && total_args <= 6)
+            {
+                PyObject *raw_args[6];
+                for (int i = 0; i < total_args; i++) {
+                    raw_args[i] = PyStackRef_AsPyObjectBorrow(args[i]);
+                }
+                int mp_handled = 0;
+                PyObject *mp_res = _PyEval_TryFastMpmathCall(
+                    callable_o, raw_args, total_args, &mp_handled);
+                if (mp_handled) {
+                    dm_done = 1;
+                    _PyStackRef *arguments = args;
+                    for (int i = 0; i < total_args; i++) {
+                        PyStackRef_CLOSE(arguments[i]);
+                    }
+                    PyStackRef_CLOSE(arguments[-2]);
+                    if (mp_res != NULL) {
+                        arguments[-2] = PyStackRef_FromPyObjectSteal(mp_res);
+                        temp = frame;
+                    }
+                }
+            }
             #endif
             if (!dm_done) {
                 int code_flags = ((PyCodeObject*)PyFunction_GET_CODE(callable_o))->co_flags;
@@ -5365,6 +5425,29 @@ dummy_func(
                     res_o = _PyEval_TryFastTypePosCall(
                         (PyTypeObject *)callable_o, raw_args, total_args);
                     if (res_o != NULL || _PyErr_Occurred(tstate)) {
+                        for (int i = 0; i < total_args; i++) {
+                            PyStackRef_CLOSE(arguments[i]);
+                        }
+                        PyStackRef_CLOSE(c_ref);
+                        fast_done = 1;
+                    }
+                }
+            }
+            if (!fast_done && _Py_mpmath_opt_enabled && PyStackRef_IsNull(self_or_null) &&
+                !tstate->c_tracefunc && !tstate->c_profilefunc &&
+                total_args >= 1 && total_args <= 6)
+            {
+                PyObject *callable_o = PyStackRef_AsPyObjectBorrow(callable);
+                if (PyFunction_Check(callable_o)) {
+                    PyObject *raw_args[6];
+                    for (int i = 0; i < total_args; i++) {
+                        raw_args[i] = PyStackRef_AsPyObjectBorrow(arguments[i]);
+                    }
+                    int mp_handled = 0;
+                    res_o = _PyEval_TryFastMpmathCall(
+                        callable_o, raw_args, total_args, &mp_handled);
+                    if (mp_handled) {
+                        _PyStackRef c_ref = callable;
                         for (int i = 0; i < total_args; i++) {
                             PyStackRef_CLOSE(arguments[i]);
                         }

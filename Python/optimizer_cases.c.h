@@ -282,12 +282,40 @@
                 _PyStackRef res_stackref;
                 _PyStackRef v_stackref;
                 /* Start of uop copied from bytecodes for constant evaluation */
-                PyObject *res_o = PyNumber_Negative(PyStackRef_AsPyObjectBorrow(value));
-                if (res_o == NULL) {
-                    JUMP_TO_LABEL(error);
+                PyObject *val_o = PyStackRef_AsPyObjectBorrow(value);
+                if (_Py_mpmath_opt_enabled && !PyFloat_CheckExact(val_o) && !PyLong_CheckExact(val_o)) {
+                    int can_reuse = PyStackRef_RefcountOnObject(value) && _PyObject_IsUniquelyReferenced(val_o);
+                    PyObject *mp_res = _PyEval_TryFastMpmathUnaryNeg(val_o, can_reuse);
+                    if (mp_res != NULL) {
+                        if (mp_res == val_o) {
+                            res_stackref = value;
+                            v_stackref = PyStackRef_FromPyObjectBorrow(val_o);
+                        }
+                        else {
+                            res_stackref = PyStackRef_FromPyObjectSteal(mp_res);
+                            v_stackref = value;
+                        }
+                    }
+                    else {
+                        if (PyErr_Occurred()) {
+                            JUMP_TO_LABEL(error);
+                        }
+                        PyObject *res_o = PyNumber_Negative(val_o);
+                        if (res_o == NULL) {
+                            JUMP_TO_LABEL(error);
+                        }
+                        res_stackref = PyStackRef_FromPyObjectSteal(res_o);
+                        v_stackref = value;
+                    }
                 }
-                res_stackref = PyStackRef_FromPyObjectSteal(res_o);
-                v_stackref = value;
+                else {
+                    PyObject *res_o = PyNumber_Negative(val_o);
+                    if (res_o == NULL) {
+                        JUMP_TO_LABEL(error);
+                    }
+                    res_stackref = PyStackRef_FromPyObjectSteal(res_o);
+                    v_stackref = value;
+                }
                 /* End of uop copied from bytecodes for constant evaluation */
                 (void)v_stackref;
                 res = sym_new_const_steal(ctx, PyStackRef_AsPyObjectSteal(res_stackref));
@@ -3563,6 +3591,12 @@
                 PyObject *res_o = NULL;
                 if (_Py_datamodel_opt_enabled && Py_TYPE(left_o) == Py_TYPE(right_o)) {
                     res_o = _PyEval_TryFastDataModelRichCompare(left_o, right_o, oparg >> 5);
+                    if (res_o == NULL && _PyErr_Occurred(tstate)) {
+                        goto error;
+                    }
+                }
+                if (res_o == NULL && _Py_mpmath_opt_enabled) {
+                    res_o = _PyEval_TryFastMpmathCompare(left_o, right_o, oparg >> 5);
                     if (res_o == NULL && _PyErr_Occurred(tstate)) {
                         goto error;
                     }

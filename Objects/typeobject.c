@@ -11305,6 +11305,12 @@ slot_tp_richcompare(PyObject *self, PyObject *other, int op)
             return fast_res;
         }
     }
+    if (_Py_mpmath_opt_enabled) {
+        PyObject *mp_res = _PyEval_TryFastMpmathCompare(self, other, op);
+        if (mp_res != NULL || PyErr_Occurred()) {
+            return mp_res;
+        }
+    }
     PyObject *res = _PyObject_MaybeCallSpecialOneArg(self, name_op[op], other);
     if (res == NULL) {
         if (PyErr_Occurred()) {
