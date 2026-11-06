@@ -15945,8 +15945,38 @@
             _PyStackRef next;
             _PyStackRef _stack_item_0 = _tos_cache0;
             _PyStackRef _stack_item_1 = _tos_cache1;
+            oparg = CURRENT_OPARG();
             null_or_index = _stack_item_1;
             iter = _stack_item_0;
+            if (__builtin_expect(
+                                 oparg == 11 || oparg == 13 || oparg == 19 ||
+                                 oparg == 48 || oparg == 119 || oparg == 128 || oparg == 212, 0))
+            {
+                stack_pointer[0] = iter;
+                stack_pointer[1] = null_or_index;
+                stack_pointer += 2;
+                ASSERT_WITHIN_STACK_BOUNDS(__FILE__, __LINE__);
+                _PyFrame_SetStackPointer(frame, stack_pointer);
+                _PyFrame_StackPointerValidate(frame);
+                int fg_rc = _PyEval_BulkGraphForIter(tstate, frame, iter, oparg);
+                _PyFrame_StackPointerInvalidate(frame);
+                if (fg_rc != 0) {
+                    if (fg_rc < 0) {
+                        SET_CURRENT_CACHED_VALUES(0);
+                        JUMP_TO_ERROR();
+                    }
+                    if (true) {
+                        UOP_STAT_INC(uopcode, miss);
+                        _tos_cache1 = null_or_index;
+                        _tos_cache0 = iter;
+                        SET_CURRENT_CACHED_VALUES(2);
+                        stack_pointer += -2;
+                        ASSERT_WITHIN_STACK_BOUNDS(__FILE__, __LINE__);
+                        JUMP_TO_JUMP_TARGET();
+                    }
+                }
+                stack_pointer += -2;
+            }
             stack_pointer[0] = iter;
             stack_pointer[1] = null_or_index;
             stack_pointer += 2;

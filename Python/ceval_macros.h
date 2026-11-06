@@ -1511,7 +1511,7 @@ _PyEval_InlineMathGuard(PyObject *left_o, PyObject *right_o, int oparg)
     else if (rhs_tp == &PyFloat_Type) {
         rhs_mode = 1;
     }
-    else if (rhs_tp == &PyLong_Type && _PyLong_IsCompact((PyLongObject *)right_o)) {
+    else if (rhs_tp == &PyLong_Type) {
         rhs_mode = 1;
     }
     else {
@@ -1523,6 +1523,41 @@ _PyEval_InlineMathGuard(PyObject *left_o, PyObject *right_o, int oparg)
     }
     const _PyBinOpInlinePlan *plan = &ht->_spec_cache.inline_plans[slot];
     if (__builtin_expect(!plan->enabled, 0)) {
+        return 0;
+    }
+    if (plan->std_kind >= _Py_PLAN_STD_RATIONAL_ADD) {
+        if (plan->closure_func != NULL) {
+            if (__builtin_expect(PyCell_GET(plan->closure_cell) != plan->closure_func ||
+                                 ((PyFunctionObject *)plan->closure_func)->func_version !=
+                                     plan->closure_func_version, 0))
+            {
+                return 0;
+            }
+        }
+        PyObject *ln = *(PyObject **)((char *)left_o + plan->init_offsets[0]);
+        PyObject *ld = *(PyObject **)((char *)left_o + plan->init_offsets[1]);
+        if (__builtin_expect(ln == NULL || ld == NULL ||
+                             !PyLong_CheckExact(ln) || !PyLong_CheckExact(ld), 0))
+        {
+            return 0;
+        }
+        if (rhs_mode == 0) {
+            PyObject *rn = *(PyObject **)((char *)right_o + plan->init_offsets[0]);
+            PyObject *rd = *(PyObject **)((char *)right_o + plan->init_offsets[1]);
+            if (__builtin_expect(rn == NULL || rd == NULL ||
+                                 !PyLong_CheckExact(rn) || !PyLong_CheckExact(rd), 0))
+            {
+                return 0;
+            }
+        }
+        else if (__builtin_expect(rhs_tp != &PyLong_Type, 0)) {
+            return 0;
+        }
+        return 1;
+    }
+    if (rhs_mode == 1 && rhs_tp == &PyLong_Type &&
+        !_PyLong_IsCompact((PyLongObject *)right_o))
+    {
         return 0;
     }
     int n_slots = plan->n_slots;
@@ -1541,6 +1576,419 @@ _PyEval_InlineMathGuard(PyObject *left_o, PyObject *right_o, int oparg)
     return 1;
 }
 
+static inline Py_ALWAYS_INLINE uint64_t
+_Py_fast_gcd_u64(uint64_t u, uint64_t v)
+{
+    if (u == 0) {
+        return v;
+    }
+    if (v == 0) {
+        return u;
+    }
+    if (u >= v) {
+        u %= v;
+        if (u == 0) {
+            return v;
+        }
+    }
+    else {
+        v %= u;
+        if (v == 0) {
+            return u;
+        }
+    }
+    int shift = __builtin_ctzll(u | v);
+    u >>= __builtin_ctzll(u);
+    do {
+        v >>= __builtin_ctzll(v);
+        if (u > v) {
+            uint64_t t = v;
+            v = u;
+            u = t;
+        }
+        v -= u;
+    } while (v != 0);
+    return u << shift;
+}
+
+#if PYLONG_BITS_IN_DIGIT == 30 && defined(__SIZEOF_INT128__)
+static inline Py_ALWAYS_INLINE int
+_PyEval_StoreInt128Slot(PyObject **addr, __int128 x)
+{
+    PyObject *old_i = *addr;
+    if (_PY_IS_SMALL_INT(x)) {
+        *addr = (PyObject *)&_PyLong_SMALL_INTS[_PY_NSMALLNEGINTS + (stwodigits)x];
+        if (old_i != NULL && !_Py_IsImmortal(old_i)) {
+            if (PyLong_CheckExact(old_i)) {
+                _Py_DECREF_SPECIALIZED(old_i, _PyLong_ExactDealloc);
+            }
+            else {
+                Py_DECREF(old_i);
+            }
+        }
+        return 0;
+    }
+    const __int128 max_2digit = ((__int128)1 << (2 * PyLong_SHIFT)) - 1;
+    if (__builtin_expect(x >= -max_2digit && x <= max_2digit, 1)) {
+        stwodigits sx = (stwodigits)x;
+        twodigits abs_x = sx < 0 ? 0U - (twodigits)sx : (twodigits)sx;
+        int sign = sx < 0 ? -1 : 1;
+        Py_ssize_t ndigits = (abs_x >> PyLong_SHIFT) == 0 ? 1 : 2;
+        if (old_i != NULL && PyLong_CheckExact(old_i) &&
+            _PyObject_IsUniquelyReferenced(old_i) &&
+            ((PyLongObject *)old_i)->long_value.lv_tag < (3 << _PyLong_NON_SIZE_BITS))
+        {
+            PyLongObject *lo = (PyLongObject *)old_i;
+            _PyLong_SetSignAndDigitCount(lo, sign, ndigits);
+            lo->long_value.ob_digit[0] = (digit)(abs_x & PyLong_MASK);
+            if (ndigits == 2) {
+                lo->long_value.ob_digit[1] = (digit)(abs_x >> PyLong_SHIFT);
+            }
+            return 0;
+        }
+        PyLongObject *v = _Py_FREELIST_POP(PyLongObject, ints);
+        if (__builtin_expect(v != NULL, 1)) {
+            _PyLong_SetSignAndDigitCount(v, sign, ndigits);
+            v->long_value.ob_digit[0] = (digit)(abs_x & PyLong_MASK);
+            if (ndigits == 2) {
+                v->long_value.ob_digit[1] = (digit)(abs_x >> PyLong_SHIFT);
+            }
+            *addr = (PyObject *)v;
+        }
+        else {
+            PyObject *ni = PyLong_FromSsize_t((Py_ssize_t)sx);
+            if (__builtin_expect(ni == NULL, 0)) {
+                return -1;
+            }
+            *addr = ni;
+        }
+        if (old_i != NULL && !_Py_IsImmortal(old_i)) {
+            if (PyLong_CheckExact(old_i)) {
+                _Py_DECREF_SPECIALIZED(old_i, _PyLong_ExactDealloc);
+            }
+            else {
+                Py_DECREF(old_i);
+            }
+        }
+        return 0;
+    }
+    unsigned __int128 abs_x = x < 0 ? (unsigned __int128)0 - (unsigned __int128)x
+                                    : (unsigned __int128)x;
+    int sign = x < 0 ? -1 : 1;
+    Py_ssize_t ndigits = (abs_x >> (3 * PyLong_SHIFT)) == 0 ? 3 : 4;
+    if (old_i != NULL && PyLong_CheckExact(old_i) &&
+        _PyObject_IsUniquelyReferenced(old_i) &&
+        _PyLong_DigitCount((PyLongObject *)old_i) == ndigits)
+    {
+        PyLongObject *lo = (PyLongObject *)old_i;
+        _PyLong_SetSignAndDigitCount(lo, sign, ndigits);
+        lo->long_value.ob_digit[0] = (digit)(abs_x & PyLong_MASK);
+        lo->long_value.ob_digit[1] = (digit)((abs_x >> PyLong_SHIFT) & PyLong_MASK);
+        lo->long_value.ob_digit[2] = (digit)((abs_x >> (2 * PyLong_SHIFT)) & PyLong_MASK);
+        if (ndigits == 4) {
+            lo->long_value.ob_digit[3] = (digit)(abs_x >> (3 * PyLong_SHIFT));
+        }
+        return 0;
+    }
+    _Py_COMP_DIAG_PUSH
+    _Py_COMP_DIAG_IGNORE_DEPR_DECLS
+    PyLongObject *v = _PyLong_New(ndigits);
+    _Py_COMP_DIAG_POP
+    if (__builtin_expect(v == NULL, 0)) {
+        return -1;
+    }
+    _PyLong_SetSignAndDigitCount(v, sign, ndigits);
+    v->long_value.ob_digit[0] = (digit)(abs_x & PyLong_MASK);
+    v->long_value.ob_digit[1] = (digit)((abs_x >> PyLong_SHIFT) & PyLong_MASK);
+    v->long_value.ob_digit[2] = (digit)((abs_x >> (2 * PyLong_SHIFT)) & PyLong_MASK);
+    if (ndigits == 4) {
+        v->long_value.ob_digit[3] = (digit)(abs_x >> (3 * PyLong_SHIFT));
+    }
+    *addr = (PyObject *)v;
+    if (old_i != NULL && !_Py_IsImmortal(old_i)) {
+        if (PyLong_CheckExact(old_i)) {
+            _Py_DECREF_SPECIALIZED(old_i, _PyLong_ExactDealloc);
+        }
+        else {
+            Py_DECREF(old_i);
+        }
+    }
+    return 0;
+}
+#endif
+
+static inline Py_ALWAYS_INLINE _PyStackRef
+_PyEval_FallbackBinaryOp(PyObject *left_o, PyObject *right_o, int oparg)
+{
+    PyObject *res = _PyEval_BinaryOps[oparg](left_o, right_o);
+    return (res == NULL) ? PyStackRef_NULL : PyStackRef_FromPyObjectSteal(res);
+}
+
+static inline Py_ALWAYS_INLINE _PyStackRef
+_PyEval_FastRationalOp(_PyStackRef *pleft, _PyStackRef *pright,
+                       PyObject *left_o, PyObject *right_o,
+                       int oparg, uint8_t rhs_mode,
+                       const _PyBinOpInlinePlan *plan)
+{
+    if (__builtin_expect(!_Py_sym_opt_enabled, 0)) {
+        return _PyEval_FallbackBinaryOp(left_o, right_o, oparg);
+    }
+#if PYLONG_BITS_IN_DIGIT == 30 && defined(__SIZEOF_INT128__)
+    PyTypeObject *lhs_tp = Py_TYPE(left_o);
+    uint16_t off0 = plan->init_offsets[0];
+    uint16_t off1 = plan->init_offsets[1];
+    PyLongObject *ln = (PyLongObject *)*(PyObject **)((char *)left_o + off0);
+    PyLongObject *ld = (PyLongObject *)*(PyObject **)((char *)left_o + off1);
+    PyLongObject *rn;
+    PyLongObject *rd;
+    if (rhs_mode == 0) {
+        rn = (PyLongObject *)*(PyObject **)((char *)right_o + off0);
+        rd = (PyLongObject *)*(PyObject **)((char *)right_o + off1);
+    }
+    else {
+        rn = (PyLongObject *)right_o;
+        rd = (PyLongObject *)&_PyLong_SMALL_INTS[_PY_NSMALLNEGINTS + 1];
+    }
+
+    if (__builtin_expect(
+            (ln->long_value.lv_tag | ld->long_value.lv_tag |
+             rn->long_value.lv_tag | rd->long_value.lv_tag) <
+            (3 << _PyLong_NON_SIZE_BITS), 1))
+    {
+        stwodigits na = _PyLong_AsSTwoDigits_Fast(ln);
+        stwodigits da = _PyLong_AsSTwoDigits_Fast(ld);
+        stwodigits nb = _PyLong_AsSTwoDigits_Fast(rn);
+        stwodigits db = (rhs_mode == 0) ? _PyLong_AsSTwoDigits_Fast(rd) : 1;
+        if (__builtin_expect(da <= 0 || db <= 0, 0)) {
+            return _PyEval_FallbackBinaryOp(left_o, right_o, oparg);
+        }
+        __int128 res_num = 0;
+        __int128 res_den = 1;
+        uint8_t kind = plan->std_kind;
+
+        if (kind == _Py_PLAN_STD_RATIONAL_ADD || kind == _Py_PLAN_STD_RATIONAL_SUB) {
+            if (db == 1) {
+                res_num = (kind == _Py_PLAN_STD_RATIONAL_ADD)
+                          ? ((__int128)na + (__int128)nb * (__int128)da)
+                          : ((__int128)na - (__int128)nb * (__int128)da);
+                res_den = (res_num == 0) ? 1 : (__int128)da;
+            }
+            else if (da == 1) {
+                res_num = (kind == _Py_PLAN_STD_RATIONAL_ADD)
+                          ? ((__int128)na * (__int128)db + (__int128)nb)
+                          : ((__int128)na * (__int128)db - (__int128)nb);
+                res_den = (res_num == 0) ? 1 : (__int128)db;
+            }
+            else if (da == db) {
+                res_num = (kind == _Py_PLAN_STD_RATIONAL_ADD)
+                          ? ((__int128)na + (__int128)nb)
+                          : ((__int128)na - (__int128)nb);
+                if (res_num == 0) {
+                    res_den = 1;
+                }
+                else {
+                    uint64_t un = (uint64_t)(res_num < 0 ? -res_num : res_num);
+                    uint64_t g = _Py_fast_gcd_u64(un, (uint64_t)da);
+                    if (g > 1) {
+                        res_num /= (__int128)g;
+                        res_den = (__int128)((uint64_t)da / g);
+                    }
+                    else {
+                        res_den = (__int128)da;
+                    }
+                }
+            }
+            else {
+                uint64_t g1 = _Py_fast_gcd_u64((uint64_t)da, (uint64_t)db);
+                if (g1 == 1) {
+                    res_num = (kind == _Py_PLAN_STD_RATIONAL_ADD)
+                              ? ((__int128)na * (__int128)db + (__int128)nb * (__int128)da)
+                              : ((__int128)na * (__int128)db - (__int128)nb * (__int128)da);
+                    res_den = (res_num == 0) ? 1 : ((__int128)da * (__int128)db);
+                }
+                else {
+                    uint64_t s = (uint64_t)da / g1;
+                    uint64_t t_den = (uint64_t)db / g1;
+                    __int128 t = (kind == _Py_PLAN_STD_RATIONAL_ADD)
+                                 ? ((__int128)na * (__int128)t_den + (__int128)nb * (__int128)s)
+                                 : ((__int128)na * (__int128)t_den - (__int128)nb * (__int128)s);
+                    if (t == 0) {
+                        res_num = 0;
+                        res_den = 1;
+                    }
+                    else {
+                        unsigned __int128 ut = t < 0 ? (unsigned __int128)(-t) : (unsigned __int128)t;
+                        uint64_t rem = (uint64_t)(ut % (unsigned __int128)g1);
+                        uint64_t g2 = _Py_fast_gcd_u64(rem, g1);
+                        if (g2 == 1) {
+                            res_num = t;
+                            res_den = (__int128)s * (__int128)db;
+                        }
+                        else {
+                            res_num = t / (__int128)g2;
+                            res_den = (__int128)s * (__int128)((uint64_t)db / g2);
+                        }
+                    }
+                }
+            }
+        }
+        else if (kind == _Py_PLAN_STD_RATIONAL_MUL) {
+            if (na == 0 || nb == 0) {
+                res_num = 0;
+                res_den = 1;
+            }
+            else {
+                uint64_t una = (uint64_t)(na < 0 ? -na : na);
+                uint64_t unb = (uint64_t)(nb < 0 ? -nb : nb);
+                uint64_t g1 = (db > 1) ? _Py_fast_gcd_u64(una, (uint64_t)db) : 1;
+                uint64_t g2 = (da > 1) ? _Py_fast_gcd_u64(unb, (uint64_t)da) : 1;
+                int sign = ((na < 0) ^ (nb < 0)) ? -1 : 1;
+                __int128 abs_num = (__int128)(una / g1) * (__int128)(unb / g2);
+                res_num = (sign < 0) ? -abs_num : abs_num;
+                res_den = (__int128)((uint64_t)da / g2) * (__int128)((uint64_t)db / g1);
+            }
+        }
+        else {
+            if (__builtin_expect(nb == 0, 0)) {
+                return _PyEval_FallbackBinaryOp(left_o, right_o, oparg);
+            }
+            if (na == 0) {
+                res_num = 0;
+                res_den = 1;
+            }
+            else {
+                uint64_t una = (uint64_t)(na < 0 ? -na : na);
+                uint64_t unb = (uint64_t)(nb < 0 ? -nb : nb);
+                uint64_t g1 = (unb > 1) ? _Py_fast_gcd_u64(una, unb) : 1;
+                uint64_t g2 = (da > 1 && db > 1) ? _Py_fast_gcd_u64((uint64_t)db, (uint64_t)da) : 1;
+                int sign = ((na < 0) ^ (nb < 0)) ? -1 : 1;
+                __int128 abs_num = (__int128)(una / g1) * (__int128)((uint64_t)db / g2);
+                res_num = (sign < 0) ? -abs_num : abs_num;
+                res_den = (__int128)((uint64_t)da / g2) * (__int128)(unb / g1);
+            }
+        }
+
+        PyObject *res_o = NULL;
+        _PyStackRef res_ref = PyStackRef_NULL;
+        if (PyStackRef_RefcountOnObject(*pleft) &&
+            _PyObject_IsUniquelyReferenced(left_o) &&
+            (lhs_tp->tp_weaklistoffset == 0 ||
+             *((PyObject **)((char *)left_o + lhs_tp->tp_weaklistoffset)) == NULL))
+        {
+            res_o = left_o;
+            res_ref = *pleft;
+            *pleft = PyStackRef_FromPyObjectBorrow(left_o);
+        }
+        else if (rhs_mode == 0 &&
+                 PyStackRef_RefcountOnObject(*pright) &&
+                 _PyObject_IsUniquelyReferenced(right_o) &&
+                 (lhs_tp->tp_weaklistoffset == 0 ||
+                  *((PyObject **)((char *)right_o + lhs_tp->tp_weaklistoffset)) == NULL))
+        {
+            res_o = right_o;
+            res_ref = *pright;
+            *pright = PyStackRef_FromPyObjectBorrow(right_o);
+        }
+#ifndef Py_GIL_DISABLED
+        else if (_Py_binop_free_inst[0] != NULL && Py_TYPE(_Py_binop_free_inst[0]) == lhs_tp) {
+            res_o = _Py_binop_free_inst[0];
+            _Py_binop_free_inst[0] = NULL;
+            res_ref = PyStackRef_FromPyObjectSteal(res_o);
+        }
+        else if (_Py_binop_free_inst[1] != NULL && Py_TYPE(_Py_binop_free_inst[1]) == lhs_tp) {
+            res_o = _Py_binop_free_inst[1];
+            _Py_binop_free_inst[1] = NULL;
+            res_ref = PyStackRef_FromPyObjectSteal(res_o);
+        }
+#endif
+        else {
+            res_o = (lhs_tp->tp_dictoffset == 0 && (lhs_tp->tp_flags & Py_TPFLAGS_IMMUTABLETYPE))
+                    ? _PyType_AllocNoTrack(lhs_tp, 0)
+                    : PyType_GenericAlloc(lhs_tp, 0);
+            if (__builtin_expect(res_o == NULL, 0)) {
+                return PyStackRef_NULL;
+            }
+            res_ref = PyStackRef_FromPyObjectSteal(res_o);
+        }
+
+        if (__builtin_expect(
+                _PyEval_StoreInt128Slot((PyObject **)((char *)res_o + off0), res_num) < 0 ||
+                _PyEval_StoreInt128Slot((PyObject **)((char *)res_o + off1), res_den) < 0, 0))
+        {
+            PyStackRef_CLOSE(res_ref);
+            return PyStackRef_NULL;
+        }
+        return res_ref;
+    }
+#endif
+    PyObject *big_num = NULL;
+    PyObject *big_den = NULL;
+    int big_rc = _PyEval_FastRationalOpBig(left_o, right_o, rhs_mode, plan->std_kind,
+                                           &big_num, &big_den);
+    if (big_rc < 0) {
+        return PyStackRef_NULL;
+    }
+    if (big_rc > 0) {
+        PyTypeObject *lhs_tp_b = Py_TYPE(left_o);
+        uint16_t off0_b = plan->init_offsets[0];
+        uint16_t off1_b = plan->init_offsets[1];
+        PyObject *res_o = NULL;
+        _PyStackRef res_ref = PyStackRef_NULL;
+        if (PyStackRef_RefcountOnObject(*pleft) &&
+            _PyObject_IsUniquelyReferenced(left_o) &&
+            (lhs_tp_b->tp_weaklistoffset == 0 ||
+             *((PyObject **)((char *)left_o + lhs_tp_b->tp_weaklistoffset)) == NULL))
+        {
+            res_o = left_o;
+            res_ref = *pleft;
+            *pleft = PyStackRef_FromPyObjectBorrow(left_o);
+        }
+        else if (rhs_mode == 0 &&
+                 PyStackRef_RefcountOnObject(*pright) &&
+                 _PyObject_IsUniquelyReferenced(right_o) &&
+                 (lhs_tp_b->tp_weaklistoffset == 0 ||
+                  *((PyObject **)((char *)right_o + lhs_tp_b->tp_weaklistoffset)) == NULL))
+        {
+            res_o = right_o;
+            res_ref = *pright;
+            *pright = PyStackRef_FromPyObjectBorrow(right_o);
+        }
+#ifndef Py_GIL_DISABLED
+        else if (_Py_binop_free_inst[0] != NULL && Py_TYPE(_Py_binop_free_inst[0]) == lhs_tp_b) {
+            res_o = _Py_binop_free_inst[0];
+            _Py_binop_free_inst[0] = NULL;
+            res_ref = PyStackRef_FromPyObjectSteal(res_o);
+        }
+        else if (_Py_binop_free_inst[1] != NULL && Py_TYPE(_Py_binop_free_inst[1]) == lhs_tp_b) {
+            res_o = _Py_binop_free_inst[1];
+            _Py_binop_free_inst[1] = NULL;
+            res_ref = PyStackRef_FromPyObjectSteal(res_o);
+        }
+#endif
+        else {
+            res_o = (lhs_tp_b->tp_dictoffset == 0 && (lhs_tp_b->tp_flags & Py_TPFLAGS_IMMUTABLETYPE))
+                    ? _PyType_AllocNoTrack(lhs_tp_b, 0)
+                    : PyType_GenericAlloc(lhs_tp_b, 0);
+            if (__builtin_expect(res_o == NULL, 0)) {
+                Py_DECREF(big_num);
+                Py_DECREF(big_den);
+                return PyStackRef_NULL;
+            }
+            res_ref = PyStackRef_FromPyObjectSteal(res_o);
+        }
+        PyObject **p_num = (PyObject **)((char *)res_o + off0_b);
+        PyObject **p_den = (PyObject **)((char *)res_o + off1_b);
+        PyObject *old_num = *p_num;
+        PyObject *old_den = *p_den;
+        *p_num = big_num;
+        *p_den = big_den;
+        Py_XDECREF(old_num);
+        Py_XDECREF(old_den);
+        return res_ref;
+    }
+    return _PyEval_FallbackBinaryOp(left_o, right_o, oparg);
+}
+
 static inline Py_ALWAYS_INLINE _PyStackRef
 _PyEval_InlineMathExec(_PyStackRef *pleft, _PyStackRef *pright,
                        PyObject *left_o, PyObject *right_o, int oparg)
@@ -1550,6 +1998,9 @@ _PyEval_InlineMathExec(_PyStackRef *pleft, _PyStackRef *pright,
     uint8_t rhs_mode = (Py_TYPE(right_o) == lhs_tp) ? 0 : 1;
     int slot = _Py_BinOpPlanSlotIndex(oparg, rhs_mode);
     const _PyBinOpInlinePlan *plan = &ht->_spec_cache.inline_plans[slot];
+    if (plan->std_kind >= _Py_PLAN_STD_RATIONAL_ADD) {
+        return _PyEval_FastRationalOp(pleft, pright, left_o, right_o, oparg, rhs_mode, plan);
+    }
     int n_slots = plan->n_slots;
     double stk[8];
 

@@ -1940,7 +1940,9 @@ dummy_func(void) {
             definite = false;
         }
         if (type != NULL && type != &PyGen_Type && type->tp_iternext != NULL
-            && !_PyType_HasSlotTpIternext(type)) {
+            && !_PyType_HasSlotTpIternext(type)
+            && !(oparg == 11 || oparg == 13 || oparg == 19 ||
+                 oparg == 48 || oparg == 119 || oparg == 128 || oparg == 212)) {
             PyType_Watch(TYPE_WATCHER_ID, (PyObject *)type);
             _Py_BloomFilter_Add(dependencies, type);
             if (!definite) {

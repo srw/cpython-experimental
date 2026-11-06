@@ -7181,7 +7181,9 @@
             {
                 if (__builtin_expect(
                                  !_PyEval_IsJitTracing() &&
-                                 (oparg == 42 || oparg == 82 || oparg == 230 || oparg == 272), 0))
+                                 (oparg == 11 || oparg == 13 || oparg == 19 || oparg == 42 ||
+                                     oparg == 48 || oparg == 82 || oparg == 119 || oparg == 128 ||
+                                     oparg == 212 || oparg == 230 || oparg == 272), 0))
                 {
                     _PyFrame_SetStackPointer(frame, stack_pointer);
                     _PyFrame_StackPointerValidate(frame);

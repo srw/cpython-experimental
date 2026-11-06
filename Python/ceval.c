@@ -5259,6 +5259,7 @@ _PyEval_BulkMathRangeLoop(PyThreadState *tstate, _PyRangeIterObject *r_iter,
 }
 
 int _Py_graph_opt_enabled = 1;
+int _Py_sym_opt_enabled = 1;
 
 static inline int
 graph_get_double_val(PyObject *o, double *out)
@@ -6556,10 +6557,1788 @@ error:
     return -1;
 }
 
+static int
+sym_check_rational_type(PyTypeObject *rat_tp)
+{
+    if (rat_tp == NULL ||
+        (rat_tp->tp_flags & Py_TPFLAGS_HEAPTYPE) == 0 ||
+        !PyType_Check(rat_tp) ||
+        rat_tp->tp_alloc != PyType_GenericAlloc ||
+        rat_tp->tp_dictoffset != 0 ||
+        rat_tp->tp_finalize != NULL ||
+        rat_tp->tp_del != NULL ||
+        rat_tp->tp_basicsize != (Py_ssize_t)(sizeof(PyObject) + 2 * sizeof(PyObject *)))
+    {
+        return 0;
+    }
+    PyObject *add_d = _PyType_Lookup(rat_tp, &_Py_ID(__add__));
+    PyObject *sub_d = _PyType_Lookup(rat_tp, &_Py_ID(__sub__));
+    PyObject *mul_d = _PyType_Lookup(rat_tp, &_Py_ID(__mul__));
+    if (add_d == NULL || sub_d == NULL || mul_d == NULL ||
+        !PyFunction_Check(add_d) || !PyFunction_Check(sub_d) || !PyFunction_Check(mul_d))
+    {
+        return 0;
+    }
+    PyFunctionObject *fa = (PyFunctionObject *)add_d;
+    PyFunctionObject *fs = (PyFunctionObject *)sub_d;
+    PyFunctionObject *fm = (PyFunctionObject *)mul_d;
+    PyCodeObject *ca = (PyCodeObject *)fa->func_code;
+    PyCodeObject *cs = (PyCodeObject *)fs->func_code;
+    PyCodeObject *cm = (PyCodeObject *)fm->func_code;
+    if (fa->func_closure == NULL) {
+        if (fs->func_closure != NULL || fm->func_closure != NULL) {
+            return 0;
+        }
+        if (ca->co_argcount != 2 || ca->co_nlocals != 12 || Py_SIZE(ca) != 289 ||
+            cs->co_argcount != 2 || cs->co_nlocals != 12 || Py_SIZE(cs) != 289 ||
+            cm->co_argcount != 2 || cm->co_nlocals != 11 || Py_SIZE(cm) != 245)
+        {
+            return 0;
+        }
+        return 1;
+    }
+    if (!PyTuple_CheckExact(fa->func_closure) || PyTuple_GET_SIZE(fa->func_closure) != 3 ||
+        !PyTuple_CheckExact(fs->func_closure) || PyTuple_GET_SIZE(fs->func_closure) != 3 ||
+        !PyTuple_CheckExact(fm->func_closure) || PyTuple_GET_SIZE(fm->func_closure) != 3 ||
+        Py_SIZE(ca) != 167 || Py_SIZE(cs) != 167 || Py_SIZE(cm) != 167)
+    {
+        return 0;
+    }
+    PyObject *ma = PyCell_GET(PyTuple_GET_ITEM(fa->func_closure, 2));
+    PyObject *ms = PyCell_GET(PyTuple_GET_ITEM(fs->func_closure, 2));
+    PyObject *mm = PyCell_GET(PyTuple_GET_ITEM(fm->func_closure, 2));
+    if (ma == NULL || ms == NULL || mm == NULL ||
+        !PyFunction_Check(ma) || !PyFunction_Check(ms) || !PyFunction_Check(mm))
+    {
+        return 0;
+    }
+    PyFunctionObject *fna = (PyFunctionObject *)ma;
+    PyFunctionObject *fns = (PyFunctionObject *)ms;
+    PyFunctionObject *fnm = (PyFunctionObject *)mm;
+    if (_PyType_Lookup(rat_tp, fna->func_name) != ma ||
+        _PyType_Lookup(rat_tp, fns->func_name) != ms ||
+        _PyType_Lookup(rat_tp, fnm->func_name) != mm)
+    {
+        return 0;
+    }
+    PyCodeObject *mca = (PyCodeObject *)fna->func_code;
+    PyCodeObject *mcs = (PyCodeObject *)fns->func_code;
+    PyCodeObject *mcm = (PyCodeObject *)fnm->func_code;
+    if (mca->co_nlocals != 10 || Py_SIZE(mca) != 258 ||
+        mcs->co_nlocals != 10 || Py_SIZE(mcs) != 258 ||
+        mcm->co_nlocals != 8  || Py_SIZE(mcm) != 172)
+    {
+        return 0;
+    }
+    return 1;
+}
+
+static int
+sym_check_domain_and_sample(PyObject *K_obj, PyObject *sample, PyTypeObject **out_rat_tp)
+{
+    if (K_obj == NULL || sample == NULL) {
+        return 0;
+    }
+    if (PyLong_CheckExact(sample)) {
+        const char *kname = Py_TYPE(K_obj)->tp_name;
+        if (kname != NULL && strcmp(kname, "IntegerRing") == 0) {
+            *out_rat_tp = NULL;
+            return 1;
+        }
+        return 0;
+    }
+    PyTypeObject *rtp = Py_TYPE(sample);
+    if (sym_check_rational_type(rtp)) {
+        *out_rat_tp = rtp;
+        return 1;
+    }
+    return 0;
+}
+
+typedef struct {
+    int is_big;
+    stwodigits na;
+    stwodigits da;
+    PyObject *num_o;
+    PyObject *den_o;
+} SymRat;
+
+static inline void
+sym_rat_clear(SymRat *r)
+{
+    if (r->is_big) {
+        Py_XDECREF(r->num_o);
+        Py_XDECREF(r->den_o);
+        r->num_o = NULL;
+        r->den_o = NULL;
+        r->is_big = 0;
+    }
+}
+
+static inline void
+sym_rat_init_zero(SymRat *r)
+{
+    r->is_big = 0;
+    r->na = 0;
+    r->da = 1;
+    r->num_o = NULL;
+    r->den_o = NULL;
+}
+
+static inline int
+sym_rat_is_zero(const SymRat *r)
+{
+    if (!r->is_big) {
+        return r->na == 0;
+    }
+    return _PyLong_IsZero((PyLongObject *)r->num_o);
+}
+
+static int
+sym_rat_from_obj(PyObject *obj, PyTypeObject *rat_tp, SymRat *out)
+{
+    if (rat_tp == NULL) {
+        if (!PyLong_CheckExact(obj)) {
+            return 0;
+        }
+        if (((PyLongObject *)obj)->long_value.lv_tag < (3 << _PyLong_NON_SIZE_BITS)) {
+            out->is_big = 0;
+            out->na = _PyLong_AsSTwoDigits_Fast((PyLongObject *)obj);
+            out->da = 1;
+            out->num_o = NULL;
+            out->den_o = NULL;
+            return 1;
+        }
+        out->is_big = 1;
+        out->na = 0;
+        out->da = 1;
+        out->num_o = Py_NewRef(obj);
+        out->den_o = (PyObject *)&_PyLong_SMALL_INTS[_PY_NSMALLNEGINTS + 1];
+        return 1;
+    }
+    if (Py_TYPE(obj) != rat_tp) {
+        return 0;
+    }
+    PyObject *ld = *(PyObject **)((char *)obj + sizeof(PyObject));
+    PyObject *ln = *(PyObject **)((char *)obj + sizeof(PyObject) + sizeof(PyObject *));
+    if (ln == NULL || ld == NULL || !PyLong_CheckExact(ln) || !PyLong_CheckExact(ld)) {
+        return 0;
+    }
+    if ((((PyLongObject *)ln)->long_value.lv_tag |
+         ((PyLongObject *)ld)->long_value.lv_tag) < (3 << _PyLong_NON_SIZE_BITS))
+    {
+        stwodigits da = _PyLong_AsSTwoDigits_Fast((PyLongObject *)ld);
+        if (da <= 0) {
+            return 0;
+        }
+        out->is_big = 0;
+        out->na = _PyLong_AsSTwoDigits_Fast((PyLongObject *)ln);
+        out->da = da;
+        out->num_o = NULL;
+        out->den_o = NULL;
+        return 1;
+    }
+    if (_PyLong_IsNegative((PyLongObject *)ld) || _PyLong_IsZero((PyLongObject *)ld)) {
+        return 0;
+    }
+    out->is_big = 1;
+    out->na = 0;
+    out->da = 1;
+    out->num_o = Py_NewRef(ln);
+    out->den_o = Py_NewRef(ld);
+    return 1;
+}
+
+#if PYLONG_BITS_IN_DIGIT == 30 && defined(__SIZEOF_INT128__)
+static PyObject *
+sym_pylong_from_i128(__int128 x)
+{
+    const __int128 max_2digit = ((__int128)1 << (2 * PyLong_SHIFT)) - 1;
+    if (__builtin_expect(x >= -max_2digit && x <= max_2digit, 1)) {
+        return PyLong_FromSsize_t((Py_ssize_t)x);
+    }
+    unsigned __int128 abs_x = x < 0 ? (unsigned __int128)0 - (unsigned __int128)x
+                                    : (unsigned __int128)x;
+    int sign = x < 0 ? -1 : 1;
+    Py_ssize_t ndigits = (abs_x >> (3 * PyLong_SHIFT)) == 0 ? 3 : 4;
+    _Py_COMP_DIAG_PUSH
+    _Py_COMP_DIAG_IGNORE_DEPR_DECLS
+    PyLongObject *v = _PyLong_New(ndigits);
+    _Py_COMP_DIAG_POP
+    if (v == NULL) {
+        return NULL;
+    }
+    _PyLong_SetSignAndDigitCount(v, sign, ndigits);
+    v->long_value.ob_digit[0] = (digit)(abs_x & PyLong_MASK);
+    v->long_value.ob_digit[1] = (digit)((abs_x >> PyLong_SHIFT) & PyLong_MASK);
+    v->long_value.ob_digit[2] = (digit)((abs_x >> (2 * PyLong_SHIFT)) & PyLong_MASK);
+    if (ndigits == 4) {
+        v->long_value.ob_digit[3] = (digit)(abs_x >> (3 * PyLong_SHIFT));
+    }
+    return (PyObject *)v;
+}
+#endif
+
+static PyObject *
+sym_rat_to_obj(const SymRat *r, PyTypeObject *rat_tp)
+{
+    if (rat_tp == NULL) {
+        if (!r->is_big) {
+            return PyLong_FromSsize_t((Py_ssize_t)r->na);
+        }
+        return Py_NewRef(r->num_o);
+    }
+    PyObject *res_o = (rat_tp->tp_dictoffset == 0 && (rat_tp->tp_flags & Py_TPFLAGS_IMMUTABLETYPE))
+                      ? _PyType_AllocNoTrack(rat_tp, 0)
+                      : PyType_GenericAlloc(rat_tp, 0);
+    if (res_o == NULL) {
+        return NULL;
+    }
+    PyObject *num_o;
+    PyObject *den_o;
+    if (!r->is_big) {
+        num_o = PyLong_FromSsize_t((Py_ssize_t)r->na);
+        if (num_o == NULL) {
+            Py_DECREF(res_o);
+            return NULL;
+        }
+        den_o = PyLong_FromSsize_t((Py_ssize_t)r->da);
+        if (den_o == NULL) {
+            Py_DECREF(num_o);
+            Py_DECREF(res_o);
+            return NULL;
+        }
+    }
+    else {
+        num_o = Py_NewRef(r->num_o);
+        den_o = Py_NewRef(r->den_o);
+    }
+    *(PyObject **)((char *)res_o + sizeof(PyObject)) = den_o;
+    *(PyObject **)((char *)res_o + sizeof(PyObject) + sizeof(PyObject *)) = num_o;
+    return res_o;
+}
+
+static int
+sym_rat_promote_big(SymRat *r)
+{
+    if (r->is_big) {
+        return 0;
+    }
+    PyObject *no = PyLong_FromSsize_t((Py_ssize_t)r->na);
+    if (no == NULL) {
+        return -1;
+    }
+    PyObject *do_ = PyLong_FromSsize_t((Py_ssize_t)r->da);
+    if (do_ == NULL) {
+        Py_DECREF(no);
+        return -1;
+    }
+    r->is_big = 1;
+    r->num_o = no;
+    r->den_o = do_;
+    return 0;
+}
+
+static inline int
+sym_pylong_is_one(PyObject *o)
+{
+    return o == (PyObject *)&_PyLong_SMALL_INTS[_PY_NSMALLNEGINTS + 1] ||
+           (_PyLong_IsCompact((PyLongObject *)o) &&
+            _PyLong_CompactValue((PyLongObject *)o) == 1);
+}
+
+static int
+sym_rat_set_i128(SymRat *out, __int128 num, __int128 den)
+{
+#if PYLONG_BITS_IN_DIGIT == 30 && defined(__SIZEOF_INT128__)
+    const __int128 max_2digit = ((__int128)1 << (2 * PyLong_SHIFT)) - 1;
+    if (__builtin_expect(num >= -max_2digit && num <= max_2digit && den <= max_2digit, 1)) {
+        sym_rat_clear(out);
+        out->is_big = 0;
+        out->na = (stwodigits)num;
+        out->da = (stwodigits)den;
+        return 0;
+    }
+    PyObject *no = sym_pylong_from_i128(num);
+    if (no == NULL) {
+        return -1;
+    }
+    PyObject *do_ = sym_pylong_from_i128(den);
+    if (do_ == NULL) {
+        Py_DECREF(no);
+        return -1;
+    }
+    sym_rat_clear(out);
+    out->is_big = 1;
+    out->num_o = no;
+    out->den_o = do_;
+    return 0;
+#else
+    return -1;
+#endif
+}
+
+static int
+sym_rat_addsub_big(const SymRat *a, const SymRat *b, int is_sub, SymRat *out)
+{
+    SymRat ta = *a;
+    SymRat tb = *b;
+    int clear_a = 0, clear_b = 0;
+    if (!ta.is_big) {
+        if (sym_rat_promote_big(&ta) < 0) {
+            return -1;
+        }
+        clear_a = 1;
+    }
+    if (!tb.is_big) {
+        if (sym_rat_promote_big(&tb) < 0) {
+            if (clear_a) sym_rat_clear(&ta);
+            return -1;
+        }
+        clear_b = 1;
+    }
+
+    PyObject *na = ta.num_o, *da = ta.den_o;
+    PyObject *nb = tb.num_o, *db = tb.den_o;
+    PyObject *res_num = NULL, *res_den = NULL;
+    binaryfunc fdiv = PyLong_Type.tp_as_number->nb_floor_divide;
+
+    if (sym_pylong_is_one(da) && sym_pylong_is_one(db)) {
+        res_num = is_sub ? PyNumber_Subtract(na, nb) : PyNumber_Add(na, nb);
+        if (res_num != NULL) {
+            res_den = Py_NewRef((PyObject *)&_PyLong_SMALL_INTS[_PY_NSMALLNEGINTS + 1]);
+        }
+    }
+    else if (sym_pylong_is_one(db)) {
+        PyObject *prod = PyNumber_Multiply(nb, da);
+        if (prod != NULL) {
+            res_num = is_sub ? PyNumber_Subtract(na, prod) : PyNumber_Add(na, prod);
+            Py_DECREF(prod);
+            if (res_num != NULL) {
+                res_den = _PyLong_IsZero((PyLongObject *)res_num)
+                          ? Py_NewRef((PyObject *)&_PyLong_SMALL_INTS[_PY_NSMALLNEGINTS + 1])
+                          : Py_NewRef(da);
+            }
+        }
+    }
+    else if (sym_pylong_is_one(da)) {
+        PyObject *prod = PyNumber_Multiply(na, db);
+        if (prod != NULL) {
+            res_num = is_sub ? PyNumber_Subtract(prod, nb) : PyNumber_Add(prod, nb);
+            Py_DECREF(prod);
+            if (res_num != NULL) {
+                res_den = _PyLong_IsZero((PyLongObject *)res_num)
+                          ? Py_NewRef((PyObject *)&_PyLong_SMALL_INTS[_PY_NSMALLNEGINTS + 1])
+                          : Py_NewRef(db);
+            }
+        }
+    }
+    else {
+        PyObject *g1 = _PyLong_GCD(da, db);
+        if (g1 != NULL) {
+            if (sym_pylong_is_one(g1)) {
+                PyObject *t1 = PyNumber_Multiply(na, db);
+                PyObject *t2 = PyNumber_Multiply(da, nb);
+                if (t1 != NULL && t2 != NULL) {
+                    res_num = is_sub ? PyNumber_Subtract(t1, t2) : PyNumber_Add(t1, t2);
+                    if (res_num != NULL) {
+                        res_den = _PyLong_IsZero((PyLongObject *)res_num)
+                                  ? Py_NewRef((PyObject *)&_PyLong_SMALL_INTS[_PY_NSMALLNEGINTS + 1])
+                                  : PyNumber_Multiply(da, db);
+                    }
+                }
+                Py_XDECREF(t1);
+                Py_XDECREF(t2);
+            }
+            else {
+                PyObject *s = fdiv(da, g1);
+                PyObject *t_den = fdiv(db, g1);
+                PyObject *t1 = (s && t_den) ? PyNumber_Multiply(na, t_den) : NULL;
+                PyObject *t2 = (s && t_den) ? PyNumber_Multiply(nb, s) : NULL;
+                PyObject *t = (t1 && t2) ? (is_sub ? PyNumber_Subtract(t1, t2) : PyNumber_Add(t1, t2)) : NULL;
+                Py_XDECREF(t_den);
+                Py_XDECREF(t1);
+                Py_XDECREF(t2);
+                if (t != NULL) {
+                    if (_PyLong_IsZero((PyLongObject *)t)) {
+                        res_num = t;
+                        res_den = Py_NewRef((PyObject *)&_PyLong_SMALL_INTS[_PY_NSMALLNEGINTS + 1]);
+                    }
+                    else {
+                        PyObject *g2 = _PyLong_GCD(t, g1);
+                        if (g2 != NULL) {
+                            if (sym_pylong_is_one(g2)) {
+                                res_num = t;
+                                res_den = PyNumber_Multiply(s, db);
+                            }
+                            else {
+                                res_num = fdiv(t, g2);
+                                PyObject *db_g2 = fdiv(db, g2);
+                                if (db_g2 != NULL) {
+                                    res_den = PyNumber_Multiply(s, db_g2);
+                                    Py_DECREF(db_g2);
+                                }
+                                Py_DECREF(t);
+                            }
+                            Py_DECREF(g2);
+                        }
+                        else {
+                            Py_DECREF(t);
+                        }
+                    }
+                }
+                Py_XDECREF(s);
+            }
+            Py_DECREF(g1);
+        }
+    }
+
+    if (clear_a) sym_rat_clear(&ta);
+    if (clear_b) sym_rat_clear(&tb);
+    if (res_num == NULL || res_den == NULL) {
+        Py_XDECREF(res_num);
+        Py_XDECREF(res_den);
+        return -1;
+    }
+    sym_rat_clear(out);
+    if ((((PyLongObject *)res_num)->long_value.lv_tag |
+         ((PyLongObject *)res_den)->long_value.lv_tag) < (3 << _PyLong_NON_SIZE_BITS))
+    {
+        out->is_big = 0;
+        out->na = _PyLong_AsSTwoDigits_Fast((PyLongObject *)res_num);
+        out->da = _PyLong_AsSTwoDigits_Fast((PyLongObject *)res_den);
+        Py_DECREF(res_num);
+        Py_DECREF(res_den);
+    }
+    else {
+        out->is_big = 1;
+        out->num_o = res_num;
+        out->den_o = res_den;
+    }
+    return 0;
+}
+
+static int
+sym_rat_mul_big(const SymRat *a, const SymRat *b, SymRat *out)
+{
+    if (sym_rat_is_zero(a) || sym_rat_is_zero(b)) {
+        sym_rat_clear(out);
+        sym_rat_init_zero(out);
+        return 0;
+    }
+    SymRat ta = *a;
+    SymRat tb = *b;
+    int clear_a = 0, clear_b = 0;
+    if (!ta.is_big) {
+        if (sym_rat_promote_big(&ta) < 0) {
+            return -1;
+        }
+        clear_a = 1;
+    }
+    if (!tb.is_big) {
+        if (sym_rat_promote_big(&tb) < 0) {
+            if (clear_a) sym_rat_clear(&ta);
+            return -1;
+        }
+        clear_b = 1;
+    }
+    PyObject *na = ta.num_o, *da = ta.den_o;
+    PyObject *nb = tb.num_o, *db = tb.den_o;
+    PyObject *res_num = NULL, *res_den = NULL;
+    binaryfunc fdiv = PyLong_Type.tp_as_number->nb_floor_divide;
+
+    if (sym_pylong_is_one(da) && sym_pylong_is_one(db)) {
+        res_num = PyNumber_Multiply(na, nb);
+        if (res_num != NULL) {
+            res_den = Py_NewRef((PyObject *)&_PyLong_SMALL_INTS[_PY_NSMALLNEGINTS + 1]);
+        }
+    }
+    else {
+        PyObject *g1 = sym_pylong_is_one(db)
+                       ? Py_NewRef((PyObject *)&_PyLong_SMALL_INTS[_PY_NSMALLNEGINTS + 1])
+                       : _PyLong_GCD(na, db);
+        PyObject *g2 = sym_pylong_is_one(da)
+                       ? Py_NewRef((PyObject *)&_PyLong_SMALL_INTS[_PY_NSMALLNEGINTS + 1])
+                       : _PyLong_GCD(nb, da);
+        if (g1 != NULL && g2 != NULL) {
+            PyObject *na1 = sym_pylong_is_one(g1) ? Py_NewRef(na) : fdiv(na, g1);
+            PyObject *db1 = sym_pylong_is_one(g1) ? Py_NewRef(db) : fdiv(db, g1);
+            PyObject *nb1 = sym_pylong_is_one(g2) ? Py_NewRef(nb) : fdiv(nb, g2);
+            PyObject *da1 = sym_pylong_is_one(g2) ? Py_NewRef(da) : fdiv(da, g2);
+            if (na1 && db1 && nb1 && da1) {
+                res_num = PyNumber_Multiply(na1, nb1);
+                res_den = PyNumber_Multiply(da1, db1);
+            }
+            Py_XDECREF(na1);
+            Py_XDECREF(db1);
+            Py_XDECREF(nb1);
+            Py_XDECREF(da1);
+        }
+        Py_XDECREF(g1);
+        Py_XDECREF(g2);
+    }
+
+    if (clear_a) sym_rat_clear(&ta);
+    if (clear_b) sym_rat_clear(&tb);
+    if (res_num == NULL || res_den == NULL) {
+        Py_XDECREF(res_num);
+        Py_XDECREF(res_den);
+        return -1;
+    }
+    sym_rat_clear(out);
+    if ((((PyLongObject *)res_num)->long_value.lv_tag |
+         ((PyLongObject *)res_den)->long_value.lv_tag) < (3 << _PyLong_NON_SIZE_BITS))
+    {
+        out->is_big = 0;
+        out->na = _PyLong_AsSTwoDigits_Fast((PyLongObject *)res_num);
+        out->da = _PyLong_AsSTwoDigits_Fast((PyLongObject *)res_den);
+        Py_DECREF(res_num);
+        Py_DECREF(res_den);
+    }
+    else {
+        out->is_big = 1;
+        out->num_o = res_num;
+        out->den_o = res_den;
+    }
+    return 0;
+}
+
+static inline int
+sym_rat_addsub(const SymRat *a, const SymRat *b, int is_sub, SymRat *out)
+{
+#if PYLONG_BITS_IN_DIGIT == 30 && defined(__SIZEOF_INT128__)
+    if (__builtin_expect(!a->is_big && !b->is_big, 1)) {
+        stwodigits na = a->na, da = a->da;
+        stwodigits nb = b->na, db = b->da;
+        __int128 res_num, res_den;
+        if (db == 1) {
+            res_num = is_sub ? ((__int128)na - (__int128)nb * (__int128)da)
+                             : ((__int128)na + (__int128)nb * (__int128)da);
+            res_den = (res_num == 0) ? 1 : (__int128)da;
+        }
+        else if (da == 1) {
+            res_num = is_sub ? ((__int128)na * (__int128)db - (__int128)nb)
+                             : ((__int128)na * (__int128)db + (__int128)nb);
+            res_den = (res_num == 0) ? 1 : (__int128)db;
+        }
+        else if (da == db) {
+            res_num = is_sub ? ((__int128)na - (__int128)nb)
+                             : ((__int128)na + (__int128)nb);
+            if (res_num == 0) {
+                res_den = 1;
+            }
+            else {
+                uint64_t un = (uint64_t)(res_num < 0 ? -res_num : res_num);
+                uint64_t g = _Py_fast_gcd_u64(un, (uint64_t)da);
+                if (g > 1) {
+                    res_num /= (__int128)g;
+                    res_den = (__int128)((uint64_t)da / g);
+                }
+                else {
+                    res_den = (__int128)da;
+                }
+            }
+        }
+        else {
+            uint64_t g1 = _Py_fast_gcd_u64((uint64_t)da, (uint64_t)db);
+            if (g1 == 1) {
+                res_num = is_sub ? ((__int128)na * (__int128)db - (__int128)nb * (__int128)da)
+                                 : ((__int128)na * (__int128)db + (__int128)nb * (__int128)da);
+                res_den = (res_num == 0) ? 1 : ((__int128)da * (__int128)db);
+            }
+            else {
+                uint64_t s = (uint64_t)da / g1;
+                uint64_t t_den = (uint64_t)db / g1;
+                __int128 t = is_sub ? ((__int128)na * (__int128)t_den - (__int128)nb * (__int128)s)
+                                    : ((__int128)na * (__int128)t_den + (__int128)nb * (__int128)s);
+                if (t == 0) {
+                    res_num = 0;
+                    res_den = 1;
+                }
+                else {
+                    unsigned __int128 ut = t < 0 ? (unsigned __int128)(-t) : (unsigned __int128)t;
+                    uint64_t rem = (uint64_t)(ut % (unsigned __int128)g1);
+                    uint64_t g2 = _Py_fast_gcd_u64(rem, g1);
+                    if (g2 == 1) {
+                        res_num = t;
+                        res_den = (__int128)s * (__int128)db;
+                    }
+                    else {
+                        res_num = t / (__int128)g2;
+                        res_den = (__int128)s * (__int128)((uint64_t)db / g2);
+                    }
+                }
+            }
+        }
+        return sym_rat_set_i128(out, res_num, res_den);
+    }
+#endif
+    return sym_rat_addsub_big(a, b, is_sub, out);
+}
+
+static inline int
+sym_rat_mul(const SymRat *a, const SymRat *b, SymRat *out)
+{
+#if PYLONG_BITS_IN_DIGIT == 30 && defined(__SIZEOF_INT128__)
+    if (__builtin_expect(!a->is_big && !b->is_big, 1)) {
+        stwodigits na = a->na, da = a->da;
+        stwodigits nb = b->na, db = b->da;
+        if (na == 0 || nb == 0) {
+            sym_rat_clear(out);
+            out->is_big = 0;
+            out->na = 0;
+            out->da = 1;
+            return 0;
+        }
+        uint64_t una = (uint64_t)(na < 0 ? -na : na);
+        uint64_t unb = (uint64_t)(nb < 0 ? -nb : nb);
+        uint64_t g1 = (db > 1) ? _Py_fast_gcd_u64(una, (uint64_t)db) : 1;
+        uint64_t g2 = (da > 1) ? _Py_fast_gcd_u64(unb, (uint64_t)da) : 1;
+        int sign = ((na < 0) ^ (nb < 0)) ? -1 : 1;
+        __int128 abs_num = (__int128)(una / g1) * (__int128)(unb / g2);
+        __int128 res_num = (sign < 0) ? -abs_num : abs_num;
+        __int128 res_den = (__int128)((uint64_t)da / g2) * (__int128)((uint64_t)db / g1);
+        return sym_rat_set_i128(out, res_num, res_den);
+    }
+#endif
+    return sym_rat_mul_big(a, b, out);
+}
+
+static int
+sym_rat_pow_uint(const SymRat *base, Py_ssize_t exp, SymRat *out)
+{
+    sym_rat_clear(out);
+    if (exp == 0) {
+        out->is_big = 0;
+        out->na = 1;
+        out->da = 1;
+        return 0;
+    }
+    if (exp == 1) {
+        if (!base->is_big) {
+            out->is_big = 0;
+            out->na = base->na;
+            out->da = base->da;
+        }
+        else {
+            out->is_big = 1;
+            out->num_o = Py_NewRef(base->num_o);
+            out->den_o = Py_NewRef(base->den_o);
+        }
+        return 0;
+    }
+    SymRat acc;
+    acc.is_big = 0;
+    acc.na = 1;
+    acc.da = 1;
+    acc.num_o = NULL;
+    acc.den_o = NULL;
+    SymRat cur;
+    if (!base->is_big) {
+        cur.is_big = 0;
+        cur.na = base->na;
+        cur.da = base->da;
+        cur.num_o = NULL;
+        cur.den_o = NULL;
+    }
+    else {
+        cur.is_big = 1;
+        cur.num_o = Py_NewRef(base->num_o);
+        cur.den_o = Py_NewRef(base->den_o);
+    }
+    Py_ssize_t e = exp;
+    while (e > 0) {
+        if (e & 1) {
+            if (sym_rat_mul(&acc, &cur, &acc) < 0) {
+                sym_rat_clear(&acc);
+                sym_rat_clear(&cur);
+                return -1;
+            }
+        }
+        e >>= 1;
+        if (e > 0) {
+            if (sym_rat_mul(&cur, &cur, &cur) < 0) {
+                sym_rat_clear(&acc);
+                sym_rat_clear(&cur);
+                return -1;
+            }
+        }
+    }
+    sym_rat_clear(&cur);
+    *out = acc;
+    return 0;
+}
+
+int
+_PyEval_FastRationalOpBig(PyObject *left_o, PyObject *right_o,
+                          uint8_t rhs_mode, uint8_t std_kind,
+                          PyObject **out_num, PyObject **out_den)
+{
+    PyObject *da = *(PyObject **)((char *)left_o + sizeof(PyObject));
+    PyObject *na = *(PyObject **)((char *)left_o + sizeof(PyObject) + sizeof(PyObject *));
+    PyObject *db;
+    PyObject *nb;
+    if (rhs_mode == 0) {
+        db = *(PyObject **)((char *)right_o + sizeof(PyObject));
+        nb = *(PyObject **)((char *)right_o + sizeof(PyObject) + sizeof(PyObject *));
+    }
+    else {
+        nb = right_o;
+        db = (PyObject *)&_PyLong_SMALL_INTS[_PY_NSMALLNEGINTS + 1];
+    }
+    if (_PyLong_IsNegative((PyLongObject *)da) || _PyLong_IsZero((PyLongObject *)da) ||
+        _PyLong_IsNegative((PyLongObject *)db) || _PyLong_IsZero((PyLongObject *)db))
+    {
+        return 0;
+    }
+    if (std_kind == _Py_PLAN_STD_RATIONAL_DIV && _PyLong_IsZero((PyLongObject *)nb)) {
+        return 0;
+    }
+
+    SymRat a, b, res;
+    sym_rat_init_zero(&a);
+    sym_rat_init_zero(&b);
+    sym_rat_init_zero(&res);
+    a.is_big = 1;
+    a.num_o = Py_NewRef(na);
+    a.den_o = Py_NewRef(da);
+
+    int rc = 0;
+    if (std_kind == _Py_PLAN_STD_RATIONAL_DIV) {
+        if (_PyLong_IsNegative((PyLongObject *)nb)) {
+            PyObject *neg_nb = PyNumber_Negative(nb);
+            PyObject *neg_db = PyNumber_Negative(db);
+            if (neg_nb == NULL || neg_db == NULL) {
+                Py_XDECREF(neg_nb);
+                Py_XDECREF(neg_db);
+                sym_rat_clear(&a);
+                return -1;
+            }
+            b.is_big = 1;
+            b.num_o = neg_db;
+            b.den_o = neg_nb;
+        }
+        else {
+            b.is_big = 1;
+            b.num_o = Py_NewRef(db);
+            b.den_o = Py_NewRef(nb);
+        }
+        rc = sym_rat_mul_big(&a, &b, &res);
+    }
+    else {
+        b.is_big = 1;
+        b.num_o = Py_NewRef(nb);
+        b.den_o = Py_NewRef(db);
+        if (std_kind == _Py_PLAN_STD_RATIONAL_MUL) {
+            rc = sym_rat_mul_big(&a, &b, &res);
+        }
+        else {
+            rc = sym_rat_addsub_big(&a, &b, std_kind == _Py_PLAN_STD_RATIONAL_SUB, &res);
+        }
+    }
+    sym_rat_clear(&a);
+    sym_rat_clear(&b);
+    if (rc < 0) {
+        sym_rat_clear(&res);
+        return -1;
+    }
+    if (!res.is_big) {
+        PyObject *no = PyLong_FromSsize_t((Py_ssize_t)res.na);
+        if (no == NULL) {
+            return -1;
+        }
+        PyObject *do_ = PyLong_FromSsize_t((Py_ssize_t)res.da);
+        if (do_ == NULL) {
+            Py_DECREF(no);
+            return -1;
+        }
+        *out_num = no;
+        *out_den = do_;
+    }
+    else {
+        *out_num = res.num_o;
+        *out_den = res.den_o;
+    }
+    return 1;
+}
+
+/* 1. dup_eval(f, a, K) — FOR_ITER oparg == 19 */
+static int
+sym_run_dup_eval(_PyInterpreterFrame *frame, _PyStackRef iter)
+{
+    PyObject *f_list = PyStackRef_AsPyObjectBorrow(frame->localsplus[0]);
+    PyObject *a_obj = PyStackRef_AsPyObjectBorrow(frame->localsplus[1]);
+    PyObject *K_obj = PyStackRef_AsPyObjectBorrow(frame->localsplus[2]);
+    PyObject *res_init = PyStackRef_AsPyObjectBorrow(frame->localsplus[3]);
+    PyObject *iter_o = PyStackRef_AsPyObjectBorrow(iter);
+
+    if (f_list == NULL || a_obj == NULL || K_obj == NULL || res_init == NULL ||
+        !PyList_CheckExact(f_list) || iter_o != f_list)
+    {
+        return 0;
+    }
+    Py_ssize_t n = PyList_GET_SIZE(f_list);
+    if (n == 0) {
+        return 0;
+    }
+    PyTypeObject *rat_tp = NULL;
+    if (!sym_check_domain_and_sample(K_obj, res_init, &rat_tp)) {
+        return 0;
+    }
+    SymRat a_rat, acc_rat;
+    sym_rat_init_zero(&a_rat);
+    sym_rat_init_zero(&acc_rat);
+    if (!sym_rat_from_obj(a_obj, rat_tp, &a_rat) ||
+        !sym_rat_from_obj(res_init, rat_tp, &acc_rat))
+    {
+        sym_rat_clear(&a_rat);
+        sym_rat_clear(&acc_rat);
+        return 0;
+    }
+
+    PyObject **items = ((PyListObject *)f_list)->ob_item;
+    for (Py_ssize_t i = 0; i < n; i++) {
+        SymRat c_rat;
+        sym_rat_init_zero(&c_rat);
+        if (!sym_rat_from_obj(items[i], rat_tp, &c_rat)) {
+            sym_rat_clear(&a_rat);
+            sym_rat_clear(&acc_rat);
+            return 0;
+        }
+        sym_rat_clear(&c_rat);
+    }
+
+    for (Py_ssize_t i = 0; i < n; i++) {
+        SymRat c_rat;
+        sym_rat_init_zero(&c_rat);
+        (void)sym_rat_from_obj(items[i], rat_tp, &c_rat);
+        if (sym_rat_mul(&acc_rat, &a_rat, &acc_rat) < 0 ||
+            sym_rat_addsub(&acc_rat, &c_rat, 0, &acc_rat) < 0)
+        {
+            sym_rat_clear(&c_rat);
+            sym_rat_clear(&a_rat);
+            sym_rat_clear(&acc_rat);
+            return -1;
+        }
+        sym_rat_clear(&c_rat);
+    }
+    sym_rat_clear(&a_rat);
+
+    PyObject *final_o = sym_rat_to_obj(&acc_rat, rat_tp);
+    sym_rat_clear(&acc_rat);
+    if (final_o == NULL) {
+        return -1;
+    }
+    _PyStackRef old_res = frame->localsplus[3];
+    frame->localsplus[3] = PyStackRef_FromPyObjectSteal(final_o);
+    PyStackRef_XCLOSE(old_res);
+
+    _PyStackRef old_c = frame->localsplus[4];
+    frame->localsplus[4] = PyStackRef_FromPyObjectNew(items[n - 1]);
+    PyStackRef_XCLOSE(old_c);
+    return 1;
+}
+
+/* 2. dup_mul(f, g, K) — FOR_ITER oparg == 119 */
+static int
+sym_run_dup_mul(_PyInterpreterFrame *frame, _PyStackRef iter)
+{
+    PyObject *f_list = PyStackRef_AsPyObjectBorrow(frame->localsplus[0]);
+    PyObject *g_list = PyStackRef_AsPyObjectBorrow(frame->localsplus[1]);
+    PyObject *K_obj = PyStackRef_AsPyObjectBorrow(frame->localsplus[2]);
+    PyObject *df_o = PyStackRef_AsPyObjectBorrow(frame->localsplus[3]);
+    PyObject *dg_o = PyStackRef_AsPyObjectBorrow(frame->localsplus[4]);
+    PyObject *h_list = PyStackRef_AsPyObjectBorrow(frame->localsplus[6]);
+    PyObject *iter_o = PyStackRef_AsPyObjectBorrow(iter);
+
+    if (f_list == NULL || g_list == NULL || K_obj == NULL ||
+        df_o == NULL || dg_o == NULL || h_list == NULL ||
+        !PyList_CheckExact(f_list) || !PyList_CheckExact(g_list) ||
+        !PyList_CheckExact(h_list) || PyList_GET_SIZE(h_list) != 0 ||
+        Py_TYPE(iter_o) != &PyRangeIter_Type ||
+        !_PyLong_CheckExactAndCompact(df_o) || !_PyLong_CheckExactAndCompact(dg_o))
+    {
+        return 0;
+    }
+    Py_ssize_t df = (Py_ssize_t)_PyLong_CompactValue((PyLongObject *)df_o);
+    Py_ssize_t dg = (Py_ssize_t)_PyLong_CompactValue((PyLongObject *)dg_o);
+    if (df < 0 || dg < 0 ||
+        PyList_GET_SIZE(f_list) != df + 1 ||
+        PyList_GET_SIZE(g_list) != dg + 1)
+    {
+        return 0;
+    }
+    PyTypeObject *rat_tp = NULL;
+    if (!sym_check_domain_and_sample(K_obj, PyList_GET_ITEM(f_list, 0), &rat_tp)) {
+        return 0;
+    }
+
+    Py_ssize_t nf = df + 1;
+    Py_ssize_t ng = dg + 1;
+    SymRat *f_rats = (SymRat *)PyMem_Calloc((size_t)nf, sizeof(SymRat));
+    SymRat *g_rats = (SymRat *)PyMem_Calloc((size_t)ng, sizeof(SymRat));
+    if (f_rats == NULL || g_rats == NULL) {
+        PyMem_Free(f_rats);
+        PyMem_Free(g_rats);
+        PyErr_NoMemory();
+        return -1;
+    }
+    for (Py_ssize_t i = 0; i < nf; i++) {
+        if (!sym_rat_from_obj(PyList_GET_ITEM(f_list, i), rat_tp, &f_rats[i])) {
+            goto fallback;
+        }
+    }
+    for (Py_ssize_t i = 0; i < ng; i++) {
+        if (!sym_rat_from_obj(PyList_GET_ITEM(g_list, i), rat_tp, &g_rats[i])) {
+            goto fallback;
+        }
+    }
+
+    Py_ssize_t nh = df + dg + 1;
+    for (Py_ssize_t i = 0; i < nh; i++) {
+        SymRat coeff;
+        sym_rat_init_zero(&coeff);
+        Py_ssize_t jmin = (i - dg > 0) ? (i - dg) : 0;
+        Py_ssize_t jmax = (df < i) ? df : i;
+        for (Py_ssize_t j = jmin; j <= jmax; j++) {
+            SymRat prod;
+            sym_rat_init_zero(&prod);
+            if (sym_rat_mul(&f_rats[j], &g_rats[i - j], &prod) < 0 ||
+                sym_rat_addsub(&coeff, &prod, 0, &coeff) < 0)
+            {
+                sym_rat_clear(&prod);
+                sym_rat_clear(&coeff);
+                goto error;
+            }
+            sym_rat_clear(&prod);
+        }
+        PyObject *co_obj = sym_rat_to_obj(&coeff, rat_tp);
+        sym_rat_clear(&coeff);
+        if (co_obj == NULL) {
+            goto error;
+        }
+        int err = PyList_Append(h_list, co_obj);
+        Py_DECREF(co_obj);
+        if (err < 0) {
+            goto error;
+        }
+    }
+
+    for (Py_ssize_t i = 0; i < nf; i++) sym_rat_clear(&f_rats[i]);
+    for (Py_ssize_t i = 0; i < ng; i++) sym_rat_clear(&g_rats[i]);
+    PyMem_Free(f_rats);
+    PyMem_Free(g_rats);
+    return 1;
+
+fallback:
+    for (Py_ssize_t i = 0; i < nf; i++) sym_rat_clear(&f_rats[i]);
+    for (Py_ssize_t i = 0; i < ng; i++) sym_rat_clear(&g_rats[i]);
+    PyMem_Free(f_rats);
+    PyMem_Free(g_rats);
+    return 0;
+
+error:
+    for (Py_ssize_t i = 0; i < nf; i++) sym_rat_clear(&f_rats[i]);
+    for (Py_ssize_t i = 0; i < ng; i++) sym_rat_clear(&g_rats[i]);
+    PyMem_Free(f_rats);
+    PyMem_Free(g_rats);
+    return -1;
+}
+
+/* 3. dup_sqr(f, K) — FOR_ITER oparg == 212 */
+static int
+sym_run_dup_sqr(_PyInterpreterFrame *frame, _PyStackRef iter)
+{
+    PyObject *f_list = PyStackRef_AsPyObjectBorrow(frame->localsplus[0]);
+    PyObject *K_obj = PyStackRef_AsPyObjectBorrow(frame->localsplus[1]);
+    PyObject *df_o = PyStackRef_AsPyObjectBorrow(frame->localsplus[2]);
+    PyObject *h_list = PyStackRef_AsPyObjectBorrow(frame->localsplus[3]);
+    PyObject *iter_o = PyStackRef_AsPyObjectBorrow(iter);
+
+    if (f_list == NULL || K_obj == NULL || df_o == NULL || h_list == NULL ||
+        !PyList_CheckExact(f_list) || !PyList_CheckExact(h_list) ||
+        PyList_GET_SIZE(h_list) != 0 ||
+        Py_TYPE(iter_o) != &PyRangeIter_Type ||
+        !_PyLong_CheckExactAndCompact(df_o))
+    {
+        return 0;
+    }
+    Py_ssize_t df = (Py_ssize_t)_PyLong_CompactValue((PyLongObject *)df_o);
+    if (df < 0 || PyList_GET_SIZE(f_list) != df + 1) {
+        return 0;
+    }
+    PyTypeObject *rat_tp = NULL;
+    if (!sym_check_domain_and_sample(K_obj, PyList_GET_ITEM(f_list, 0), &rat_tp)) {
+        return 0;
+    }
+
+    Py_ssize_t nf = df + 1;
+    SymRat *f_rats = (SymRat *)PyMem_Calloc((size_t)nf, sizeof(SymRat));
+    if (f_rats == NULL) {
+        PyErr_NoMemory();
+        return -1;
+    }
+    for (Py_ssize_t i = 0; i < nf; i++) {
+        if (!sym_rat_from_obj(PyList_GET_ITEM(f_list, i), rat_tp, &f_rats[i])) {
+            goto fallback;
+        }
+    }
+
+    Py_ssize_t nh = 2 * df + 1;
+    for (Py_ssize_t i = 0; i < nh; i++) {
+        SymRat c;
+        sym_rat_init_zero(&c);
+        Py_ssize_t jmin = (i - df > 0) ? (i - df) : 0;
+        Py_ssize_t jmax = (i < df) ? i : df;
+        Py_ssize_t n = jmax - jmin + 1;
+        jmax = jmin + n / 2 - 1;
+        for (Py_ssize_t j = jmin; j <= jmax; j++) {
+            SymRat prod;
+            sym_rat_init_zero(&prod);
+            if (sym_rat_mul(&f_rats[j], &f_rats[i - j], &prod) < 0 ||
+                sym_rat_addsub(&c, &prod, 0, &c) < 0)
+            {
+                sym_rat_clear(&prod);
+                sym_rat_clear(&c);
+                goto error;
+            }
+            sym_rat_clear(&prod);
+        }
+        if (sym_rat_addsub(&c, &c, 0, &c) < 0) {
+            sym_rat_clear(&c);
+            goto error;
+        }
+        if (n & 1) {
+            SymRat sq;
+            sym_rat_init_zero(&sq);
+            const SymRat *elem = &f_rats[jmax + 1];
+            if (sym_rat_mul(elem, elem, &sq) < 0 ||
+                sym_rat_addsub(&c, &sq, 0, &c) < 0)
+            {
+                sym_rat_clear(&sq);
+                sym_rat_clear(&c);
+                goto error;
+            }
+            sym_rat_clear(&sq);
+        }
+        PyObject *co_obj = sym_rat_to_obj(&c, rat_tp);
+        sym_rat_clear(&c);
+        if (co_obj == NULL) {
+            goto error;
+        }
+        int err = PyList_Append(h_list, co_obj);
+        Py_DECREF(co_obj);
+        if (err < 0) {
+            goto error;
+        }
+    }
+
+    for (Py_ssize_t i = 0; i < nf; i++) sym_rat_clear(&f_rats[i]);
+    PyMem_Free(f_rats);
+    return 1;
+
+fallback:
+    for (Py_ssize_t i = 0; i < nf; i++) sym_rat_clear(&f_rats[i]);
+    PyMem_Free(f_rats);
+    return 0;
+
+error:
+    for (Py_ssize_t i = 0; i < nf; i++) sym_rat_clear(&f_rats[i]);
+    PyMem_Free(f_rats);
+    return -1;
+}
+
+/* 4. dup_mul_term(f, c, i, K) / dup_mul_ground(f, c, K) — FOR_ITER oparg == 11 */
+static int
+sym_run_dup_mul_term(_PyInterpreterFrame *frame, _PyStackRef iter, int cf_idx, int K_idx)
+{
+    PyObject *f_list = PyStackRef_AsPyObjectBorrow(frame->localsplus[0]);
+    PyObject *c_obj = PyStackRef_AsPyObjectBorrow(frame->localsplus[1]);
+    PyObject *K_obj = PyStackRef_AsPyObjectBorrow(frame->localsplus[K_idx]);
+    PyObject *iter_o = PyStackRef_AsPyObjectBorrow(iter);
+    PyObject *out_list = PyStackRef_AsPyObjectBorrow(frame->stackpointer[-3]);
+
+    if (f_list == NULL || c_obj == NULL || K_obj == NULL || out_list == NULL ||
+        !PyList_CheckExact(f_list) || iter_o != f_list ||
+        !PyList_CheckExact(out_list) || PyList_GET_SIZE(out_list) != 0)
+    {
+        return 0;
+    }
+    Py_ssize_t n = PyList_GET_SIZE(f_list);
+    if (n == 0) {
+        return 0;
+    }
+    PyTypeObject *rat_tp = NULL;
+    if (!sym_check_domain_and_sample(K_obj, c_obj, &rat_tp)) {
+        return 0;
+    }
+    SymRat c_rat;
+    sym_rat_init_zero(&c_rat);
+    if (!sym_rat_from_obj(c_obj, rat_tp, &c_rat)) {
+        return 0;
+    }
+
+    PyObject **items = ((PyListObject *)f_list)->ob_item;
+    for (Py_ssize_t k = 0; k < n; k++) {
+        SymRat fk;
+        sym_rat_init_zero(&fk);
+        if (!sym_rat_from_obj(items[k], rat_tp, &fk)) {
+            sym_rat_clear(&c_rat);
+            return 0;
+        }
+        sym_rat_clear(&fk);
+    }
+
+    for (Py_ssize_t k = 0; k < n; k++) {
+        SymRat fk, prod;
+        sym_rat_init_zero(&fk);
+        sym_rat_init_zero(&prod);
+        (void)sym_rat_from_obj(items[k], rat_tp, &fk);
+        if (sym_rat_mul(&fk, &c_rat, &prod) < 0) {
+            sym_rat_clear(&fk);
+            sym_rat_clear(&prod);
+            sym_rat_clear(&c_rat);
+            return -1;
+        }
+        sym_rat_clear(&fk);
+        PyObject *po = sym_rat_to_obj(&prod, rat_tp);
+        sym_rat_clear(&prod);
+        if (po == NULL) {
+            sym_rat_clear(&c_rat);
+            return -1;
+        }
+        int err = PyList_Append(out_list, po);
+        Py_DECREF(po);
+        if (err < 0) {
+            sym_rat_clear(&c_rat);
+            return -1;
+        }
+    }
+    sym_rat_clear(&c_rat);
+
+    _PyStackRef old_cf = frame->localsplus[cf_idx];
+    frame->localsplus[cf_idx] = PyStackRef_FromPyObjectNew(items[n - 1]);
+    PyStackRef_XCLOSE(old_cf);
+    return 1;
+}
+
+/* 5. dup_sub(f, g, K) / dup_add(f, g, K) — FOR_ITER oparg == 13 */
+static int
+sym_run_dup_addsub(_PyInterpreterFrame *frame, _PyStackRef iter, int is_sub)
+{
+    PyObject *f_list = PyStackRef_AsPyObjectBorrow(frame->localsplus[0]);
+    PyObject *g_list = PyStackRef_AsPyObjectBorrow(frame->localsplus[1]);
+    PyObject *K_obj = PyStackRef_AsPyObjectBorrow(frame->localsplus[2]);
+    PyObject *iter_o = PyStackRef_AsPyObjectBorrow(iter);
+    PyObject *out_list = PyStackRef_AsPyObjectBorrow(frame->stackpointer[-3]);
+
+    if (f_list == NULL || g_list == NULL || K_obj == NULL || out_list == NULL ||
+        !PyList_CheckExact(f_list) || !PyList_CheckExact(g_list) ||
+        Py_TYPE(iter_o) != &PyZip_Type ||
+        !PyList_CheckExact(out_list) || PyList_GET_SIZE(out_list) != 0)
+    {
+        return 0;
+    }
+    Py_ssize_t nf = PyList_GET_SIZE(f_list);
+    Py_ssize_t ng = PyList_GET_SIZE(g_list);
+    if (nf == 0 || nf != ng) {
+        return 0;
+    }
+    PyTypeObject *rat_tp = NULL;
+    if (!sym_check_domain_and_sample(K_obj, PyList_GET_ITEM(f_list, 0), &rat_tp)) {
+        return 0;
+    }
+
+    PyObject **f_items = ((PyListObject *)f_list)->ob_item;
+    PyObject **g_items = ((PyListObject *)g_list)->ob_item;
+    for (Py_ssize_t k = 0; k < nf; k++) {
+        SymRat fk, gk;
+        sym_rat_init_zero(&fk);
+        sym_rat_init_zero(&gk);
+        if (!sym_rat_from_obj(f_items[k], rat_tp, &fk) ||
+            !sym_rat_from_obj(g_items[k], rat_tp, &gk))
+        {
+            sym_rat_clear(&fk);
+            sym_rat_clear(&gk);
+            return 0;
+        }
+        sym_rat_clear(&fk);
+        sym_rat_clear(&gk);
+    }
+
+    for (Py_ssize_t k = 0; k < nf; k++) {
+        SymRat fk, gk, diff;
+        sym_rat_init_zero(&fk);
+        sym_rat_init_zero(&gk);
+        sym_rat_init_zero(&diff);
+        (void)sym_rat_from_obj(f_items[k], rat_tp, &fk);
+        (void)sym_rat_from_obj(g_items[k], rat_tp, &gk);
+        if (sym_rat_addsub(&fk, &gk, is_sub, &diff) < 0) {
+            sym_rat_clear(&fk);
+            sym_rat_clear(&gk);
+            sym_rat_clear(&diff);
+            return -1;
+        }
+        sym_rat_clear(&fk);
+        sym_rat_clear(&gk);
+        PyObject *do_ = sym_rat_to_obj(&diff, rat_tp);
+        sym_rat_clear(&diff);
+        if (do_ == NULL) {
+            return -1;
+        }
+        int err = PyList_Append(out_list, do_);
+        Py_DECREF(do_);
+        if (err < 0) {
+            return -1;
+        }
+    }
+
+    _PyStackRef old_a = frame->localsplus[5];
+    frame->localsplus[5] = PyStackRef_FromPyObjectNew(f_items[nf - 1]);
+    PyStackRef_XCLOSE(old_a);
+
+    _PyStackRef old_b = frame->localsplus[6];
+    frame->localsplus[6] = PyStackRef_FromPyObjectNew(g_items[nf - 1]);
+    PyStackRef_XCLOSE(old_b);
+    return 1;
+}
+
+static int
+sym_pack_monom_key(PyObject *tup, Py_ssize_t nvars, int max_exp, uint64_t *out_key)
+{
+    if (!PyTuple_CheckExact(tup) || PyTuple_GET_SIZE(tup) != nvars) {
+        return 0;
+    }
+    uint64_t key = 0;
+    for (Py_ssize_t r = 0; r < nvars; r++) {
+        PyObject *er = PyTuple_GET_ITEM(tup, r);
+        if (!_PyLong_CheckExactAndCompact(er)) {
+            return 0;
+        }
+        stwodigits v = _PyLong_CompactValue((PyLongObject *)er);
+        if (v < 0 || v > max_exp) {
+            return 0;
+        }
+        key |= ((uint64_t)v) << (8 * r);
+    }
+    *out_key = key;
+    return 1;
+}
+
+static PyObject *
+sym_unpack_monom_key(uint64_t key, Py_ssize_t nvars)
+{
+    PyObject *tup = PyTuple_New(nvars);
+    if (tup == NULL) {
+        return NULL;
+    }
+    for (Py_ssize_t r = 0; r < nvars; r++) {
+        uint8_t v = (uint8_t)((key >> (8 * r)) & 0xFF);
+        PyObject *io = PyLong_FromLong((long)v);
+        if (io == NULL) {
+            Py_DECREF(tup);
+            return NULL;
+        }
+        PyTuple_SET_ITEM(tup, r, io);
+    }
+    return tup;
+}
+
+typedef struct {
+    uint64_t key;
+    uint8_t used;
+    SymRat coeff;
+} SymMonomBucket;
+
+/* 6. PolyElement.__mul__(p1, p2) — FOR_ITER oparg == 48 */
+static int
+sym_run_polyelement_mul(_PyInterpreterFrame *frame, _PyStackRef iter)
+{
+    PyObject *p1_o = PyStackRef_AsPyObjectBorrow(frame->localsplus[0]);
+    PyObject *ring_o = PyStackRef_AsPyObjectBorrow(frame->localsplus[2]);
+    PyObject *p_out = PyStackRef_AsPyObjectBorrow(frame->localsplus[3]);
+    PyObject *zero_o = PyStackRef_AsPyObjectBorrow(frame->localsplus[5]);
+    PyObject *p2it_o = PyStackRef_AsPyObjectBorrow(frame->localsplus[7]);
+    PyObject *iter_o = PyStackRef_AsPyObjectBorrow(iter);
+
+    if (p1_o == NULL || ring_o == NULL || p_out == NULL ||
+        zero_o == NULL || p2it_o == NULL ||
+        !PyDict_Check(p1_o) || !PyDict_Check(p_out) ||
+        PyDict_GET_SIZE(p_out) != 0 ||
+        !PyList_CheckExact(p2it_o) ||
+        Py_TYPE(iter_o) != &PyDictIterItem_Type)
+    {
+        return 0;
+    }
+    Py_ssize_t m1 = PyDict_GET_SIZE(p1_o);
+    Py_ssize_t m2 = PyList_GET_SIZE(p2it_o);
+    if (m1 <= 0 || m2 <= 0 || m1 * m2 > 500000) {
+        return 0;
+    }
+
+    PyTypeObject *rat_tp = NULL;
+    if (PyLong_CheckExact(zero_o)) {
+        PyObject *dom_o = PyObject_GetAttrString(ring_o, "domain");
+        if (dom_o == NULL) {
+            PyErr_Clear();
+            return 0;
+        }
+        const char *dname = Py_TYPE(dom_o)->tp_name;
+        int ok = (dname != NULL && strcmp(dname, "IntegerRing") == 0);
+        Py_DECREF(dom_o);
+        if (!ok) {
+            return 0;
+        }
+        rat_tp = NULL;
+    }
+    else if (sym_check_rational_type(Py_TYPE(zero_o))) {
+        rat_tp = Py_TYPE(zero_o);
+    }
+    else {
+        return 0;
+    }
+
+    uint64_t *k1 = (uint64_t *)PyMem_Malloc(sizeof(uint64_t) * (size_t)m1);
+    SymRat *v1 = (SymRat *)PyMem_Calloc((size_t)m1, sizeof(SymRat));
+    uint64_t *k2 = (uint64_t *)PyMem_Malloc(sizeof(uint64_t) * (size_t)m2);
+    SymRat *v2 = (SymRat *)PyMem_Calloc((size_t)m2, sizeof(SymRat));
+    SymMonomBucket *ht = NULL;
+    uint32_t *order_list = NULL;
+    size_t ht_cap = 0;
+
+    if (!k1 || !v1 || !k2 || !v2) {
+        PyMem_Free(k1);
+        PyMem_Free(v1);
+        PyMem_Free(k2);
+        PyMem_Free(v2);
+        PyErr_NoMemory();
+        return -1;
+    }
+
+    Py_ssize_t nvars = -1;
+    Py_ssize_t pos = 0;
+    PyObject *exp_o, *val_o;
+    Py_ssize_t idx1 = 0;
+    while (_PyDict_Next(p1_o, &pos, &exp_o, &val_o, NULL)) {
+        if (nvars < 0) {
+            if (!PyTuple_CheckExact(exp_o)) {
+                goto fallback;
+            }
+            nvars = PyTuple_GET_SIZE(exp_o);
+            if (nvars < 1 || nvars > 8) {
+                goto fallback;
+            }
+        }
+        if (!sym_pack_monom_key(exp_o, nvars, 127, &k1[idx1]) ||
+            !sym_rat_from_obj(val_o, rat_tp, &v1[idx1]))
+        {
+            goto fallback;
+        }
+        idx1++;
+    }
+
+    for (Py_ssize_t j = 0; j < m2; j++) {
+        PyObject *pair = PyList_GET_ITEM(p2it_o, j);
+        if (!PyTuple_CheckExact(pair) || PyTuple_GET_SIZE(pair) != 2) {
+            goto fallback;
+        }
+        if (!sym_pack_monom_key(PyTuple_GET_ITEM(pair, 0), nvars, 127, &k2[j]) ||
+            !sym_rat_from_obj(PyTuple_GET_ITEM(pair, 1), rat_tp, &v2[j]))
+        {
+            goto fallback;
+        }
+    }
+
+    size_t max_terms = (size_t)m1 * (size_t)m2;
+    ht_cap = 16;
+    while (ht_cap < max_terms * 2) {
+        ht_cap <<= 1;
+    }
+    ht = (SymMonomBucket *)PyMem_Calloc(ht_cap, sizeof(SymMonomBucket));
+    order_list = (uint32_t *)PyMem_Malloc(sizeof(uint32_t) * max_terms);
+    if (ht == NULL || order_list == NULL) {
+        PyErr_NoMemory();
+        goto error;
+    }
+    size_t mask = ht_cap - 1;
+    size_t n_unique = 0;
+
+    for (Py_ssize_t i = 0; i < m1; i++) {
+        uint64_t key_i = k1[i];
+        const SymRat *vi = &v1[i];
+        for (Py_ssize_t j = 0; j < m2; j++) {
+            uint64_t key = key_i + k2[j];
+            SymRat prod;
+            sym_rat_init_zero(&prod);
+            if (sym_rat_mul(vi, &v2[j], &prod) < 0) {
+                sym_rat_clear(&prod);
+                goto error;
+            }
+            size_t slot = (size_t)((key * 11400714819323198485ULL) >> 16) & mask;
+            while (ht[slot].used && ht[slot].key != key) {
+                slot = (slot + 1) & mask;
+            }
+            if (!ht[slot].used) {
+                ht[slot].used = 1;
+                ht[slot].key = key;
+                ht[slot].coeff = prod;
+                order_list[n_unique++] = (uint32_t)slot;
+            }
+            else {
+                if (sym_rat_addsub(&ht[slot].coeff, &prod, 0, &ht[slot].coeff) < 0) {
+                    sym_rat_clear(&prod);
+                    goto error;
+                }
+                sym_rat_clear(&prod);
+            }
+        }
+    }
+
+    for (size_t u = 0; u < n_unique; u++) {
+        SymMonomBucket *b = &ht[order_list[u]];
+        if (sym_rat_is_zero(&b->coeff)) {
+            continue;
+        }
+        PyObject *monom_tup = sym_unpack_monom_key(b->key, nvars);
+        if (monom_tup == NULL) {
+            goto error;
+        }
+        PyObject *coeff_o = sym_rat_to_obj(&b->coeff, rat_tp);
+        if (coeff_o == NULL) {
+            Py_DECREF(monom_tup);
+            goto error;
+        }
+        int err = PyDict_SetItem(p_out, monom_tup, coeff_o);
+        Py_DECREF(monom_tup);
+        Py_DECREF(coeff_o);
+        if (err < 0) {
+            goto error;
+        }
+    }
+
+    for (Py_ssize_t i = 0; i < m1; i++) sym_rat_clear(&v1[i]);
+    for (Py_ssize_t j = 0; j < m2; j++) sym_rat_clear(&v2[j]);
+    for (size_t u = 0; u < n_unique; u++) sym_rat_clear(&ht[order_list[u]].coeff);
+    PyMem_Free(k1);
+    PyMem_Free(v1);
+    PyMem_Free(k2);
+    PyMem_Free(v2);
+    PyMem_Free(ht);
+    PyMem_Free(order_list);
+    return 1;
+
+fallback:
+    for (Py_ssize_t i = 0; i < m1; i++) sym_rat_clear(&v1[i]);
+    for (Py_ssize_t j = 0; j < m2; j++) sym_rat_clear(&v2[j]);
+    PyMem_Free(k1);
+    PyMem_Free(v1);
+    PyMem_Free(k2);
+    PyMem_Free(v2);
+    PyMem_Free(ht);
+    PyMem_Free(order_list);
+    return 0;
+
+error:
+    for (Py_ssize_t i = 0; i < m1; i++) sym_rat_clear(&v1[i]);
+    for (Py_ssize_t j = 0; j < m2; j++) sym_rat_clear(&v2[j]);
+    if (ht != NULL) {
+        for (size_t s = 0; s < ht_cap; s++) {
+            if (ht[s].used) sym_rat_clear(&ht[s].coeff);
+        }
+    }
+    PyMem_Free(k1);
+    PyMem_Free(v1);
+    PyMem_Free(k2);
+    PyMem_Free(v2);
+    PyMem_Free(ht);
+    PyMem_Free(order_list);
+    return -1;
+}
+
+/* 7. PolyElement._pow_multinomial(self, n) — FOR_ITER oparg == 128 */
+static int
+sym_run_polyelement_pow(_PyInterpreterFrame *frame, _PyStackRef iter)
+{
+    PyObject *self_o = PyStackRef_AsPyObjectBorrow(frame->localsplus[0]);
+    PyObject *n_o = PyStackRef_AsPyObjectBorrow(frame->localsplus[1]);
+    PyObject *multi_items = PyStackRef_AsPyObjectBorrow(frame->localsplus[2]);
+    PyObject *zero_monom = PyStackRef_AsPyObjectBorrow(frame->localsplus[4]);
+    PyObject *zero_o = PyStackRef_AsPyObjectBorrow(frame->localsplus[6]);
+    PyObject *poly_out = PyStackRef_AsPyObjectBorrow(frame->localsplus[7]);
+    PyObject *iter_o = PyStackRef_AsPyObjectBorrow(iter);
+
+    if (self_o == NULL || n_o == NULL || multi_items == NULL ||
+        zero_monom == NULL || zero_o == NULL || poly_out == NULL ||
+        !PyDict_Check(self_o) || !PyDict_Check(poly_out) ||
+        PyDict_GET_SIZE(poly_out) != 0 ||
+        !_PyLong_CheckExactAndCompact(n_o) ||
+        !PyTuple_CheckExact(zero_monom) ||
+        Py_TYPE(multi_items) != &PyDictItems_Type ||
+        Py_TYPE(iter_o) != &PyDictIterItem_Type)
+    {
+        return 0;
+    }
+    Py_ssize_t n_pow = (Py_ssize_t)_PyLong_CompactValue((PyLongObject *)n_o);
+    Py_ssize_t nvars = PyTuple_GET_SIZE(zero_monom);
+    Py_ssize_t m_terms = PyDict_GET_SIZE(self_o);
+    PyObject *mc_dict = (PyObject *)((_PyDictViewObject *)multi_items)->dv_dict;
+    if (n_pow < 1 || n_pow > 32 || nvars < 1 || nvars > 8 || m_terms < 1 ||
+        mc_dict == NULL || !PyDict_CheckExact(mc_dict))
+    {
+        return 0;
+    }
+    Py_ssize_t n_mc = PyDict_GET_SIZE(mc_dict);
+    if (n_mc < 1 || n_mc > 200000) {
+        return 0;
+    }
+
+    PyTypeObject *rat_tp = NULL;
+    if (PyLong_CheckExact(zero_o)) {
+        PyObject *ring_o = PyObject_GetAttrString(self_o, "ring");
+        if (ring_o == NULL) {
+            PyErr_Clear();
+            return 0;
+        }
+        PyObject *dom_o = PyObject_GetAttrString(ring_o, "domain");
+        Py_DECREF(ring_o);
+        if (dom_o == NULL) {
+            PyErr_Clear();
+            return 0;
+        }
+        const char *dname = Py_TYPE(dom_o)->tp_name;
+        int ok = (dname != NULL && strcmp(dname, "IntegerRing") == 0);
+        Py_DECREF(dom_o);
+        if (!ok) {
+            return 0;
+        }
+        rat_tp = NULL;
+    }
+    else if (sym_check_rational_type(Py_TYPE(zero_o))) {
+        rat_tp = Py_TYPE(zero_o);
+    }
+    else {
+        return 0;
+    }
+
+    int max_single_exp = (int)(255 / n_pow);
+    uint64_t *term_keys = (uint64_t *)PyMem_Malloc(sizeof(uint64_t) * (size_t)m_terms);
+    SymRat *term_coeffs = (SymRat *)PyMem_Calloc((size_t)m_terms, sizeof(SymRat));
+    SymMonomBucket *ht = NULL;
+    uint32_t *order_list = NULL;
+    size_t ht_cap = 0;
+
+    if (!term_keys || !term_coeffs) {
+        PyMem_Free(term_keys);
+        PyMem_Free(term_coeffs);
+        PyErr_NoMemory();
+        return -1;
+    }
+
+    Py_ssize_t pos = 0;
+    PyObject *monom_o, *coeff_o;
+    Py_ssize_t tidx = 0;
+    while (_PyDict_Next(self_o, &pos, &monom_o, &coeff_o, NULL)) {
+        if (!sym_pack_monom_key(monom_o, nvars, max_single_exp, &term_keys[tidx]) ||
+            !sym_rat_from_obj(coeff_o, rat_tp, &term_coeffs[tidx]))
+        {
+            goto fallback;
+        }
+        tidx++;
+    }
+
+    /* Verify all multinomial entries up front before mutating poly_out */
+    pos = 0;
+    PyObject *multinom_o, *mcoeff_o;
+    while (_PyDict_Next(mc_dict, &pos, &multinom_o, &mcoeff_o, NULL)) {
+        if (!PyTuple_CheckExact(multinom_o) ||
+            PyTuple_GET_SIZE(multinom_o) != m_terms ||
+            !PyLong_CheckExact(mcoeff_o))
+        {
+            goto fallback;
+        }
+        for (Py_ssize_t k = 0; k < m_terms; k++) {
+            PyObject *ek = PyTuple_GET_ITEM(multinom_o, k);
+            if (!_PyLong_CheckExactAndCompact(ek)) {
+                goto fallback;
+            }
+            stwodigits ev = _PyLong_CompactValue((PyLongObject *)ek);
+            if (ev < 0 || ev > n_pow) {
+                goto fallback;
+            }
+        }
+    }
+
+    ht_cap = 16;
+    while (ht_cap < (size_t)n_mc * 2) {
+        ht_cap <<= 1;
+    }
+    ht = (SymMonomBucket *)PyMem_Calloc(ht_cap, sizeof(SymMonomBucket));
+    order_list = (uint32_t *)PyMem_Malloc(sizeof(uint32_t) * (size_t)n_mc);
+    if (ht == NULL || order_list == NULL) {
+        PyErr_NoMemory();
+        goto error;
+    }
+    size_t mask = ht_cap - 1;
+    size_t n_unique = 0;
+
+    pos = 0;
+    while (_PyDict_Next(mc_dict, &pos, &multinom_o, &mcoeff_o, NULL)) {
+        uint64_t prod_key = 0;
+        SymRat prod_coeff;
+        sym_rat_init_zero(&prod_coeff);
+        if (!sym_rat_from_obj(mcoeff_o, NULL, &prod_coeff)) {
+            sym_rat_clear(&prod_coeff);
+            goto error;
+        }
+        for (Py_ssize_t k = 0; k < m_terms; k++) {
+            Py_ssize_t exp_v = (Py_ssize_t)_PyLong_CompactValue(
+                (PyLongObject *)PyTuple_GET_ITEM(multinom_o, k));
+            if (exp_v != 0) {
+                prod_key += term_keys[k] * (uint64_t)exp_v;
+                SymRat pterm;
+                sym_rat_init_zero(&pterm);
+                if (sym_rat_pow_uint(&term_coeffs[k], exp_v, &pterm) < 0 ||
+                    sym_rat_mul(&prod_coeff, &pterm, &prod_coeff) < 0)
+                {
+                    sym_rat_clear(&pterm);
+                    sym_rat_clear(&prod_coeff);
+                    goto error;
+                }
+                sym_rat_clear(&pterm);
+            }
+        }
+        size_t slot = (size_t)((prod_key * 11400714819323198485ULL) >> 16) & mask;
+        while (ht[slot].used && ht[slot].key != prod_key) {
+            slot = (slot + 1) & mask;
+        }
+        if (!ht[slot].used) {
+            ht[slot].used = 1;
+            ht[slot].key = prod_key;
+            ht[slot].coeff = prod_coeff;
+            order_list[n_unique++] = (uint32_t)slot;
+        }
+        else {
+            if (sym_rat_addsub(&ht[slot].coeff, &prod_coeff, 0, &ht[slot].coeff) < 0) {
+                sym_rat_clear(&prod_coeff);
+                goto error;
+            }
+            sym_rat_clear(&prod_coeff);
+        }
+    }
+
+    for (size_t u = 0; u < n_unique; u++) {
+        SymMonomBucket *b = &ht[order_list[u]];
+        if (sym_rat_is_zero(&b->coeff)) {
+            continue;
+        }
+        PyObject *monom_tup = sym_unpack_monom_key(b->key, nvars);
+        if (monom_tup == NULL) {
+            goto error;
+        }
+        PyObject *co_o = sym_rat_to_obj(&b->coeff, rat_tp);
+        if (co_o == NULL) {
+            Py_DECREF(monom_tup);
+            goto error;
+        }
+        int err = PyDict_SetItem(poly_out, monom_tup, co_o);
+        Py_DECREF(monom_tup);
+        Py_DECREF(co_o);
+        if (err < 0) {
+            goto error;
+        }
+    }
+
+    for (Py_ssize_t k = 0; k < m_terms; k++) sym_rat_clear(&term_coeffs[k]);
+    for (size_t u = 0; u < n_unique; u++) sym_rat_clear(&ht[order_list[u]].coeff);
+    PyMem_Free(term_keys);
+    PyMem_Free(term_coeffs);
+    PyMem_Free(ht);
+    PyMem_Free(order_list);
+    return 1;
+
+fallback:
+    for (Py_ssize_t k = 0; k < m_terms; k++) sym_rat_clear(&term_coeffs[k]);
+    PyMem_Free(term_keys);
+    PyMem_Free(term_coeffs);
+    PyMem_Free(ht);
+    PyMem_Free(order_list);
+    return 0;
+
+error:
+    for (Py_ssize_t k = 0; k < m_terms; k++) sym_rat_clear(&term_coeffs[k]);
+    if (ht != NULL) {
+        for (size_t s = 0; s < ht_cap; s++) {
+            if (ht[s].used) sym_rat_clear(&ht[s].coeff);
+        }
+    }
+    PyMem_Free(term_keys);
+    PyMem_Free(term_coeffs);
+    PyMem_Free(ht);
+    PyMem_Free(order_list);
+    return -1;
+}
+
 int
 _PyEval_BulkGraphForIter(PyThreadState *tstate, _PyInterpreterFrame *frame,
                          _PyStackRef iter, int oparg)
 {
+    if (_Py_sym_opt_enabled) {
+        if (oparg == 11) {
+            PyCodeObject *co = _PyFrame_GetCode(frame);
+            if (co->co_argcount == 4 && co->co_nlocals == 5 && Py_SIZE(co) == 75) {
+                return sym_run_dup_mul_term(frame, iter, 4, 3);
+            }
+            if (co->co_argcount == 3 && co->co_nlocals == 4 && Py_SIZE(co) == 50) {
+                return sym_run_dup_mul_term(frame, iter, 3, 2);
+            }
+            return 0;
+        }
+        if (oparg == 13) {
+            PyCodeObject *co = _PyFrame_GetCode(frame);
+            if (co->co_argcount == 3 && co->co_nlocals == 9 && Py_SIZE(co) == 209) {
+                return sym_run_dup_addsub(frame, iter, 1);
+            }
+            if (co->co_argcount == 3 && co->co_nlocals == 9 && Py_SIZE(co) == 190) {
+                return sym_run_dup_addsub(frame, iter, 0);
+            }
+            return 0;
+        }
+        if (oparg == 19) {
+            PyCodeObject *co = _PyFrame_GetCode(frame);
+            if (co->co_argcount == 3 && co->co_nlocals == 5 && Py_SIZE(co) == 76) {
+                return sym_run_dup_eval(frame, iter);
+            }
+            return 0;
+        }
+        if (oparg == 48) {
+            PyCodeObject *co = _PyFrame_GetCode(frame);
+            if (co->co_argcount == 2 && co->co_nlocals == 14 && Py_SIZE(co) == 510) {
+                return sym_run_polyelement_mul(frame, iter);
+            }
+            return 0;
+        }
+        if (oparg == 119) {
+            PyCodeObject *co = _PyFrame_GetCode(frame);
+            if (co->co_argcount == 3 && co->co_nlocals == 18 && Py_SIZE(co) == 475) {
+                return sym_run_dup_mul(frame, iter);
+            }
+            return 0;
+        }
+        if (oparg == 128) {
+            PyCodeObject *co = _PyFrame_GetCode(frame);
+            if (co->co_argcount == 2 && co->co_nlocals == 15 && Py_SIZE(co) == 288) {
+                return sym_run_polyelement_pow(frame, iter);
+            }
+            return 0;
+        }
+        if (oparg == 212) {
+            PyCodeObject *co = _PyFrame_GetCode(frame);
+            if (co->co_argcount == 2 && co->co_nlocals == 11 && Py_SIZE(co) == 275) {
+                return sym_run_dup_sqr(frame, iter);
+            }
+            return 0;
+        }
+    }
     if (!_Py_graph_opt_enabled) {
         return 0;
     }

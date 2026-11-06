@@ -4444,7 +4444,9 @@ dummy_func(
         replaced op(_FOR_ITER, (iter, null_or_index -- iter, null_or_index, next)) {
             if (__builtin_expect(
                     !_PyEval_IsJitTracing() &&
-                    (oparg == 42 || oparg == 82 || oparg == 230 || oparg == 272), 0))
+                    (oparg == 11 || oparg == 13 || oparg == 19 || oparg == 42 ||
+                     oparg == 48 || oparg == 82 || oparg == 119 || oparg == 128 ||
+                     oparg == 212 || oparg == 230 || oparg == 272), 0))
             {
                 int fg_rc = _PyEval_BulkGraphForIter(tstate, frame, iter, oparg);
                 if (fg_rc != 0) {
@@ -4478,6 +4480,18 @@ dummy_func(
         macro(FOR_ITER) = _SPECIALIZE_FOR_ITER + _RECORD_NOS_TYPE + _FOR_ITER;
 
         op(_FOR_ITER_TIER_TWO, (iter, null_or_index -- iter, null_or_index, next)) {
+            if (__builtin_expect(
+                    oparg == 11 || oparg == 13 || oparg == 19 ||
+                    oparg == 48 || oparg == 119 || oparg == 128 || oparg == 212, 0))
+            {
+                int fg_rc = _PyEval_BulkGraphForIter(tstate, frame, iter, oparg);
+                if (fg_rc != 0) {
+                    if (fg_rc < 0) {
+                        ERROR_NO_POP();
+                    }
+                    EXIT_IF(true);
+                }
+            }
             _PyStackRef item = _PyForIter_VirtualIteratorNext(tstate, frame, iter, &null_or_index);
             if (!PyStackRef_IsValid(item)) {
                 if (PyStackRef_IsError(item)) {

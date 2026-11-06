@@ -4604,6 +4604,205 @@ compile_binop_inline_plan(PyHeapTypeObject *ht, PyFunctionObject *func, PyCodeOb
 }
 
 static int
+compile_rational_binop_inline_plan(PyHeapTypeObject *ht, PyFunctionObject *func,
+                                   PyCodeObject *fcode, PyObject *lhs, PyObject *rhs,
+                                   int oparg, uint32_t tp_version)
+{
+    PyTypeObject *lhs_tp = (PyTypeObject *)ht;
+    PyTypeObject *rhs_tp = Py_TYPE(rhs);
+    if (!PyType_Check(lhs_tp) ||
+        lhs_tp->tp_alloc != PyType_GenericAlloc ||
+        lhs_tp->tp_dictoffset != 0 ||
+        lhs_tp->tp_finalize != NULL ||
+        lhs_tp->tp_del != NULL ||
+        lhs_tp->tp_basicsize != (Py_ssize_t)(sizeof(PyObject) + 2 * sizeof(PyObject *)))
+    {
+        return 0;
+    }
+    uint8_t rhs_mode;
+    if (rhs_tp == lhs_tp) {
+        rhs_mode = 0;
+    }
+    else if (rhs_tp == &PyLong_Type) {
+        rhs_mode = 1;
+    }
+    else {
+        return 0;
+    }
+
+    uint8_t std_kind = _Py_PLAN_STD_NONE;
+    if (oparg == NB_ADD || oparg == NB_INPLACE_ADD) {
+        std_kind = _Py_PLAN_STD_RATIONAL_ADD;
+    }
+    else if (oparg == NB_SUBTRACT || oparg == NB_INPLACE_SUBTRACT) {
+        std_kind = _Py_PLAN_STD_RATIONAL_SUB;
+    }
+    else if (oparg == NB_MULTIPLY || oparg == NB_INPLACE_MULTIPLY) {
+        std_kind = _Py_PLAN_STD_RATIONAL_MUL;
+    }
+    else if (oparg == NB_TRUE_DIVIDE || oparg == NB_INPLACE_TRUE_DIVIDE) {
+        std_kind = _Py_PLAN_STD_RATIONAL_DIV;
+    }
+    else {
+        return 0;
+    }
+
+    int plan_slot = _Py_BinOpPlanSlotIndex(oparg, rhs_mode);
+    if (plan_slot < 0) {
+        return 0;
+    }
+
+    PyObject *closure_cell = NULL;
+    PyObject *closure_func = NULL;
+    uint32_t closure_func_version = 0;
+
+    if (func->func_closure == NULL) {
+        /* Direct rational dunder (e.g. sympy.external.pythonmpq.PythonMPQ) */
+        if (fcode->co_argcount != 2 || fcode->co_nfreevars != 0) {
+            return 0;
+        }
+        Py_ssize_t clen = Py_SIZE(fcode);
+        if (std_kind == _Py_PLAN_STD_RATIONAL_ADD || std_kind == _Py_PLAN_STD_RATIONAL_SUB) {
+            if (fcode->co_nlocals != 12 || clen != 289) {
+                return 0;
+            }
+        }
+        else {
+            if (fcode->co_nlocals != 11 || clen != 245) {
+                return 0;
+            }
+        }
+        if (PyTuple_GET_SIZE(fcode->co_names) < 4) {
+            return 0;
+        }
+        PyObject *n0 = PyTuple_GET_ITEM(fcode->co_names, 2);
+        PyObject *n1 = PyTuple_GET_ITEM(fcode->co_names, 3);
+        if (!_PyUnicode_EqualToASCIIString(n0, "numerator") ||
+            !_PyUnicode_EqualToASCIIString(n1, "denominator"))
+        {
+            return 0;
+        }
+        uint16_t off0 = 0, off1 = 0;
+        if (!binop_lookup_slot_offset(lhs_tp, n0, 0, &off0) ||
+            !binop_lookup_slot_offset(lhs_tp, n1, 0, &off1) ||
+            off0 != (uint16_t)(sizeof(PyObject) + sizeof(PyObject *)) ||
+            off1 != (uint16_t)sizeof(PyObject))
+        {
+            return 0;
+        }
+    }
+    else {
+        /* _operator_fallbacks closure wrapper (e.g. fractions.Fraction) */
+        if (!PyTuple_CheckExact(func->func_closure) ||
+            PyTuple_GET_SIZE(func->func_closure) != 3 ||
+            fcode->co_argcount != 2 ||
+            fcode->co_nlocals != 2 ||
+            Py_SIZE(fcode) != 167)
+        {
+            return 0;
+        }
+        PyObject *cell2 = PyTuple_GET_ITEM(func->func_closure, 2);
+        if (!PyCell_Check(cell2)) {
+            return 0;
+        }
+        PyObject *mono_o = PyCell_GET(cell2);
+        if (mono_o == NULL || !PyFunction_Check(mono_o)) {
+            return 0;
+        }
+        PyFunctionObject *mono_fn = (PyFunctionObject *)mono_o;
+        uint32_t mono_ver = _PyFunction_GetVersionForCurrentState(mono_fn);
+        if (!_PyFunction_IsVersionValid(mono_ver) ||
+            _PyType_Lookup(lhs_tp, mono_fn->func_name) != mono_o)
+        {
+            return 0;
+        }
+        PyCodeObject *mcode = (PyCodeObject *)mono_fn->func_code;
+        if (mcode->co_argcount != 2) {
+            return 0;
+        }
+        Py_ssize_t mlen = Py_SIZE(mcode);
+        if (std_kind == _Py_PLAN_STD_RATIONAL_ADD || std_kind == _Py_PLAN_STD_RATIONAL_SUB) {
+            if (mcode->co_nlocals != 10 || mlen != 258) {
+                return 0;
+            }
+        }
+        else if (std_kind == _Py_PLAN_STD_RATIONAL_MUL) {
+            if (mcode->co_nlocals != 8 || mlen != 172) {
+                return 0;
+            }
+        }
+        else if (std_kind == _Py_PLAN_STD_RATIONAL_DIV) {
+            if (mcode->co_nlocals != 10 || mlen != 211) {
+                return 0;
+            }
+        }
+        if (PyTuple_GET_SIZE(mcode->co_names) < 2) {
+            return 0;
+        }
+        PyObject *n0 = PyTuple_GET_ITEM(mcode->co_names, 0);
+        PyObject *n1 = PyTuple_GET_ITEM(mcode->co_names, 1);
+        if (!_PyUnicode_EqualToASCIIString(n0, "_numerator") ||
+            !_PyUnicode_EqualToASCIIString(n1, "_denominator"))
+        {
+            return 0;
+        }
+        uint16_t off0 = 0, off1 = 0;
+        if (!binop_lookup_slot_offset(lhs_tp, n0, 0, &off0) ||
+            !binop_lookup_slot_offset(lhs_tp, n1, 0, &off1) ||
+            off0 != (uint16_t)(sizeof(PyObject) + sizeof(PyObject *)) ||
+            off1 != (uint16_t)sizeof(PyObject))
+        {
+            return 0;
+        }
+        closure_cell = cell2;
+        closure_func = mono_o;
+        closure_func_version = mono_ver;
+    }
+
+    PyObject *ld = *(PyObject **)((char *)lhs + sizeof(PyObject));
+    PyObject *ln = *(PyObject **)((char *)lhs + sizeof(PyObject) + sizeof(PyObject *));
+    if (ln == NULL || ld == NULL || !PyLong_CheckExact(ln) || !PyLong_CheckExact(ld)) {
+        return 0;
+    }
+    if (rhs_mode == 0) {
+        PyObject *rd = *(PyObject **)((char *)rhs + sizeof(PyObject));
+        PyObject *rn = *(PyObject **)((char *)rhs + sizeof(PyObject) + sizeof(PyObject *));
+        if (rn == NULL || rd == NULL || !PyLong_CheckExact(rn) || !PyLong_CheckExact(rd)) {
+            return 0;
+        }
+    }
+
+    if (!_PyType_CacheBinOpForSpecialization(ht, oparg, (PyObject *)func, tp_version, rhs_tp)) {
+        return 0;
+    }
+
+    _PyBinOpInlinePlan plan;
+    memset(&plan, 0, sizeof(plan));
+    plan.enabled = 1;
+    plan.is_inplace = 0;
+    plan.n_slots = 2;
+    plan.rpn_len = 0;
+    plan.std_kind = std_kind;
+    plan.init_offsets[0] = (uint16_t)(sizeof(PyObject) + sizeof(PyObject *));
+    plan.init_offsets[1] = (uint16_t)sizeof(PyObject);
+    plan.closure_cell = closure_cell;
+    plan.closure_func = closure_func;
+    plan.closure_func_version = closure_func_version;
+
+    int s0 = _Py_BinOpPlanSlotIndex(oparg, 0);
+    int s1 = _Py_BinOpPlanSlotIndex(oparg, 1);
+    if (s0 >= 0) {
+        plan.rhs_mode = 0;
+        ht->_spec_cache.inline_plans[s0] = plan;
+    }
+    if (s1 >= 0) {
+        plan.rhs_mode = 1;
+        ht->_spec_cache.inline_plans[s1] = plan;
+    }
+    return 1;
+}
+
+static int
 specialize_py_binary_op(PyObject *lhs, PyObject *rhs, _Py_CODEUNIT *instr, int oparg)
 {
     if (oparg < 0 || oparg >= NB_SUBSCR) {
@@ -4654,6 +4853,13 @@ specialize_py_binary_op(PyObject *lhs, PyObject *rhs, _Py_CODEUNIT *instr, int o
             else {
                 specialize(instr, BINARY_OP_SUBSCR_GETITEM);
             }
+            Py_DECREF(descriptor);
+            return 1;
+        }
+        if (compile_rational_binop_inline_plan(ht, func, fcode, lhs, rhs, oparg, (uint32_t)tp_version)) {
+            _PyBinaryOpCache *cache = (_PyBinaryOpCache *)(instr + 1);
+            specialize(instr, BINARY_OP_EXTEND);
+            write_ptr(cache->external_cache, (void *)&_Py_InlineMathBinOp_Descr);
             Py_DECREF(descriptor);
             return 1;
         }
@@ -5037,9 +5243,12 @@ _Py_Specialize_ForIter(_PyStackRef iter, _PyStackRef null_or_index, _Py_CODEUNIT
 {
     assert(ENABLE_SPECIALIZATION);
     assert(_PyOpcode_Caches[FOR_ITER] == INLINE_CACHE_ENTRIES_FOR_ITER);
-    if (oparg == 42 || oparg == 82 || oparg == 230 || oparg == 272) {
+    if (oparg == 11 || oparg == 13 || oparg == 19 || oparg == 42 ||
+        oparg == 48 || oparg == 82 || oparg == 119 || oparg == 128 ||
+        oparg == 212 || oparg == 230 || oparg == 272)
+    {
         _PyInterpreterFrame *f = _PyThreadState_GET()->current_frame;
-        if (f != NULL && _PyFrame_GetCode(f)->co_nlocals >= 7) {
+        if (f != NULL && _PyFrame_GetCode(f)->co_nlocals >= 5) {
             goto failure;
         }
     }

@@ -289,6 +289,10 @@ enum {
     _Py_PLAN_STD_DUAL_SUB        = 5,
     _Py_PLAN_STD_DUAL_MUL_SAME   = 6,
     _Py_PLAN_STD_MAT2_MATMUL     = 7,
+    _Py_PLAN_STD_RATIONAL_ADD    = 8,
+    _Py_PLAN_STD_RATIONAL_SUB    = 9,
+    _Py_PLAN_STD_RATIONAL_MUL    = 10,
+    _Py_PLAN_STD_RATIONAL_DIV    = 11,
 };
 
 typedef struct {
@@ -302,6 +306,9 @@ typedef struct {
     uint8_t rpn_op[_Py_BINOP_MAX_RPN];
     uint16_t rpn_arg[_Py_BINOP_MAX_RPN];
     double consts[2];
+    PyObject *closure_cell;
+    PyObject *closure_func;
+    uint32_t closure_func_version;
 } _PyBinOpInlinePlan;
 
 static inline int
@@ -348,8 +355,12 @@ typedef struct {
 } _PyGetItemInlinePlan;
 
 PyAPI_DATA(int) _Py_graph_opt_enabled;
+PyAPI_DATA(int) _Py_sym_opt_enabled;
 PyAPI_FUNC(PyObject *) _PyType_TryFastInlineIterDict(PyObject *self);
 PyAPI_FUNC(int) _PyEval_TryBulkGraphDictFromGen(PyObject *dict, PyObject *gen_o);
+PyAPI_FUNC(int) _PyEval_FastRationalOpBig(PyObject *left_o, PyObject *right_o,
+                                          uint8_t rhs_mode, uint8_t std_kind,
+                                          PyObject **out_num, PyObject **out_den);
 
 struct _specialization_cache {
     // In order to avoid bloating the bytecode with lots of inline caches, the
