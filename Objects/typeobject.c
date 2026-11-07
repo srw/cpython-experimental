@@ -2462,7 +2462,7 @@ type_call(PyObject *self, PyObject *args, PyObject *kwds)
         return NULL;
     }
 
-    if (_Py_datamodel_opt_enabled && !tstate->c_tracefunc && !tstate->c_profilefunc) {
+    if ((_Py_datamodel_opt_enabled || _Py_pyparsing_opt_enabled) && !tstate->c_tracefunc && !tstate->c_profilefunc) {
         obj = _PyEval_TryFastTypeCall(type, args, kwds);
         if (obj != NULL || _PyErr_Occurred(tstate)) {
             return obj;

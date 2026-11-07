@@ -1842,6 +1842,9 @@ specialize_py_call(PyFunctionObject *func, _Py_CODEUNIT *instr, int nargs,
         else if (_PyEval_IsJinjaFastCall((PyObject *)func)) {
             opcode = bound_method ? CALL_BOUND_METHOD_GENERAL : CALL_PY_GENERAL;
         }
+        else if (_PyEval_IsPyparsingFastCall((PyObject *)func)) {
+            opcode = bound_method ? CALL_BOUND_METHOD_GENERAL : CALL_PY_GENERAL;
+        }
         else {
             opcode =
                 bound_method ? CALL_BOUND_METHOD_EXACT_ARGS : CALL_PY_EXACT_ARGS;
@@ -3587,6 +3590,16 @@ static _PyBinaryOpSpecializationDescr _Py_MpmathBinOp_Descr = {
     .result_unique = 4,
 };
 
+static _PyBinaryOpSpecializationDescr _Py_PyparsingBinOp_Descr = {
+    .oparg = 0,
+    .lhs_type = NULL,
+    .rhs_type = NULL,
+    .guard = binop_inline_math_guard_fallback,
+    .action = binop_inline_math_action_fallback,
+    .result_type = NULL,
+    .result_unique = 5,
+};
+
 static int
 binop_lookup_slot_offset(PyTypeObject *tp, PyObject *attr_name, int is_store, uint16_t *out_offset)
 {
@@ -5030,6 +5043,10 @@ _Py_Specialize_BinaryOp(_PyStackRef lhs_st, _PyStackRef rhs_st, _Py_CODEUNIT *in
                         specialize(instr, BINARY_OP_EXTEND);
                         write_ptr(cache->external_cache, (void *)&_Py_MpmathBinOp_Descr);
                     }
+                    else if (_PyEval_PyparsingBinOpGuard(lhs, rhs, NB_SUBSCR)) {
+                        specialize(instr, BINARY_OP_EXTEND);
+                        write_ptr(cache->external_cache, (void *)&_Py_PyparsingBinOp_Descr);
+                    }
                     else {
                         specialize(instr, BINARY_OP_SUBSCR_GETITEM);
                     }
@@ -5044,6 +5061,12 @@ _Py_Specialize_BinaryOp(_PyStackRef lhs_st, _PyStackRef rhs_st, _Py_CODEUNIT *in
     if (_PyEval_MpmathBinOpGuard(lhs, rhs, oparg)) {
         specialize(instr, BINARY_OP_EXTEND);
         write_ptr(cache->external_cache, (void *)&_Py_MpmathBinOp_Descr);
+        return;
+    }
+
+    if (_PyEval_PyparsingBinOpGuard(lhs, rhs, oparg)) {
+        specialize(instr, BINARY_OP_EXTEND);
+        write_ptr(cache->external_cache, (void *)&_Py_PyparsingBinOp_Descr);
         return;
     }
 
@@ -7029,9 +7052,22 @@ dm_alloc_and_store_fields(PyTypeObject *tp, const _PyDataModelPlan *plan, PyObje
     return obj;
 }
 
+static PyObject *pyparsing_try_fast_type_call(PyTypeObject *tp, PyObject *args, PyObject *kwds);
+static PyObject *pyparsing_try_fast_type_pos_call(PyTypeObject *tp, PyObject *const *args, Py_ssize_t nargs);
+static PyObject *pyparsing_try_fast_type_kw_call(PyTypeObject *tp, PyObject *const *args, Py_ssize_t total_args, PyObject *kwnames);
+
 PyObject *
 _PyEval_TryFastTypeCall(PyTypeObject *tp, PyObject *args, PyObject *kwds)
 {
+    if (_Py_pyparsing_opt_enabled) {
+        PyObject *pp_res = pyparsing_try_fast_type_call(tp, args, kwds);
+        if (pp_res != NULL || PyErr_Occurred()) {
+            return pp_res;
+        }
+    }
+    if (!_Py_datamodel_opt_enabled) {
+        return NULL;
+    }
     const _PyDataModelPlan *plan = _PyEval_GetOrCompileDataModelPlan(tp);
     if (plan == NULL || !plan->init_valid) {
         return NULL;
@@ -7094,6 +7130,15 @@ _PyEval_TryFastTypeCall(PyTypeObject *tp, PyObject *args, PyObject *kwds)
 PyObject *
 _PyEval_TryFastTypePosCall(PyTypeObject *tp, PyObject *const *args, Py_ssize_t nargs)
 {
+    if (_Py_pyparsing_opt_enabled) {
+        PyObject *pp_res = pyparsing_try_fast_type_pos_call(tp, args, nargs);
+        if (pp_res != NULL || PyErr_Occurred()) {
+            return pp_res;
+        }
+    }
+    if (!_Py_datamodel_opt_enabled) {
+        return NULL;
+    }
     const _PyDataModelPlan *plan = _PyEval_GetOrCompileDataModelPlan(tp);
     if (plan == NULL || !plan->init_valid) {
         return NULL;
@@ -7130,6 +7175,15 @@ _PyEval_TryFastTypePosCall(PyTypeObject *tp, PyObject *const *args, Py_ssize_t n
 PyObject *
 _PyEval_TryFastTypeKwCall(PyTypeObject *tp, PyObject *const *args, Py_ssize_t total_args, PyObject *kwnames)
 {
+    if (_Py_pyparsing_opt_enabled) {
+        PyObject *pp_res = pyparsing_try_fast_type_kw_call(tp, args, total_args, kwnames);
+        if (pp_res != NULL || PyErr_Occurred()) {
+            return pp_res;
+        }
+    }
+    if (!_Py_datamodel_opt_enabled) {
+        return NULL;
+    }
     const _PyDataModelPlan *plan = _PyEval_GetOrCompileDataModelPlan(tp);
     if (plan == NULL || !plan->init_valid || !PyTuple_CheckExact(kwnames)) {
         return NULL;
@@ -13171,6 +13225,3322 @@ _PyEval_TryFastJinjaCall(PyObject *callable, PyObject *const *args,
             return NULL;
     }
 }
+
+/* =========================================================================
+ * Ecosystem #5: pyparsing 3.3.3 — Combinator Grammars & Recursive-Descent
+ * ========================================================================= */
+
+int _Py_pyparsing_opt_enabled = 1;
+
+enum {
+    PP_FUNC_NONE = 0,
+    PP_FUNC_PE_PARSE_NO_CACHE = 1,
+    PP_FUNC_PE_PARSE_STRING = 2,
+    PP_FUNC_PR_AS_LIST = 3,
+    PP_FUNC_PR_AS_DICT = 4,
+    PP_FUNC_PR_HASKEYS = 5,
+    PP_FUNC_PR_GET = 6,
+    PP_FUNC_PR_COPY = 7,
+};
+
+#define PP_NUM_ELEM_TYPES 26
+
+typedef struct {
+    PyTypeObject *tp;
+    uint32_t tp_ver;
+    PyCodeObject *parseImpl_code;
+    uint32_t parseImpl_ver;
+    PyCodeObject *postParse_code;
+    uint32_t postParse_ver;
+} _PPElemTypeCache;
+
+typedef struct {
+    int initialized;
+    PyObject *mod_core;
+    PyObject *mod_results;
+
+    /* pyparsing.results types & version tags */
+    PyTypeObject *ParseResults_type;
+    uint32_t pr_tp_ver;
+    PyCodeObject *fn_pr_new_code;
+    uint32_t fn_pr_new_ver;
+    PyCodeObject *fn_pr_init_code;
+    uint32_t fn_pr_init_ver;
+    PyCodeObject *fn_pr_iadd_code;
+    uint32_t fn_pr_iadd_ver;
+    PyCodeObject *fn_pr_add_code;
+    uint32_t fn_pr_add_ver;
+    PyCodeObject *fn_pr_getitem_code;
+    uint32_t fn_pr_getitem_ver;
+    PyCodeObject *fn_pr_bool_code;
+    uint32_t fn_pr_bool_ver;
+    PyCodeObject *fn_pr_as_list_code;
+    uint32_t fn_pr_as_list_ver;
+    PyCodeObject *fn_pr_as_dict_code;
+    uint32_t fn_pr_as_dict_ver;
+    PyCodeObject *fn_pr_haskeys_code;
+    uint32_t fn_pr_haskeys_ver;
+    PyCodeObject *fn_pr_get_code;
+    uint32_t fn_pr_get_ver;
+    PyCodeObject *fn_pr_copy_code;
+    uint32_t fn_pr_copy_ver;
+
+    Py_ssize_t pr_name_offset;
+    Py_ssize_t pr_parent_offset;
+    Py_ssize_t pr_all_names_offset;
+    Py_ssize_t pr_modal_offset;
+    Py_ssize_t pr_toklist_offset;
+    Py_ssize_t pr_tokdict_offset;
+
+    PyTypeObject *PRWithOffset_type;
+    uint32_t prwo_tp_ver;
+    Py_ssize_t prwo_tup_offset;
+
+    /* pyparsing.core types & version tags */
+    PyTypeObject *ParserElement_type;
+    uint32_t pe_tp_ver;
+    PyCodeObject *fn_pe_parseNoCache_code;
+    uint32_t fn_pe_parseNoCache_ver;
+    PyCodeObject *fn_pe_parse_string_code;
+    uint32_t fn_pe_parse_string_ver;
+    PyCodeObject *fn_pe_preParse_code;
+    uint32_t fn_pe_preParse_ver;
+    PyCodeObject *fn_pe_postParse_code;
+    uint32_t fn_pe_postParse_ver;
+    PyCodeObject *fn_pe_reset_cache_code;
+    uint32_t fn_pe_reset_cache_ver;
+    PyCodeObject *fn_trim_arity_wrapper_code;
+
+    PyTypeObject *Literal_type;
+    uint32_t lit_tp_ver;
+    PyTypeObject *SingleCharLiteral_type;
+    uint32_t sclit_tp_ver;
+    PyTypeObject *Keyword_type;
+    uint32_t kw_tp_ver;
+    PyTypeObject *CaselessLiteral_type;
+    uint32_t clit_tp_ver;
+    PyTypeObject *CaselessKeyword_type;
+    uint32_t ckw_tp_ver;
+    PyTypeObject *Word_type;
+    uint32_t word_tp_ver;
+    PyCodeObject *fn_word_parseImpl_regex_code;
+    uint32_t fn_word_parseImpl_regex_ver;
+    PyCodeObject *fn_word_parseImpl_code;
+    uint32_t fn_word_parseImpl_ver;
+    PyTypeObject *Regex_type;
+    uint32_t regex_tp_ver;
+    PyTypeObject *QuotedString_type;
+    uint32_t qs_tp_ver;
+    PyTypeObject *CharsNotIn_type;
+    uint32_t cni_tp_ver;
+    PyTypeObject *Char_type;
+    uint32_t char_tp_ver;
+    PyTypeObject *White_type;
+    uint32_t white_tp_ver;
+    PyTypeObject *Empty_type;
+    uint32_t empty_tp_ver;
+    PyTypeObject *NoMatch_type;
+    uint32_t nomatch_tp_ver;
+
+    PyTypeObject *And_type;
+    uint32_t and_tp_ver;
+    PyTypeObject *MatchFirst_type;
+    uint32_t mf_tp_ver;
+    PyTypeObject *Opt_type;
+    uint32_t opt_tp_ver;
+    PyTypeObject *ZeroOrMore_type;
+    uint32_t zom_tp_ver;
+    PyTypeObject *OneOrMore_type;
+    uint32_t oom_tp_ver;
+    PyTypeObject *NotAny_type;
+    uint32_t notany_tp_ver;
+    PyTypeObject *FollowedBy_type;
+    uint32_t fb_tp_ver;
+    PyTypeObject *Suppress_type;
+    uint32_t sup_tp_ver;
+    PyTypeObject *Group_type;
+    uint32_t grp_tp_ver;
+    PyTypeObject *Combine_type;
+    uint32_t comb_tp_ver;
+    PyTypeObject *TokenConverter_type;
+    uint32_t tc_tp_ver;
+    PyTypeObject *DelimitedList_type;
+    uint32_t dl_tp_ver;
+    PyTypeObject *Forward_type;
+    uint32_t fwd_tp_ver;
+    PyTypeObject *NullToken_type;
+
+    _PPElemTypeCache elem_types[PP_NUM_ELEM_TYPES];
+
+    PyTypeObject *ParseException_type;
+    uint32_t pexc_tp_ver;
+    PyTypeObject *ParseBaseException_type;
+
+    /* Interned attribute names */
+    PyObject *str__parse;
+    PyObject *str_preParse;
+    PyObject *str_parseImpl;
+    PyObject *str_postParse;
+    PyObject *str_debug;
+    PyObject *str_failAction;
+    PyObject *str_ignoreExprs;
+    PyObject *str_callPreparse;
+    PyObject *str_skipWhitespace;
+    PyObject *str_whiteChars;
+    PyObject *str_parseAction;
+    PyObject *str_callDuringTry;
+    PyObject *str_resultsName;
+    PyObject *str_saveAsList;
+    PyObject *str_modalResults;
+    PyObject *str_mayReturnEmpty;
+    PyObject *str__may_return_empty;
+    PyObject *str_mayIndexError;
+    PyObject *str_errmsg;
+    PyObject *str_match;
+    PyObject *str_matchLen;
+    PyObject *str_returnString;
+    PyObject *str_ident_chars;
+    PyObject *str_caseless;
+    PyObject *str_caselessmatch;
+    PyObject *str_multiline;
+    PyObject *str_init_chars;
+    PyObject *str_bodyChars;
+    PyObject *str_minLen;
+    PyObject *str_maxLen;
+    PyObject *str_asKeyword;
+    PyObject *str_re;
+    PyObject *str__re;
+    PyObject *str_re_match;
+    PyObject *str_asGroupList;
+    PyObject *str_asMatch;
+    PyObject *str_groupindex;
+    PyObject *str_groupdict;
+    PyObject *str_end;
+    PyObject *str_notCharsSet;
+    PyObject *str_first_quote_char;
+    PyObject *str_quote_char_len;
+    PyObject *str_end_quote_char;
+    PyObject *str_end_quote_char_len;
+    PyObject *str_unquote_results;
+    PyObject *str_convert_whitespace_escapes;
+    PyObject *str_has_esc_char;
+    PyObject *str_esc_char;
+    PyObject *str_esc_quote;
+    PyObject *str_exprs;
+    PyObject *str_expr;
+    PyObject *str_not_ender;
+    PyObject *str_max_count;
+    PyObject *str__asPythonList;
+    PyObject *str_joinString;
+    PyObject *str_streamlined;
+    PyObject *str_keepTabs;
+    PyObject *str_expandtabs;
+    PyObject *str__packratEnabled;
+    PyObject *str__left_recursion_enabled;
+    PyObject *str_verbose_stacktrace;
+    PyObject *str_reset_cache;
+    PyObject *str_loc;
+    PyObject *str_msg;
+    PyObject *str_parser_element;
+    PyObject *str_aslist;
+    PyObject *str_asList;
+    PyObject *str_modal;
+    PyObject *str_name;
+    PyObject *str_toklist;
+    PyObject *str_parse_all;
+    PyObject *str_parseAll;
+    PyObject *str_flatten;
+    PyObject *str_key;
+    PyObject *str_default_value;
+    PyObject *str_defaultValue;
+    PyObject *str_matchWhite;
+} _PyparsingCache;
+
+static _PyparsingCache _pp_cache = {0};
+
+static int
+pp_get_member_offset(PyTypeObject *tp, const char *attr_name, Py_ssize_t *out_offset)
+{
+    PyObject *name = PyUnicode_InternFromString(attr_name);
+    if (name == NULL) {
+        PyErr_Clear();
+        return -1;
+    }
+    PyObject *descr = _PyType_Lookup(tp, name);
+    Py_DECREF(name);
+    if (descr == NULL || !Py_IS_TYPE(descr, &PyMemberDescr_Type)) {
+        return -1;
+    }
+    *out_offset = ((PyMemberDescrObject *)descr)->d_member->offset;
+    return 0;
+}
+
+static int
+pp_get_method_code_ver(PyTypeObject *tp, const char *attr_name,
+                       PyCodeObject **out_code, uint32_t *out_ver)
+{
+    PyObject *fn = PyObject_GetAttrString((PyObject *)tp, attr_name);
+    if (fn == NULL) {
+        PyErr_Clear();
+        return -1;
+    }
+    if (!PyFunction_Check(fn)) {
+        Py_DECREF(fn);
+        return -1;
+    }
+    *out_code = (PyCodeObject *)PyFunction_GET_CODE(fn);
+    *out_ver = _PyFunction_GetVersionForCurrentState((PyFunctionObject *)fn);
+    Py_DECREF(fn);
+    return 0;
+}
+
+static int
+pp_get_type_attr(PyObject *mod, const char *name, PyTypeObject **out_tp, uint32_t *out_ver)
+{
+    PyObject *obj = PyObject_GetAttrString(mod, name);
+    if (obj == NULL) {
+        PyErr_Clear();
+        return -1;
+    }
+    if (!PyType_Check(obj)) {
+        Py_DECREF(obj);
+        return -1;
+    }
+    (void)_PyType_Lookup((PyTypeObject *)obj, &_Py_ID(__init__));
+    if (((PyTypeObject *)obj)->tp_version_tag == 0) {
+        Py_DECREF(obj);
+        return -1;
+    }
+    Py_XSETREF(*out_tp, (PyTypeObject *)obj);
+    *out_ver = ((PyTypeObject *)obj)->tp_version_tag;
+    return 0;
+}
+
+static inline PyObject *
+pp_get_inst_attr(PyObject *obj, PyObject *interned_name)
+{
+    PyTypeObject *tp = Py_TYPE(obj);
+    if ((tp->tp_flags & Py_TPFLAGS_INLINE_VALUES) &&
+        _PyObject_InlineValues(obj)->valid)
+    {
+        PyDictKeysObject *keys = ((PyHeapTypeObject *)tp)->ht_cached_keys;
+        if (keys != NULL) {
+            Py_ssize_t ix = _PyDictKeys_StringLookup(keys, interned_name);
+            if (ix >= 0) {
+                return _PyObject_InlineValues(obj)->values[ix];
+            }
+            return NULL;
+        }
+    }
+    if (tp->tp_flags & Py_TPFLAGS_MANAGED_DICT) {
+        PyDictObject *dict = _PyObject_GetManagedDict(obj);
+        if (dict != NULL) {
+            return PyDict_GetItem((PyObject *)dict, interned_name);
+        }
+        return NULL;
+    }
+    PyObject **dictptr = _PyObject_GetDictPtr(obj);
+    if (dictptr != NULL && *dictptr != NULL && PyDict_CheckExact(*dictptr)) {
+        return PyDict_GetItem(*dictptr, interned_name);
+    }
+    return NULL;
+}
+
+#define PP_INTERN(field, lit) \
+    do { \
+        if (C->field == NULL) { \
+            C->field = PyUnicode_InternFromString(lit); \
+            if (C->field == NULL) { PyErr_Clear(); return NULL; } \
+        } \
+    } while (0)
+
+static _PyparsingCache *
+pp_ensure_cache(void)
+{
+    _PyparsingCache *C = &_pp_cache;
+    if (C->initialized > 0) {
+        return C;
+    }
+    if (C->initialized < 0 || Py_IsFinalizing()) {
+        return NULL;
+    }
+    PyInterpreterState *interp = _PyInterpreterState_GET();
+    if (interp == NULL || interp->imports.modules == NULL ||
+        !PyDict_CheckExact(interp->imports.modules))
+    {
+        return NULL;
+    }
+    PyObject *modules = interp->imports.modules;
+    PyObject *mod_core = PyDict_GetItemString(modules, "pyparsing.core");
+    PyObject *mod_results = PyDict_GetItemString(modules, "pyparsing.results");
+    if (mod_core == NULL || mod_results == NULL) {
+        return NULL;
+    }
+    /* Wait until pyparsing.core has finished executing its module body */
+    PyObject *core_dict = PyModule_GetDict(mod_core);
+    if (core_dict == NULL || PyDict_GetItemString(core_dict, "_builtin_exprs") == NULL) {
+        return NULL;
+    }
+
+    if (pp_get_type_attr(mod_results, "ParseResults", &C->ParseResults_type, &C->pr_tp_ver) < 0 ||
+        pp_get_type_attr(mod_results, "_ParseResultsWithOffset", &C->PRWithOffset_type, &C->prwo_tp_ver) < 0)
+    {
+        return NULL;
+    }
+    if (C->ParseResults_type->tp_dictoffset != 0 ||
+        C->PRWithOffset_type->tp_dictoffset != 0)
+    {
+        return NULL;
+    }
+    if (pp_get_member_offset(C->ParseResults_type, "_name", &C->pr_name_offset) < 0 ||
+        pp_get_member_offset(C->ParseResults_type, "_parent", &C->pr_parent_offset) < 0 ||
+        pp_get_member_offset(C->ParseResults_type, "_all_names", &C->pr_all_names_offset) < 0 ||
+        pp_get_member_offset(C->ParseResults_type, "_modal", &C->pr_modal_offset) < 0 ||
+        pp_get_member_offset(C->ParseResults_type, "_toklist", &C->pr_toklist_offset) < 0 ||
+        pp_get_member_offset(C->ParseResults_type, "_tokdict", &C->pr_tokdict_offset) < 0 ||
+        pp_get_member_offset(C->PRWithOffset_type, "tup", &C->prwo_tup_offset) < 0)
+    {
+        return NULL;
+    }
+    if (pp_get_method_code_ver(C->ParseResults_type, "__new__", &C->fn_pr_new_code, &C->fn_pr_new_ver) < 0 ||
+        pp_get_method_code_ver(C->ParseResults_type, "__init__", &C->fn_pr_init_code, &C->fn_pr_init_ver) < 0 ||
+        pp_get_method_code_ver(C->ParseResults_type, "__iadd__", &C->fn_pr_iadd_code, &C->fn_pr_iadd_ver) < 0 ||
+        pp_get_method_code_ver(C->ParseResults_type, "__add__", &C->fn_pr_add_code, &C->fn_pr_add_ver) < 0 ||
+        pp_get_method_code_ver(C->ParseResults_type, "__getitem__", &C->fn_pr_getitem_code, &C->fn_pr_getitem_ver) < 0 ||
+        pp_get_method_code_ver(C->ParseResults_type, "__bool__", &C->fn_pr_bool_code, &C->fn_pr_bool_ver) < 0 ||
+        pp_get_method_code_ver(C->ParseResults_type, "as_list", &C->fn_pr_as_list_code, &C->fn_pr_as_list_ver) < 0 ||
+        pp_get_method_code_ver(C->ParseResults_type, "as_dict", &C->fn_pr_as_dict_code, &C->fn_pr_as_dict_ver) < 0 ||
+        pp_get_method_code_ver(C->ParseResults_type, "haskeys", &C->fn_pr_haskeys_code, &C->fn_pr_haskeys_ver) < 0 ||
+        pp_get_method_code_ver(C->ParseResults_type, "get", &C->fn_pr_get_code, &C->fn_pr_get_ver) < 0 ||
+        pp_get_method_code_ver(C->ParseResults_type, "copy", &C->fn_pr_copy_code, &C->fn_pr_copy_ver) < 0)
+    {
+        return NULL;
+    }
+
+    if (pp_get_type_attr(mod_core, "ParserElement", &C->ParserElement_type, &C->pe_tp_ver) < 0 ||
+        pp_get_type_attr(mod_core, "Literal", &C->Literal_type, &C->lit_tp_ver) < 0 ||
+        pp_get_type_attr(mod_core, "_SingleCharLiteral", &C->SingleCharLiteral_type, &C->sclit_tp_ver) < 0 ||
+        pp_get_type_attr(mod_core, "Keyword", &C->Keyword_type, &C->kw_tp_ver) < 0 ||
+        pp_get_type_attr(mod_core, "CaselessLiteral", &C->CaselessLiteral_type, &C->clit_tp_ver) < 0 ||
+        pp_get_type_attr(mod_core, "CaselessKeyword", &C->CaselessKeyword_type, &C->ckw_tp_ver) < 0 ||
+        pp_get_type_attr(mod_core, "Word", &C->Word_type, &C->word_tp_ver) < 0 ||
+        pp_get_type_attr(mod_core, "Regex", &C->Regex_type, &C->regex_tp_ver) < 0 ||
+        pp_get_type_attr(mod_core, "QuotedString", &C->QuotedString_type, &C->qs_tp_ver) < 0 ||
+        pp_get_type_attr(mod_core, "CharsNotIn", &C->CharsNotIn_type, &C->cni_tp_ver) < 0 ||
+        pp_get_type_attr(mod_core, "Char", &C->Char_type, &C->char_tp_ver) < 0 ||
+        pp_get_type_attr(mod_core, "White", &C->White_type, &C->white_tp_ver) < 0 ||
+        pp_get_type_attr(mod_core, "Empty", &C->Empty_type, &C->empty_tp_ver) < 0 ||
+        pp_get_type_attr(mod_core, "NoMatch", &C->NoMatch_type, &C->nomatch_tp_ver) < 0 ||
+        pp_get_type_attr(mod_core, "And", &C->And_type, &C->and_tp_ver) < 0 ||
+        pp_get_type_attr(mod_core, "MatchFirst", &C->MatchFirst_type, &C->mf_tp_ver) < 0 ||
+        pp_get_type_attr(mod_core, "Opt", &C->Opt_type, &C->opt_tp_ver) < 0 ||
+        pp_get_type_attr(mod_core, "ZeroOrMore", &C->ZeroOrMore_type, &C->zom_tp_ver) < 0 ||
+        pp_get_type_attr(mod_core, "OneOrMore", &C->OneOrMore_type, &C->oom_tp_ver) < 0 ||
+        pp_get_type_attr(mod_core, "NotAny", &C->NotAny_type, &C->notany_tp_ver) < 0 ||
+        pp_get_type_attr(mod_core, "FollowedBy", &C->FollowedBy_type, &C->fb_tp_ver) < 0 ||
+        pp_get_type_attr(mod_core, "Suppress", &C->Suppress_type, &C->sup_tp_ver) < 0 ||
+        pp_get_type_attr(mod_core, "Group", &C->Group_type, &C->grp_tp_ver) < 0 ||
+        pp_get_type_attr(mod_core, "Combine", &C->Combine_type, &C->comb_tp_ver) < 0 ||
+        pp_get_type_attr(mod_core, "TokenConverter", &C->TokenConverter_type, &C->tc_tp_ver) < 0 ||
+        pp_get_type_attr(mod_core, "DelimitedList", &C->DelimitedList_type, &C->dl_tp_ver) < 0 ||
+        pp_get_type_attr(mod_core, "Forward", &C->Forward_type, &C->fwd_tp_ver) < 0 ||
+        pp_get_type_attr(mod_core, "ParseException", &C->ParseException_type, &C->pexc_tp_ver) < 0)
+    {
+        return NULL;
+    }
+    uint32_t dummy_ver = 0;
+    if (pp_get_type_attr(mod_core, "ParseBaseException", &C->ParseBaseException_type, &dummy_ver) < 0 ||
+        pp_get_type_attr(mod_core, "_NullToken", &C->NullToken_type, &dummy_ver) < 0)
+    {
+        return NULL;
+    }
+
+    if (pp_get_method_code_ver(C->ParserElement_type, "_parseNoCache", &C->fn_pe_parseNoCache_code, &C->fn_pe_parseNoCache_ver) < 0 ||
+        pp_get_method_code_ver(C->ParserElement_type, "parse_string", &C->fn_pe_parse_string_code, &C->fn_pe_parse_string_ver) < 0 ||
+        pp_get_method_code_ver(C->ParserElement_type, "preParse", &C->fn_pe_preParse_code, &C->fn_pe_preParse_ver) < 0 ||
+        pp_get_method_code_ver(C->ParserElement_type, "postParse", &C->fn_pe_postParse_code, &C->fn_pe_postParse_ver) < 0 ||
+        pp_get_method_code_ver(C->ParserElement_type, "reset_cache", &C->fn_pe_reset_cache_code, &C->fn_pe_reset_cache_ver) < 0 ||
+        pp_get_method_code_ver(C->Word_type, "parseImpl_regex", &C->fn_word_parseImpl_regex_code, &C->fn_word_parseImpl_regex_ver) < 0 ||
+        pp_get_method_code_ver(C->Word_type, "parseImpl", &C->fn_word_parseImpl_code, &C->fn_word_parseImpl_ver) < 0)
+    {
+        return NULL;
+    }
+
+    /* Extract _trim_arity.<locals>.wrapper code object */
+    if (C->fn_trim_arity_wrapper_code == NULL) {
+        PyObject *trim_fn = PyObject_GetAttrString(mod_core, "_trim_arity");
+        if (trim_fn != NULL && PyFunction_Check(trim_fn)) {
+            PyCodeObject *tc = (PyCodeObject *)PyFunction_GET_CODE(trim_fn);
+            PyObject *consts = tc->co_consts;
+            for (Py_ssize_t i = 0; i < PyTuple_GET_SIZE(consts); i++) {
+                PyObject *item = PyTuple_GET_ITEM(consts, i);
+                if (PyCode_Check(item) &&
+                    PyUnicode_CompareWithASCIIString(((PyCodeObject *)item)->co_name, "wrapper") == 0)
+                {
+                    C->fn_trim_arity_wrapper_code = (PyCodeObject *)item;
+                    break;
+                }
+            }
+        }
+        Py_XDECREF(trim_fn);
+        PyErr_Clear();
+    }
+
+    PP_INTERN(str__parse, "_parse");
+    PP_INTERN(str_preParse, "preParse");
+    PP_INTERN(str_parseImpl, "parseImpl");
+    PP_INTERN(str_postParse, "postParse");
+    PP_INTERN(str_debug, "debug");
+    PP_INTERN(str_failAction, "failAction");
+    PP_INTERN(str_ignoreExprs, "ignoreExprs");
+    PP_INTERN(str_callPreparse, "callPreparse");
+    PP_INTERN(str_skipWhitespace, "skipWhitespace");
+    PP_INTERN(str_whiteChars, "whiteChars");
+    PP_INTERN(str_parseAction, "parseAction");
+    PP_INTERN(str_callDuringTry, "callDuringTry");
+    PP_INTERN(str_resultsName, "resultsName");
+    PP_INTERN(str_saveAsList, "saveAsList");
+    PP_INTERN(str_modalResults, "modalResults");
+    PP_INTERN(str_mayReturnEmpty, "mayReturnEmpty");
+    PP_INTERN(str__may_return_empty, "_may_return_empty");
+    PP_INTERN(str_mayIndexError, "mayIndexError");
+    PP_INTERN(str_errmsg, "errmsg");
+    PP_INTERN(str_match, "match");
+    PP_INTERN(str_matchLen, "matchLen");
+    PP_INTERN(str_returnString, "returnString");
+    PP_INTERN(str_ident_chars, "ident_chars");
+    PP_INTERN(str_caseless, "caseless");
+    PP_INTERN(str_caselessmatch, "caselessmatch");
+    PP_INTERN(str_multiline, "multiline");
+    PP_INTERN(str_init_chars, "init_chars");
+    PP_INTERN(str_bodyChars, "bodyChars");
+    PP_INTERN(str_minLen, "minLen");
+    PP_INTERN(str_maxLen, "maxLen");
+    PP_INTERN(str_asKeyword, "asKeyword");
+    PP_INTERN(str_re, "re");
+    PP_INTERN(str__re, "_re");
+    PP_INTERN(str_re_match, "re_match");
+    PP_INTERN(str_asGroupList, "asGroupList");
+    PP_INTERN(str_asMatch, "asMatch");
+    PP_INTERN(str_groupindex, "groupindex");
+    PP_INTERN(str_groupdict, "groupdict");
+    PP_INTERN(str_end, "end");
+    PP_INTERN(str_notCharsSet, "notCharsSet");
+    PP_INTERN(str_first_quote_char, "first_quote_char");
+    PP_INTERN(str_quote_char_len, "quote_char_len");
+    PP_INTERN(str_end_quote_char, "end_quote_char");
+    PP_INTERN(str_end_quote_char_len, "end_quote_char_len");
+    PP_INTERN(str_unquote_results, "unquote_results");
+    PP_INTERN(str_convert_whitespace_escapes, "convert_whitespace_escapes");
+    PP_INTERN(str_has_esc_char, "has_esc_char");
+    PP_INTERN(str_esc_char, "esc_char");
+    PP_INTERN(str_esc_quote, "esc_quote");
+    PP_INTERN(str_exprs, "exprs");
+    PP_INTERN(str_expr, "expr");
+    PP_INTERN(str_not_ender, "not_ender");
+    PP_INTERN(str_max_count, "max_count");
+    PP_INTERN(str__asPythonList, "_asPythonList");
+    PP_INTERN(str_joinString, "joinString");
+    PP_INTERN(str_streamlined, "streamlined");
+    PP_INTERN(str_keepTabs, "keepTabs");
+    PP_INTERN(str_expandtabs, "expandtabs");
+    PP_INTERN(str__packratEnabled, "_packratEnabled");
+    PP_INTERN(str__left_recursion_enabled, "_left_recursion_enabled");
+    PP_INTERN(str_verbose_stacktrace, "verbose_stacktrace");
+    PP_INTERN(str_reset_cache, "reset_cache");
+    PP_INTERN(str_loc, "loc");
+    PP_INTERN(str_msg, "msg");
+    PP_INTERN(str_parser_element, "parser_element");
+    PP_INTERN(str_aslist, "aslist");
+    PP_INTERN(str_asList, "asList");
+    PP_INTERN(str_modal, "modal");
+    PP_INTERN(str_name, "name");
+    PP_INTERN(str_toklist, "toklist");
+    PP_INTERN(str_parse_all, "parse_all");
+    PP_INTERN(str_parseAll, "parseAll");
+    PP_INTERN(str_flatten, "flatten");
+    PP_INTERN(str_key, "key");
+    PP_INTERN(str_default_value, "default_value");
+    PP_INTERN(str_defaultValue, "defaultValue");
+    PP_INTERN(str_matchWhite, "matchWhite");
+
+    PyTypeObject *all_elem_tps[PP_NUM_ELEM_TYPES] = {
+        C->And_type, C->Word_type, C->Literal_type,
+        C->SingleCharLiteral_type, C->Keyword_type, C->CaselessKeyword_type,
+        C->Suppress_type, C->Group_type, C->Combine_type,
+        C->MatchFirst_type, C->Opt_type, C->ZeroOrMore_type,
+        C->OneOrMore_type, C->Forward_type, C->Regex_type,
+        C->QuotedString_type, C->Char_type, C->CharsNotIn_type,
+        C->CaselessLiteral_type, C->NotAny_type, C->FollowedBy_type,
+        C->TokenConverter_type, C->DelimitedList_type, C->Empty_type,
+        C->NoMatch_type, C->White_type
+    };
+    for (int i = 0; i < PP_NUM_ELEM_TYPES; i++) {
+        PyTypeObject *etp = all_elem_tps[i];
+        C->elem_types[i].tp = etp;
+        C->elem_types[i].tp_ver = etp->tp_version_tag;
+        if (pp_get_method_code_ver(etp, "parseImpl",
+                                   &C->elem_types[i].parseImpl_code,
+                                   &C->elem_types[i].parseImpl_ver) < 0 ||
+            pp_get_method_code_ver(etp, "postParse",
+                                   &C->elem_types[i].postParse_code,
+                                   &C->elem_types[i].postParse_ver) < 0)
+        {
+            return NULL;
+        }
+    }
+    /* Force initial verification of ParserElement flags via pp_check_pe_flags */
+    C->pe_tp_ver = 0;
+
+    C->mod_core = mod_core;
+    C->mod_results = mod_results;
+    C->initialized = 1;
+    return C;
+}
+
+#undef PP_INTERN
+
+static inline int
+pp_check_func_match(PyObject *fn, PyCodeObject *exp_code, uint32_t exp_ver)
+{
+    return (fn != NULL && PyFunction_Check(fn) &&
+            PyFunction_GET_CODE(fn) == (PyObject *)exp_code &&
+            ((PyFunctionObject *)fn)->func_version == exp_ver);
+}
+
+static int
+pp_revalidate_elem_type(_PyparsingCache *C, _PPElemTypeCache *entry)
+{
+    PyTypeObject *tp = entry->tp;
+    if (!pp_check_func_match(_PyType_Lookup(tp, C->str__parse),
+                             C->fn_pe_parseNoCache_code, C->fn_pe_parseNoCache_ver) ||
+        !pp_check_func_match(_PyType_Lookup(tp, C->str_preParse),
+                             C->fn_pe_preParse_code, C->fn_pe_preParse_ver) ||
+        !pp_check_func_match(_PyType_Lookup(tp, C->str_parseImpl),
+                             entry->parseImpl_code, entry->parseImpl_ver) ||
+        !pp_check_func_match(_PyType_Lookup(tp, C->str_postParse),
+                             entry->postParse_code, entry->postParse_ver))
+    {
+        return 0;
+    }
+    if (tp->tp_version_tag != 0) {
+        entry->tp_ver = tp->tp_version_tag;
+    }
+    return 1;
+}
+
+static inline int
+pp_check_elem_type(_PyparsingCache *C, PyTypeObject *tp)
+{
+    for (int i = 0; i < PP_NUM_ELEM_TYPES; i++) {
+        if (C->elem_types[i].tp == tp) {
+            if (tp->tp_version_tag == C->elem_types[i].tp_ver &&
+                C->elem_types[i].tp_ver != 0)
+            {
+                return 1;
+            }
+            return pp_revalidate_elem_type(C, &C->elem_types[i]);
+        }
+    }
+    return 0;
+}
+
+static inline int
+pp_check_pe_flags(_PyparsingCache *C)
+{
+    PyTypeObject *pe_tp = C->ParserElement_type;
+    if (pe_tp->tp_version_tag == C->pe_tp_ver && C->pe_tp_ver != 0) {
+        return 1;
+    }
+    PyObject *packrat = _PyType_Lookup(pe_tp, C->str__packratEnabled);
+    PyObject *lrec = _PyType_Lookup(pe_tp, C->str__left_recursion_enabled);
+    PyObject *vstack = _PyType_Lookup(pe_tp, C->str_verbose_stacktrace);
+    if (packrat != Py_False || lrec != Py_False || vstack != Py_False) {
+        return 0;
+    }
+    if (pe_tp->tp_version_tag != 0) {
+        C->pe_tp_ver = pe_tp->tp_version_tag;
+    }
+    return 1;
+}
+
+static int
+pp_revalidate_pr_type(_PyparsingCache *C)
+{
+    PyTypeObject *tp = C->ParseResults_type;
+    if (!pp_check_func_match(_PyType_Lookup(tp, &_Py_ID(__init__)),
+                             C->fn_pr_init_code, C->fn_pr_init_ver) ||
+        !pp_check_func_match(_PyType_Lookup(tp, &_Py_ID(__iadd__)),
+                             C->fn_pr_iadd_code, C->fn_pr_iadd_ver) ||
+        !pp_check_func_match(_PyType_Lookup(tp, &_Py_ID(__add__)),
+                             C->fn_pr_add_code, C->fn_pr_add_ver) ||
+        !pp_check_func_match(_PyType_Lookup(tp, &_Py_ID(__getitem__)),
+                             C->fn_pr_getitem_code, C->fn_pr_getitem_ver) ||
+        !pp_check_func_match(_PyType_Lookup(tp, &_Py_ID(__bool__)),
+                             C->fn_pr_bool_code, C->fn_pr_bool_ver))
+    {
+        return 0;
+    }
+    PyObject *fn_new = PyObject_GetAttr((PyObject *)tp, &_Py_ID(__new__));
+    if (fn_new == NULL) {
+        PyErr_Clear();
+        return 0;
+    }
+    int new_ok = pp_check_func_match(fn_new, C->fn_pr_new_code, C->fn_pr_new_ver);
+    Py_DECREF(fn_new);
+    if (!new_ok) {
+        return 0;
+    }
+    if (tp->tp_version_tag != 0) {
+        C->pr_tp_ver = tp->tp_version_tag;
+    }
+    return 1;
+}
+
+static inline int
+pp_check_pr_type(_PyparsingCache *C)
+{
+    if (C->ParseResults_type->tp_version_tag == C->pr_tp_ver && C->pr_tp_ver != 0) {
+        return 1;
+    }
+    return pp_revalidate_pr_type(C);
+}
+
+static inline _PyparsingCache *
+pp_ensure_cache_for_type(PyTypeObject *tp)
+{
+    if (_pp_cache.initialized > 0) {
+        return (tp == _pp_cache.ParseResults_type) ? &_pp_cache : NULL;
+    }
+    if (!(tp->tp_flags & Py_TPFLAGS_HEAPTYPE) ||
+        tp->tp_dictoffset != 0 ||
+        strcmp(tp->tp_name, "ParseResults") != 0)
+    {
+        return NULL;
+    }
+    _PyparsingCache *C = pp_ensure_cache();
+    if (C == NULL || tp != C->ParseResults_type) {
+        return NULL;
+    }
+    return C;
+}
+
+static inline _PyparsingCache *
+pp_ensure_cache_for_func(PyFunctionObject *func)
+{
+    if (_pp_cache.initialized > 0) {
+        return &_pp_cache;
+    }
+    PyObject *qn = func->func_qualname;
+    if (qn == NULL || !PyUnicode_CheckExact(qn) ||
+        PyUnicode_GET_LENGTH(qn) < 16 ||
+        PyUnicode_READ_CHAR(qn, 0) != 'P' ||
+        PyUnicode_READ_CHAR(qn, 1) != 'a' ||
+        PyUnicode_READ_CHAR(qn, 2) != 'r' ||
+        PyUnicode_READ_CHAR(qn, 3) != 's' ||
+        PyUnicode_READ_CHAR(qn, 4) != 'e')
+    {
+        return NULL;
+    }
+    return pp_ensure_cache();
+}
+
+/* Direct slot accessors for ParseResults */
+#define PP_PR_SLOT(obj, off) (*(PyObject **)((char *)(obj) + (off)))
+
+static inline PyObject *
+pp_create_pr_with_offset(_PyparsingCache *C, PyObject *val, Py_ssize_t offset)
+{
+    PyObject *offset_obj = PyLong_FromSsize_t(offset);
+    if (offset_obj == NULL) {
+        return NULL;
+    }
+    PyObject *tup = PyTuple_New(2);
+    if (tup == NULL) {
+        Py_DECREF(offset_obj);
+        return NULL;
+    }
+    PyTuple_SET_ITEM(tup, 0, Py_NewRef(val));
+    PyTuple_SET_ITEM(tup, 1, offset_obj);
+
+    PyObject *prwo = C->PRWithOffset_type->tp_alloc(C->PRWithOffset_type, 0);
+    if (prwo == NULL) {
+        Py_DECREF(tup);
+        return NULL;
+    }
+    PP_PR_SLOT(prwo, C->prwo_tup_offset) = tup;
+    return prwo;
+}
+
+static PyObject *
+pp_alloc_empty_parse_results(_PyparsingCache *C, PyObject *toklist_owned, int modal)
+{
+    PyObject *self = C->ParseResults_type->tp_alloc(C->ParseResults_type, 0);
+    if (self == NULL) {
+        Py_DECREF(toklist_owned);
+        return NULL;
+    }
+    PyObject *all_names = PySet_New(NULL);
+    if (all_names == NULL) {
+        Py_DECREF(toklist_owned);
+        Py_DECREF(self);
+        return NULL;
+    }
+    PyObject *tokdict = PyDict_New();
+    if (tokdict == NULL) {
+        Py_DECREF(all_names);
+        Py_DECREF(toklist_owned);
+        Py_DECREF(self);
+        return NULL;
+    }
+    PP_PR_SLOT(self, C->pr_name_offset) = Py_NewRef(Py_None);
+    PP_PR_SLOT(self, C->pr_parent_offset) = Py_NewRef(Py_None);
+    PP_PR_SLOT(self, C->pr_all_names_offset) = all_names;
+    PP_PR_SLOT(self, C->pr_modal_offset) = Py_NewRef(modal ? Py_True : Py_False);
+    PP_PR_SLOT(self, C->pr_toklist_offset) = toklist_owned;
+    PP_PR_SLOT(self, C->pr_tokdict_offset) = tokdict;
+    return self;
+}
+
+static int
+pp_pr_set_named_entry(_PyparsingCache *C, PyObject *self, PyObject *name,
+                      PyObject *sub, Py_ssize_t offset)
+{
+    PyObject *prwo = pp_create_pr_with_offset(C, sub, offset);
+    if (prwo == NULL) {
+        return -1;
+    }
+    PyObject *tokdict = PP_PR_SLOT(self, C->pr_tokdict_offset);
+    PyObject *existing = PyDict_GetItemWithError(tokdict, name);
+    if (existing == NULL && PyErr_Occurred()) {
+        Py_DECREF(prwo);
+        return -1;
+    }
+    PyObject *new_list;
+    if (existing != NULL && PyList_CheckExact(existing)) {
+        Py_ssize_t n = PyList_GET_SIZE(existing);
+        new_list = PyList_New(n + 1);
+        if (new_list == NULL) {
+            Py_DECREF(prwo);
+            return -1;
+        }
+        for (Py_ssize_t i = 0; i < n; i++) {
+            PyList_SET_ITEM(new_list, i, Py_NewRef(PyList_GET_ITEM(existing, i)));
+        }
+        PyList_SET_ITEM(new_list, n, prwo);
+    }
+    else {
+        new_list = PyList_New(1);
+        if (new_list == NULL) {
+            Py_DECREF(prwo);
+            return -1;
+        }
+        PyList_SET_ITEM(new_list, 0, prwo);
+    }
+    int rc = PyDict_SetItem(tokdict, name, new_list);
+    Py_DECREF(new_list);
+    if (rc < 0) {
+        return -1;
+    }
+    if (Py_IS_TYPE(sub, C->ParseResults_type)) {
+        Py_SETREF(PP_PR_SLOT(sub, C->pr_parent_offset), Py_NewRef(self));
+    }
+    return 0;
+}
+
+static PyObject *
+pp_create_parse_results(_PyparsingCache *C, PyObject *toklist, PyObject *name,
+                        int aslist, int modal)
+{
+    PyObject *self = NULL;
+    if (Py_IS_TYPE(toklist, C->ParseResults_type)) {
+        self = Py_NewRef(toklist);
+        Py_SETREF(PP_PR_SLOT(self, C->pr_modal_offset),
+                  Py_NewRef(modal ? Py_True : Py_False));
+    }
+    else {
+        PyObject *new_list = NULL;
+        if (toklist == Py_None) {
+            new_list = PyList_New(0);
+        }
+        else if (PyList_CheckExact(toklist)) {
+            new_list = PyList_GetSlice(toklist, 0, PyList_GET_SIZE(toklist));
+        }
+        else if (PyUnicode_CheckExact(toklist) || PyLong_CheckExact(toklist) ||
+                 PyFloat_CheckExact(toklist) || PyDict_CheckExact(toklist) ||
+                 PyBool_Check(toklist))
+        {
+            new_list = PyList_New(1);
+            if (new_list != NULL) {
+                PyList_SET_ITEM(new_list, 0, Py_NewRef(toklist));
+            }
+        }
+        else {
+            /* Unusual toklist type (generator, tuple, ParseResults.List, etc.) */
+            return (PyObject *)1;
+        }
+        if (new_list == NULL) {
+            return NULL;
+        }
+        self = pp_alloc_empty_parse_results(C, new_list, modal);
+        if (self == NULL) {
+            return NULL;
+        }
+    }
+
+    /* Fast path: unnamed result (95%+ of grammar nodes) */
+    if (name == NULL || name == Py_None ||
+        (PyUnicode_CheckExact(name) && PyUnicode_GET_LENGTH(name) == 0))
+    {
+        return self;
+    }
+
+    if (!PyUnicode_CheckExact(name)) {
+        Py_DECREF(self);
+        return (PyObject *)1;
+    }
+
+    /* Named ParseResults initialization */
+    if (!modal) {
+        if (PySet_Add(PP_PR_SLOT(self, C->pr_all_names_offset), name) < 0) {
+            Py_DECREF(self);
+            return NULL;
+        }
+    }
+    Py_SETREF(PP_PR_SLOT(self, C->pr_name_offset), Py_NewRef(name));
+
+    if (toklist == Py_None ||
+        (PyList_CheckExact(toklist) && PyList_GET_SIZE(toklist) == 0) ||
+        (PyTuple_CheckExact(toklist) && PyTuple_GET_SIZE(toklist) == 0))
+    {
+        return self;
+    }
+
+    if (aslist) {
+        PyObject *sub = NULL;
+        if (Py_IS_TYPE(toklist, C->ParseResults_type)) {
+            PyObject *tl = PP_PR_SLOT(toklist, C->pr_toklist_offset);
+            PyObject *tl_copy = PyList_GetSlice(tl, 0, PyList_GET_SIZE(tl));
+            if (tl_copy == NULL) {
+                Py_DECREF(self);
+                return NULL;
+            }
+            sub = pp_alloc_empty_parse_results(C, tl_copy, 1);
+        }
+        else {
+            PyObject *first_item = NULL;
+            if (PyList_CheckExact(toklist)) {
+                first_item = PyList_GET_ITEM(toklist, 0);
+            }
+            else {
+                PyObject *self_tl = PP_PR_SLOT(self, C->pr_toklist_offset);
+                if (PyList_GET_SIZE(self_tl) > 0) {
+                    first_item = PyList_GET_ITEM(self_tl, 0);
+                }
+            }
+            if (first_item == NULL) {
+                Py_DECREF(self);
+                return (PyObject *)1;
+            }
+            sub = pp_create_parse_results(C, first_item, Py_None, 1, 1);
+            if (sub == (PyObject *)1) {
+                Py_DECREF(self);
+                return (PyObject *)1;
+            }
+        }
+        if (sub == NULL) {
+            Py_DECREF(self);
+            return NULL;
+        }
+        if (pp_pr_set_named_entry(C, self, name, sub, 0) < 0) {
+            Py_DECREF(sub);
+            Py_DECREF(self);
+            return NULL;
+        }
+        if (modal) {
+            Py_SETREF(PP_PR_SLOT(sub, C->pr_name_offset), Py_NewRef(name));
+        }
+        Py_DECREF(sub);
+    }
+    else {
+        PyObject *self_tl = PP_PR_SLOT(self, C->pr_toklist_offset);
+        if (PyList_CheckExact(self_tl) && PyList_GET_SIZE(self_tl) > 0) {
+            PyObject *sub = PyList_GET_ITEM(self_tl, 0);
+            if (pp_pr_set_named_entry(C, self, name, sub, 0) < 0) {
+                Py_DECREF(self);
+                return NULL;
+            }
+        }
+    }
+    return self;
+}
+
+static PyObject *
+pyparsing_try_fast_type_pos_call(PyTypeObject *tp, PyObject *const *args, Py_ssize_t nargs)
+{
+    if (!_Py_pyparsing_opt_enabled || nargs > 4) {
+        return NULL;
+    }
+    _PyparsingCache *C = pp_ensure_cache_for_type(tp);
+    if (C == NULL || !pp_check_pr_type(C)) {
+        return NULL;
+    }
+    PyObject *toklist = (nargs >= 1) ? args[0] : Py_None;
+    PyObject *name = (nargs >= 2) ? args[1] : Py_None;
+    int aslist = 1;
+    int modal = 1;
+    if (nargs >= 3) {
+        int b = (args[2] == Py_True) ? 1 : (args[2] == Py_False ? 0 : PyObject_IsTrue(args[2]));
+        if (b < 0) return NULL;
+        aslist = b;
+    }
+    if (nargs >= 4) {
+        int b = (args[3] == Py_True) ? 1 : (args[3] == Py_False ? 0 : PyObject_IsTrue(args[3]));
+        if (b < 0) return NULL;
+        modal = b;
+    }
+    PyObject *res = pp_create_parse_results(C, toklist, name, aslist, modal);
+    return (res == (PyObject *)1) ? NULL : res;
+}
+
+static PyObject *
+pyparsing_try_fast_type_kw_call(PyTypeObject *tp, PyObject *const *args,
+                                Py_ssize_t total_args, PyObject *kwnames)
+{
+    if (!_Py_pyparsing_opt_enabled || kwnames == NULL || !PyTuple_CheckExact(kwnames)) {
+        return NULL;
+    }
+    _PyparsingCache *C = pp_ensure_cache_for_type(tp);
+    if (C == NULL || !pp_check_pr_type(C)) {
+        return NULL;
+    }
+    Py_ssize_t nkw = PyTuple_GET_SIZE(kwnames);
+    Py_ssize_t nargs = total_args - nkw;
+    if (nargs < 0 || nargs > 4) {
+        return NULL;
+    }
+    PyObject *toklist = (nargs >= 1) ? args[0] : Py_None;
+    PyObject *name = (nargs >= 2) ? args[1] : Py_None;
+    int aslist = 1;
+    int modal = 1;
+    if (nargs >= 3) {
+        int b = (args[2] == Py_True) ? 1 : (args[2] == Py_False ? 0 : PyObject_IsTrue(args[2]));
+        if (b < 0) return NULL;
+        aslist = b;
+    }
+    if (nargs >= 4) {
+        int b = (args[3] == Py_True) ? 1 : (args[3] == Py_False ? 0 : PyObject_IsTrue(args[3]));
+        if (b < 0) return NULL;
+        modal = b;
+    }
+    for (Py_ssize_t i = 0; i < nkw; i++) {
+        PyObject *k = PyTuple_GET_ITEM(kwnames, i);
+        PyObject *v = args[nargs + i];
+        if (k == C->str_aslist || PyUnicode_CompareWithASCIIString(k, "aslist") == 0 ||
+            k == C->str_asList || PyUnicode_CompareWithASCIIString(k, "asList") == 0)
+        {
+            int b = (v == Py_True) ? 1 : (v == Py_False ? 0 : PyObject_IsTrue(v));
+            if (b < 0) return NULL;
+            aslist = b;
+        }
+        else if (k == C->str_modal || PyUnicode_CompareWithASCIIString(k, "modal") == 0) {
+            int b = (v == Py_True) ? 1 : (v == Py_False ? 0 : PyObject_IsTrue(v));
+            if (b < 0) return NULL;
+            modal = b;
+        }
+        else if (nargs < 2 && (k == C->str_name || PyUnicode_CompareWithASCIIString(k, "name") == 0)) {
+            name = v;
+        }
+        else if (nargs < 1 && (k == C->str_toklist || PyUnicode_CompareWithASCIIString(k, "toklist") == 0)) {
+            toklist = v;
+        }
+        else {
+            return NULL;
+        }
+    }
+    PyObject *res = pp_create_parse_results(C, toklist, name, aslist, modal);
+    return (res == (PyObject *)1) ? NULL : res;
+}
+
+static PyObject *
+pyparsing_try_fast_type_call(PyTypeObject *tp, PyObject *args, PyObject *kwds)
+{
+    if (!_Py_pyparsing_opt_enabled || !PyTuple_CheckExact(args)) {
+        return NULL;
+    }
+    if (kwds == NULL || (PyDict_CheckExact(kwds) && PyDict_GET_SIZE(kwds) == 0)) {
+        return pyparsing_try_fast_type_pos_call(
+            tp, _PyTuple_ITEMS(args), PyTuple_GET_SIZE(args));
+    }
+    return NULL;
+}
+
+/* ParseResults.__iadd__(self, other) in C */
+static int
+pp_parse_results_iadd(_PyparsingCache *C, PyObject *self, PyObject *other)
+{
+    PyObject *other_tl = PP_PR_SLOT(other, C->pr_toklist_offset);
+    PyObject *other_td = PP_PR_SLOT(other, C->pr_tokdict_offset);
+    if (!PyList_CheckExact(other_tl) || !PyDict_CheckExact(other_td)) {
+        return -2;
+    }
+    Py_ssize_t other_tl_len = PyList_GET_SIZE(other_tl);
+    Py_ssize_t other_td_len = PyDict_GET_SIZE(other_td);
+    if (other_tl_len == 0 && other_td_len == 0) {
+        return 0;
+    }
+
+    PyObject *self_tl = PP_PR_SLOT(self, C->pr_toklist_offset);
+    PyObject *self_td = PP_PR_SLOT(self, C->pr_tokdict_offset);
+    PyObject *self_an = PP_PR_SLOT(self, C->pr_all_names_offset);
+    PyObject *other_an = PP_PR_SLOT(other, C->pr_all_names_offset);
+    if (!PyList_CheckExact(self_tl) || !PyDict_CheckExact(self_td) ||
+        !PySet_CheckExact(self_an) || !PySet_CheckExact(other_an))
+    {
+        return -2;
+    }
+
+    if (other_td_len > 0) {
+        Py_ssize_t offset = PyList_GET_SIZE(self_tl);
+        Py_ssize_t pos = 0;
+        PyObject *k, *vlist;
+        while (PyDict_Next(other_td, &pos, &k, &vlist)) {
+            if (!PyList_CheckExact(vlist)) {
+                return -2;
+            }
+            Py_ssize_t vn = PyList_GET_SIZE(vlist);
+            for (Py_ssize_t i = 0; i < vn; i++) {
+                PyObject *v = PyList_GET_ITEM(vlist, i);
+                if (!Py_IS_TYPE(v, C->PRWithOffset_type)) {
+                    return -2;
+                }
+                PyObject *tup = PP_PR_SLOT(v, C->prwo_tup_offset);
+                if (!PyTuple_CheckExact(tup) || PyTuple_GET_SIZE(tup) != 2) {
+                    return -2;
+                }
+                PyObject *val = PyTuple_GET_ITEM(tup, 0);
+                Py_ssize_t a = PyLong_AsSsize_t(PyTuple_GET_ITEM(tup, 1));
+                if (a == -1 && PyErr_Occurred()) {
+                    return -1;
+                }
+                Py_ssize_t new_off = (a < 0) ? offset : (a + offset);
+                if (pp_pr_set_named_entry(C, self, k, val, new_off) < 0) {
+                    return -1;
+                }
+            }
+        }
+    }
+
+    if (other_tl_len > 0) {
+        for (Py_ssize_t i = 0; i < other_tl_len; i++) {
+            if (PyList_Append(self_tl, PyList_GET_ITEM(other_tl, i)) < 0) {
+                return -1;
+            }
+        }
+    }
+
+    if (PySet_GET_SIZE(other_an) > 0) {
+        PyObject *ior = PyNumber_InPlaceOr(self_an, other_an);
+        if (ior == NULL) {
+            return -1;
+        }
+        Py_DECREF(ior);
+    }
+    return 0;
+}
+
+static PyObject *
+pp_pr_copy(_PyparsingCache *C, PyObject *self)
+{
+    PyObject *tl = PP_PR_SLOT(self, C->pr_toklist_offset);
+    PyObject *td = PP_PR_SLOT(self, C->pr_tokdict_offset);
+    PyObject *an = PP_PR_SLOT(self, C->pr_all_names_offset);
+    if (!PyList_CheckExact(tl) || !PyDict_CheckExact(td) || !PySet_CheckExact(an)) {
+        return (PyObject *)1;
+    }
+    PyObject *tl_copy = PyList_GetSlice(tl, 0, PyList_GET_SIZE(tl));
+    if (tl_copy == NULL) {
+        return NULL;
+    }
+    PyObject *ret = pp_alloc_empty_parse_results(C, tl_copy, 1);
+    if (ret == NULL) {
+        return NULL;
+    }
+    PyObject *td_copy = PyDict_Copy(td);
+    if (td_copy == NULL) {
+        Py_DECREF(ret);
+        return NULL;
+    }
+    Py_SETREF(PP_PR_SLOT(ret, C->pr_tokdict_offset), td_copy);
+    Py_SETREF(PP_PR_SLOT(ret, C->pr_parent_offset),
+              Py_NewRef(PP_PR_SLOT(self, C->pr_parent_offset)));
+    if (PySet_GET_SIZE(an) > 0) {
+        PyObject *ior = PyNumber_InPlaceOr(PP_PR_SLOT(ret, C->pr_all_names_offset), an);
+        if (ior == NULL) {
+            Py_DECREF(ret);
+            return NULL;
+        }
+        Py_DECREF(ior);
+    }
+    Py_SETREF(PP_PR_SLOT(ret, C->pr_name_offset),
+              Py_NewRef(PP_PR_SLOT(self, C->pr_name_offset)));
+    return ret;
+}
+
+static PyObject *
+pp_pr_getitem_key(_PyparsingCache *C, PyObject *self, PyObject *key)
+{
+    PyObject *an = PP_PR_SLOT(self, C->pr_all_names_offset);
+    PyObject *td = PP_PR_SLOT(self, C->pr_tokdict_offset);
+    if (!PySet_CheckExact(an) || !PyDict_CheckExact(td)) {
+        return (PyObject *)1;
+    }
+    int in_all = (PySet_GET_SIZE(an) > 0) ? PySet_Contains(an, key) : 0;
+    if (in_all < 0) {
+        return NULL;
+    }
+    PyObject *vlist = PyDict_GetItemWithError(td, key);
+    if (vlist == NULL) {
+        if (!PyErr_Occurred()) {
+            PyErr_SetObject(PyExc_KeyError, key);
+        }
+        return NULL;
+    }
+    if (!PyList_CheckExact(vlist) || PyList_GET_SIZE(vlist) == 0) {
+        return (PyObject *)1;
+    }
+    if (!in_all) {
+        PyObject *last = PyList_GET_ITEM(vlist, PyList_GET_SIZE(vlist) - 1);
+        if (!Py_IS_TYPE(last, C->PRWithOffset_type)) {
+            return (PyObject *)1;
+        }
+        PyObject *tup = PP_PR_SLOT(last, C->prwo_tup_offset);
+        if (!PyTuple_CheckExact(tup) || PyTuple_GET_SIZE(tup) != 2) {
+            return (PyObject *)1;
+        }
+        return Py_NewRef(PyTuple_GET_ITEM(tup, 0));
+    }
+    Py_ssize_t n = PyList_GET_SIZE(vlist);
+    PyObject *items = PyList_New(n);
+    if (items == NULL) {
+        return NULL;
+    }
+    for (Py_ssize_t i = 0; i < n; i++) {
+        PyObject *w = PyList_GET_ITEM(vlist, i);
+        if (!Py_IS_TYPE(w, C->PRWithOffset_type)) {
+            Py_DECREF(items);
+            return (PyObject *)1;
+        }
+        PyObject *tup = PP_PR_SLOT(w, C->prwo_tup_offset);
+        if (!PyTuple_CheckExact(tup) || PyTuple_GET_SIZE(tup) != 2) {
+            Py_DECREF(items);
+            return (PyObject *)1;
+        }
+        PyList_SET_ITEM(items, i, Py_NewRef(PyTuple_GET_ITEM(tup, 0)));
+    }
+    return pp_alloc_empty_parse_results(C, items, 1);
+}
+
+static PyObject *
+pp_pr_as_list(_PyparsingCache *C, PyObject *pr)
+{
+    PyObject *tl = PP_PR_SLOT(pr, C->pr_toklist_offset);
+    if (!PyList_CheckExact(tl)) {
+        return (PyObject *)1;
+    }
+    Py_ssize_t n = PyList_GET_SIZE(tl);
+    PyObject *out = PyList_New(n);
+    if (out == NULL) {
+        return NULL;
+    }
+    for (Py_ssize_t i = 0; i < n; i++) {
+        PyObject *item = PyList_GET_ITEM(tl, i);
+        if (Py_IS_TYPE(item, C->ParseResults_type)) {
+            PyObject *sub = pp_pr_as_list(C, item);
+            if (sub == NULL || sub == (PyObject *)1) {
+                Py_DECREF(out);
+                return sub;
+            }
+            PyList_SET_ITEM(out, i, sub);
+        }
+        else {
+            PyList_SET_ITEM(out, i, Py_NewRef(item));
+        }
+    }
+    return out;
+}
+
+static PyObject *pp_pr_as_dict(_PyparsingCache *C, PyObject *pr);
+
+static PyObject *
+pp_pr_to_item(_PyparsingCache *C, PyObject *obj)
+{
+    if (!Py_IS_TYPE(obj, C->ParseResults_type)) {
+        return Py_NewRef(obj);
+    }
+    PyObject *td = PP_PR_SLOT(obj, C->pr_tokdict_offset);
+    if (!PyDict_CheckExact(td)) {
+        return (PyObject *)1;
+    }
+    if (PyDict_GET_SIZE(td) > 0) {
+        return pp_pr_as_dict(C, obj);
+    }
+    PyObject *tl = PP_PR_SLOT(obj, C->pr_toklist_offset);
+    if (!PyList_CheckExact(tl)) {
+        return (PyObject *)1;
+    }
+    Py_ssize_t n = PyList_GET_SIZE(tl);
+    PyObject *out = PyList_New(n);
+    if (out == NULL) {
+        return NULL;
+    }
+    for (Py_ssize_t i = 0; i < n; i++) {
+        PyObject *sub = pp_pr_to_item(C, PyList_GET_ITEM(tl, i));
+        if (sub == NULL || sub == (PyObject *)1) {
+            Py_DECREF(out);
+            return sub;
+        }
+        PyList_SET_ITEM(out, i, sub);
+    }
+    return out;
+}
+
+static PyObject *
+pp_pr_as_dict(_PyparsingCache *C, PyObject *pr)
+{
+    PyObject *td = PP_PR_SLOT(pr, C->pr_tokdict_offset);
+    if (!PyDict_CheckExact(td)) {
+        return (PyObject *)1;
+    }
+    PyObject *out = PyDict_New();
+    if (out == NULL) {
+        return NULL;
+    }
+    Py_ssize_t pos = 0;
+    PyObject *k, *vlist;
+    while (PyDict_Next(td, &pos, &k, &vlist)) {
+        PyObject *val = pp_pr_getitem_key(C, pr, k);
+        if (val == NULL || val == (PyObject *)1) {
+            Py_DECREF(out);
+            return val;
+        }
+        PyObject *conv = pp_pr_to_item(C, val);
+        Py_DECREF(val);
+        if (conv == NULL || conv == (PyObject *)1) {
+            Py_DECREF(out);
+            return conv;
+        }
+        int rc = PyDict_SetItem(out, k, conv);
+        Py_DECREF(conv);
+        if (rc < 0) {
+            Py_DECREF(out);
+            return NULL;
+        }
+    }
+    return out;
+}
+
+int
+_PyEval_TryFastPyparsingToBool(PyObject *obj)
+{
+    if (!_Py_pyparsing_opt_enabled) {
+        return -2;
+    }
+    _PyparsingCache *C = pp_ensure_cache_for_type(Py_TYPE(obj));
+    if (C == NULL || !pp_check_pr_type(C)) {
+        return -2;
+    }
+    PyObject *tl = PP_PR_SLOT(obj, C->pr_toklist_offset);
+    PyObject *td = PP_PR_SLOT(obj, C->pr_tokdict_offset);
+    if (!PyList_CheckExact(tl) || !PyDict_CheckExact(td)) {
+        return -2;
+    }
+    return (PyList_GET_SIZE(tl) > 0 || PyDict_GET_SIZE(td) > 0) ? 1 : 0;
+}
+
+int
+_PyEval_PyparsingBinOpGuard(PyObject *lhs, PyObject *rhs, int oparg)
+{
+    _PyparsingCache *C = pp_ensure_cache_for_type(Py_TYPE(lhs));
+    if (C == NULL || !pp_check_pr_type(C)) {
+        return 0;
+    }
+    if (oparg == NB_INPLACE_ADD || oparg == NB_ADD) {
+        return Py_IS_TYPE(rhs, C->ParseResults_type) ? 1 : 0;
+    }
+    if (oparg == NB_SUBSCR) {
+        return (PyLong_CheckExact(rhs) || PyUnicode_CheckExact(rhs) || PySlice_Check(rhs)) ? 1 : 0;
+    }
+    return 0;
+}
+
+PyObject *
+_PyEval_TryFastPyparsingBinOp(PyObject *lhs, PyObject *rhs, int oparg)
+{
+    if (!_Py_pyparsing_opt_enabled || !_PyEval_PyparsingBinOpGuard(lhs, rhs, oparg)) {
+        return NULL;
+    }
+    _PyparsingCache *C = &_pp_cache;
+    if (oparg == NB_INPLACE_ADD) {
+        int rc = pp_parse_results_iadd(C, lhs, rhs);
+        if (rc == 0) {
+            return Py_NewRef(lhs);
+        }
+        return NULL;
+    }
+    if (oparg == NB_ADD) {
+        PyObject *ret = pp_pr_copy(C, lhs);
+        if (ret == NULL || ret == (PyObject *)1) {
+            return NULL;
+        }
+        int rc = pp_parse_results_iadd(C, ret, rhs);
+        if (rc == 0) {
+            return ret;
+        }
+        Py_DECREF(ret);
+        return NULL;
+    }
+    if (oparg == NB_SUBSCR) {
+        PyObject *tl = PP_PR_SLOT(lhs, C->pr_toklist_offset);
+        if (!PyList_CheckExact(tl)) {
+            return NULL;
+        }
+        if (PyLong_CheckExact(rhs)) {
+            Py_ssize_t idx = PyLong_AsSsize_t(rhs);
+            if (idx == -1 && PyErr_Occurred()) {
+                return NULL;
+            }
+            Py_ssize_t n = PyList_GET_SIZE(tl);
+            if (idx < 0) {
+                idx += n;
+            }
+            if (idx >= 0 && idx < n) {
+                return Py_NewRef(PyList_GET_ITEM(tl, idx));
+            }
+            return PyObject_GetItem(tl, rhs);
+        }
+        if (PySlice_Check(rhs)) {
+            return PyObject_GetItem(tl, rhs);
+        }
+        if (PyUnicode_CheckExact(rhs)) {
+            PyObject *res = pp_pr_getitem_key(C, lhs, rhs);
+            return (res == (PyObject *)1) ? NULL : res;
+        }
+    }
+    return NULL;
+}
+
+typedef struct {
+    Py_ssize_t loc;
+    PyObject *elem;
+    PyObject *exc;
+    PyObject *msg_elem;
+} _PPFailInfo;
+
+static inline void
+pp_clear_fail(_PPFailInfo *fail)
+{
+    Py_CLEAR(fail->exc);
+}
+
+static void
+pp_raise_fail(_PyparsingCache *C, PyObject *instring, _PPFailInfo *fail)
+{
+    if (fail->exc != NULL) {
+        PyErr_SetRaisedException(fail->exc);
+        fail->exc = NULL;
+        return;
+    }
+    PyObject *elem = fail->elem;
+    PyObject *msg_src = fail->msg_elem != NULL ? fail->msg_elem : elem;
+    PyObject *errmsg = NULL;
+    if (msg_src != NULL) {
+        errmsg = pp_get_inst_attr(msg_src, C->str_errmsg);
+        if (errmsg != NULL) {
+            Py_INCREF(errmsg);
+        }
+        else {
+            errmsg = PyObject_GetAttr(msg_src, C->str_errmsg);
+            if (errmsg == NULL) {
+                PyErr_Clear();
+            }
+        }
+    }
+    if (errmsg == NULL) {
+        errmsg = PyUnicode_FromString("Expected token");
+        if (errmsg == NULL) {
+            return;
+        }
+    }
+    PyObject *loc_obj = PyLong_FromSsize_t(fail->loc);
+    if (loc_obj == NULL) {
+        Py_DECREF(errmsg);
+        return;
+    }
+    PyObject *call_args[4] = {
+        instring,
+        loc_obj,
+        errmsg,
+        elem != NULL ? elem : Py_None
+    };
+    PyObject *exc = PyObject_Vectorcall((PyObject *)C->ParseException_type, call_args, 4, NULL);
+    Py_DECREF(loc_obj);
+    Py_DECREF(errmsg);
+    if (exc != NULL) {
+        PyErr_SetRaisedException(exc);
+    }
+}
+
+static inline int
+pp_ucs4_in_container(PyObject *container, Py_UCS4 ch)
+{
+    if (ch < 256 && PySet_CheckExact(container)) {
+        return PySet_Contains(container, _Py_LATIN1_CHR(ch));
+    }
+    PyObject *ch_obj = (ch < 256) ? _Py_LATIN1_CHR(ch) : PyUnicode_FromOrdinal(ch);
+    if (ch_obj == NULL) {
+        return -1;
+    }
+    int res;
+    if (PySet_Check(container) || PyAnySet_Check(container)) {
+        res = PySet_Contains(container, ch_obj);
+    }
+    else {
+        res = PySequence_Contains(container, ch_obj);
+    }
+    if (ch >= 256) {
+        Py_DECREF(ch_obj);
+    }
+    return res;
+}
+
+static Py_ssize_t
+pp_pre_parse(_PyparsingCache *C, PyObject *elem, PyObject *instring, Py_ssize_t loc)
+{
+    PyObject *skip_ws = pp_get_inst_attr(elem, C->str_skipWhitespace);
+    if (skip_ws != Py_True) {
+        return loc;
+    }
+    PyObject *white_chars = pp_get_inst_attr(elem, C->str_whiteChars);
+    if (white_chars == NULL) {
+        return -1;
+    }
+    Py_ssize_t instrlen = PyUnicode_GET_LENGTH(instring);
+    if (loc >= instrlen) {
+        return loc;
+    }
+    if (PyUnicode_KIND(instring) == PyUnicode_1BYTE_KIND && PySet_CheckExact(white_chars)) {
+        const Py_UCS1 *data = PyUnicode_1BYTE_DATA(instring);
+        while (loc < instrlen) {
+            int c = PySet_Contains(white_chars, _Py_LATIN1_CHR(data[loc]));
+            if (c < 0) {
+                return -1;
+            }
+            if (!c) {
+                break;
+            }
+            loc++;
+        }
+        return loc;
+    }
+    int kind = PyUnicode_KIND(instring);
+    const void *data = PyUnicode_DATA(instring);
+    while (loc < instrlen) {
+        Py_UCS4 ch = PyUnicode_READ(kind, data, loc);
+        int c = pp_ucs4_in_container(white_chars, ch);
+        if (c < 0) {
+            return -1;
+        }
+        if (!c) {
+            break;
+        }
+        loc++;
+    }
+    return loc;
+}
+
+static inline int
+pp_elem_is_standard(_PyparsingCache *C, PyObject *elem)
+{
+    /* Caller has already verified pp_check_elem_type(C, Py_TYPE(elem)) */
+    PyObject *m = pp_get_inst_attr(elem, C->str__parse);
+    if (m != NULL) {
+        if (!PyMethod_Check(m) || PyMethod_GET_SELF(m) != elem) {
+            return 0;
+        }
+        PyObject *fn = PyMethod_GET_FUNCTION(m);
+        if (!PyFunction_Check(fn) ||
+            PyFunction_GET_CODE(fn) != (PyObject *)C->fn_pe_parseNoCache_code ||
+            ((PyFunctionObject *)fn)->func_version != C->fn_pe_parseNoCache_ver)
+        {
+            return 0;
+        }
+    }
+    if (pp_get_inst_attr(elem, C->str_debug) != Py_False ||
+        pp_get_inst_attr(elem, C->str_failAction) != Py_None)
+    {
+        return 0;
+    }
+    PyObject *ign = pp_get_inst_attr(elem, C->str_ignoreExprs);
+    if (ign == NULL || !PyList_CheckExact(ign) || PyList_GET_SIZE(ign) != 0) {
+        return 0;
+    }
+    if (pp_get_inst_attr(elem, C->str_preParse) != NULL ||
+        pp_get_inst_attr(elem, C->str_postParse) != NULL)
+    {
+        return 0;
+    }
+    PyObject *pi = pp_get_inst_attr(elem, C->str_parseImpl);
+    if (pi != NULL) {
+        if ((Py_IS_TYPE(elem, C->Word_type) || Py_IS_TYPE(elem, C->Char_type)) &&
+            PyMethod_Check(pi) && PyMethod_GET_SELF(pi) == elem)
+        {
+            PyObject *pifn = PyMethod_GET_FUNCTION(pi);
+            if (PyFunction_Check(pifn) &&
+                PyFunction_GET_CODE(pifn) == (PyObject *)C->fn_word_parseImpl_regex_code &&
+                ((PyFunctionObject *)pifn)->func_version == C->fn_word_parseImpl_regex_ver)
+            {
+                return 1;
+            }
+        }
+        return 0;
+    }
+    return 1;
+}
+
+/* Helper to collect strings from a ParseResults for Combine.postParse */
+static int
+pp_collect_combine_strings(_PyparsingCache *C, PyObject *pr, PyObject *sep, PyObject *out_list)
+{
+    PyObject *tl = PP_PR_SLOT(pr, C->pr_toklist_offset);
+    if (!PyList_CheckExact(tl)) {
+        return -2;
+    }
+    Py_ssize_t n = PyList_GET_SIZE(tl);
+    int has_sep = (sep != NULL && PyUnicode_CheckExact(sep) && PyUnicode_GET_LENGTH(sep) > 0);
+    for (Py_ssize_t i = 0; i < n; i++) {
+        if (has_sep && PyList_GET_SIZE(out_list) > 0) {
+            if (PyList_Append(out_list, sep) < 0) {
+                return -1;
+            }
+        }
+        PyObject *item = PyList_GET_ITEM(tl, i);
+        if (Py_IS_TYPE(item, C->ParseResults_type)) {
+            int rc = pp_collect_combine_strings(C, item, NULL, out_list);
+            if (rc < 0) {
+                return rc;
+            }
+        }
+        else if (PyUnicode_CheckExact(item)) {
+            if (PyList_Append(out_list, item) < 0) {
+                return -1;
+            }
+        }
+        else {
+            PyObject *s = PyObject_Str(item);
+            if (s == NULL) {
+                return -1;
+            }
+            int rc = PyList_Append(out_list, s);
+            Py_DECREF(s);
+            if (rc < 0) {
+                return -1;
+            }
+        }
+    }
+    return 0;
+}
+
+/* Call elem._parse(instring, loc, do_actions, callPreParse) via Python */
+static int
+pp_parse_elem_fallback(_PyparsingCache *C, PyObject *elem, PyObject *instring,
+                       Py_ssize_t loc, int do_actions, int call_pre_parse,
+                       Py_ssize_t *out_loc, PyObject **out_tokens, _PPFailInfo *fail)
+{
+    fail->msg_elem = NULL;
+    PyObject *parse_fn = PyObject_GetAttr(elem, C->str__parse);
+    if (parse_fn == NULL) {
+        return -1;
+    }
+    PyObject *loc_obj = PyLong_FromSsize_t(loc);
+    if (loc_obj == NULL) {
+        Py_DECREF(parse_fn);
+        return -1;
+    }
+    PyObject *call_args[4] = {
+        instring,
+        loc_obj,
+        do_actions ? Py_True : Py_False,
+        call_pre_parse ? Py_True : Py_False
+    };
+    PyObject *res = PyObject_Vectorcall(parse_fn, call_args, 4, NULL);
+    Py_DECREF(loc_obj);
+    Py_DECREF(parse_fn);
+    if (res == NULL) {
+        if (PyErr_ExceptionMatches((PyObject *)C->ParseException_type)) {
+            PyObject *exc = PyErr_GetRaisedException();
+            PyObject *exc_loc_obj = PyObject_GetAttr(exc, C->str_loc);
+            Py_ssize_t exc_loc = loc;
+            if (exc_loc_obj != NULL) {
+                exc_loc = PyLong_AsSsize_t(exc_loc_obj);
+                Py_DECREF(exc_loc_obj);
+                if (exc_loc == -1 && PyErr_Occurred()) {
+                    PyErr_Clear();
+                    exc_loc = loc;
+                }
+            }
+            else {
+                PyErr_Clear();
+            }
+            fail->loc = exc_loc;
+            fail->elem = elem;
+            fail->exc = exc;
+            return 0;
+        }
+        return -1;
+    }
+    if (!PyTuple_CheckExact(res) || PyTuple_GET_SIZE(res) != 2) {
+        Py_DECREF(res);
+        PyErr_SetString(PyExc_TypeError, "_parse must return a 2-tuple");
+        return -1;
+    }
+    Py_ssize_t new_loc = PyLong_AsSsize_t(PyTuple_GET_ITEM(res, 0));
+    if (new_loc == -1 && PyErr_Occurred()) {
+        Py_DECREF(res);
+        return -1;
+    }
+    *out_loc = new_loc;
+    *out_tokens = Py_NewRef(PyTuple_GET_ITEM(res, 1));
+    Py_DECREF(res);
+    return 1;
+}
+
+/*
+ * Recursive C implementation of ParserElement._parseNoCache:
+ * Returns:
+ *   1: Match (*out_loc and *out_tokens populated)
+ *   0: Mismatch (*fail populated; NO Python exception set on tstate)
+ *  -1: Error / non-ParseException raised on tstate
+ *  -2: Unsupported at root (depth == 0), caller should run normal Python bytecode
+ */
+static int
+pp_parse_elem(_PyparsingCache *C, PyObject *elem, PyObject *instring,
+              Py_ssize_t loc, int do_actions, int call_pre_parse,
+              Py_ssize_t *out_loc, PyObject **out_tokens, _PPFailInfo *fail,
+              int depth)
+{
+    fail->msg_elem = NULL;
+    if (depth > 64) {
+        if (depth == 0) {
+            return -2;
+        }
+        return pp_parse_elem_fallback(C, elem, instring, loc, do_actions,
+                                      call_pre_parse, out_loc, out_tokens, fail);
+    }
+
+    PyTypeObject *tp = Py_TYPE(elem);
+    if (!pp_check_elem_type(C, tp) || !pp_elem_is_standard(C, elem)) {
+        if (depth == 0) {
+            return -2;
+        }
+        return pp_parse_elem_fallback(C, elem, instring, loc, do_actions,
+                                      call_pre_parse, out_loc, out_tokens, fail);
+    }
+
+    /* Step 1: preParse */
+    Py_ssize_t pre_loc = loc;
+    if (call_pre_parse && pp_get_inst_attr(elem, C->str_callPreparse) == Py_True) {
+        pre_loc = pp_pre_parse(C, elem, instring, loc);
+        if (pre_loc < 0) {
+            return -1;
+        }
+    }
+
+    Py_ssize_t instrlen = PyUnicode_GET_LENGTH(instring);
+    Py_ssize_t post_loc = pre_loc;
+    PyObject *tokens = NULL;
+
+    /* Step 2: parseImpl */
+    if (tp == C->Literal_type || tp == C->SingleCharLiteral_type) {
+        PyObject *match = pp_get_inst_attr(elem, C->str_match);
+        PyObject *match_len_obj = pp_get_inst_attr(elem, C->str_matchLen);
+        if (match == NULL || !PyUnicode_CheckExact(match) ||
+            match_len_obj == NULL || !PyLong_CheckExact(match_len_obj))
+        {
+            goto fallback;
+        }
+        Py_ssize_t match_len = PyLong_AsSsize_t(match_len_obj);
+        if (pre_loc + match_len > instrlen) {
+            fail->loc = pre_loc;
+            fail->elem = elem;
+            fail->exc = NULL;
+            return 0;
+        }
+        int matched = 0;
+        if (PyUnicode_KIND(instring) == PyUnicode_1BYTE_KIND &&
+            PyUnicode_KIND(match) == PyUnicode_1BYTE_KIND)
+        {
+            const Py_UCS1 *in_p = PyUnicode_1BYTE_DATA(instring) + pre_loc;
+            const Py_UCS1 *m_p = PyUnicode_1BYTE_DATA(match);
+            if (in_p[0] == m_p[0] &&
+                (match_len == 1 || memcmp(in_p, m_p, (size_t)match_len) == 0))
+            {
+                matched = 1;
+            }
+        }
+        else {
+            matched = PyUnicode_Tailmatch(instring, match, pre_loc, pre_loc + match_len, -1);
+            if (matched < 0) {
+                return -1;
+            }
+        }
+        if (!matched) {
+            fail->loc = pre_loc;
+            fail->elem = elem;
+            fail->exc = NULL;
+            return 0;
+        }
+        post_loc = pre_loc + match_len;
+        tokens = Py_NewRef(match);
+    }
+    else if (tp == C->Keyword_type || tp == C->CaselessKeyword_type) {
+        PyObject *match = pp_get_inst_attr(elem, C->str_match);
+        PyObject *match_len_obj = pp_get_inst_attr(elem, C->str_matchLen);
+        PyObject *ident_chars = pp_get_inst_attr(elem, C->str_ident_chars);
+        PyObject *caseless_obj = pp_get_inst_attr(elem, C->str_caseless);
+        if (match == NULL || !PyUnicode_CheckExact(match) ||
+            match_len_obj == NULL || !PyLong_CheckExact(match_len_obj) ||
+            ident_chars == NULL)
+        {
+            goto fallback;
+        }
+        Py_ssize_t match_len = PyLong_AsSsize_t(match_len_obj);
+        if (pre_loc + match_len > instrlen) {
+            fail->loc = pre_loc;
+            fail->elem = elem;
+            fail->exc = NULL;
+            return 0;
+        }
+        int caseless = (tp == C->CaselessKeyword_type || caseless_obj == Py_True);
+        int matched = 0;
+        if (!caseless) {
+            if (PyUnicode_KIND(instring) == PyUnicode_1BYTE_KIND &&
+                PyUnicode_KIND(match) == PyUnicode_1BYTE_KIND)
+            {
+                const Py_UCS1 *in_p = PyUnicode_1BYTE_DATA(instring) + pre_loc;
+                const Py_UCS1 *m_p = PyUnicode_1BYTE_DATA(match);
+                if (in_p[0] == m_p[0] &&
+                    (match_len == 1 || memcmp(in_p, m_p, (size_t)match_len) == 0))
+                {
+                    matched = 1;
+                }
+            }
+            else {
+                matched = PyUnicode_Tailmatch(instring, match, pre_loc, pre_loc + match_len, -1);
+                if (matched < 0) return -1;
+            }
+        }
+        else {
+            PyObject *cmatch = pp_get_inst_attr(elem, C->str_caselessmatch);
+            if (cmatch == NULL || !PyUnicode_CheckExact(cmatch) ||
+                PyUnicode_GET_LENGTH(cmatch) != match_len)
+            {
+                goto fallback;
+            }
+            if (PyUnicode_KIND(instring) == PyUnicode_1BYTE_KIND &&
+                PyUnicode_KIND(cmatch) == PyUnicode_1BYTE_KIND &&
+                PyUnicode_IS_ASCII(instring) && PyUnicode_IS_ASCII(cmatch))
+            {
+                const Py_UCS1 *in_p = PyUnicode_1BYTE_DATA(instring) + pre_loc;
+                const Py_UCS1 *m_p = PyUnicode_1BYTE_DATA(cmatch);
+                matched = 1;
+                for (Py_ssize_t i = 0; i < match_len; i++) {
+                    Py_UCS1 c = in_p[i];
+                    if (c >= 'a' && c <= 'z') c -= 32;
+                    if (c != m_p[i]) {
+                        matched = 0;
+                        break;
+                    }
+                }
+            }
+            else {
+                goto fallback;
+            }
+        }
+        if (matched) {
+            if (pre_loc > 0) {
+                Py_UCS4 prev_ch = PyUnicode_READ_CHAR(instring, pre_loc - 1);
+                if (caseless && prev_ch >= 'a' && prev_ch <= 'z') prev_ch -= 32;
+                int in_ident = pp_ucs4_in_container(ident_chars, prev_ch);
+                if (in_ident < 0) return -1;
+                if (in_ident) {
+                    goto fallback;
+                }
+            }
+            if (pre_loc + match_len < instrlen) {
+                Py_UCS4 next_ch = PyUnicode_READ_CHAR(instring, pre_loc + match_len);
+                if (caseless && next_ch >= 'a' && next_ch <= 'z') next_ch -= 32;
+                int in_ident = pp_ucs4_in_container(ident_chars, next_ch);
+                if (in_ident < 0) return -1;
+                if (in_ident) {
+                    goto fallback;
+                }
+            }
+        }
+        if (!matched) {
+            fail->loc = pre_loc;
+            fail->elem = elem;
+            fail->exc = NULL;
+            return 0;
+        }
+        post_loc = pre_loc + match_len;
+        tokens = Py_NewRef(match);
+    }
+    else if (tp == C->CaselessLiteral_type) {
+        PyObject *match = pp_get_inst_attr(elem, C->str_match);
+        PyObject *match_len_obj = pp_get_inst_attr(elem, C->str_matchLen);
+        PyObject *ret_str = pp_get_inst_attr(elem, C->str_returnString);
+        if (match == NULL || !PyUnicode_CheckExact(match) ||
+            match_len_obj == NULL || !PyLong_CheckExact(match_len_obj) ||
+            ret_str == NULL)
+        {
+            goto fallback;
+        }
+        Py_ssize_t match_len = PyLong_AsSsize_t(match_len_obj);
+        if (pre_loc + match_len > instrlen) {
+            fail->loc = pre_loc;
+            fail->elem = elem;
+            fail->exc = NULL;
+            return 0;
+        }
+        if (PyUnicode_KIND(instring) == PyUnicode_1BYTE_KIND &&
+            PyUnicode_KIND(match) == PyUnicode_1BYTE_KIND &&
+            PyUnicode_IS_ASCII(instring) && PyUnicode_IS_ASCII(match))
+        {
+            const Py_UCS1 *in_p = PyUnicode_1BYTE_DATA(instring) + pre_loc;
+            const Py_UCS1 *m_p = PyUnicode_1BYTE_DATA(match);
+            int matched = 1;
+            for (Py_ssize_t i = 0; i < match_len; i++) {
+                Py_UCS1 c = in_p[i];
+                if (c >= 'a' && c <= 'z') c -= 32;
+                if (c != m_p[i]) {
+                    matched = 0;
+                    break;
+                }
+            }
+            if (!matched) {
+                fail->loc = pre_loc;
+                fail->elem = elem;
+                fail->exc = NULL;
+                return 0;
+            }
+            post_loc = pre_loc + match_len;
+            tokens = Py_NewRef(ret_str);
+        }
+        else {
+            goto fallback;
+        }
+    }
+    else if (tp == C->Word_type) {
+        PyObject *init_chars = pp_get_inst_attr(elem, C->str_init_chars);
+        PyObject *body_chars = pp_get_inst_attr(elem, C->str_bodyChars);
+        PyObject *min_len_obj = pp_get_inst_attr(elem, C->str_minLen);
+        PyObject *max_len_obj = pp_get_inst_attr(elem, C->str_maxLen);
+        PyObject *as_kw_obj = pp_get_inst_attr(elem, C->str_asKeyword);
+        PyObject *pi = pp_get_inst_attr(elem, C->str_parseImpl);
+        int is_regex_impl = (pi != NULL);
+        if (init_chars == NULL || body_chars == NULL ||
+            min_len_obj == NULL || !PyLong_CheckExact(min_len_obj) ||
+            max_len_obj == NULL || !PyLong_CheckExact(max_len_obj) ||
+            as_kw_obj == NULL)
+        {
+            goto fallback;
+        }
+        Py_ssize_t min_len = PyLong_AsSsize_t(min_len_obj);
+        Py_ssize_t max_len = PyLong_AsSsize_t(max_len_obj);
+        if (pre_loc >= instrlen) {
+            fail->loc = pre_loc;
+            fail->elem = elem;
+            fail->exc = NULL;
+            return 0;
+        }
+        Py_ssize_t limit = instrlen;
+        if (max_len > 0 && max_len < instrlen - pre_loc) {
+            if (as_kw_obj == Py_True && is_regex_impl) {
+                goto fallback;
+            }
+            limit = pre_loc + max_len;
+        }
+        Py_ssize_t end = pre_loc;
+        if (PyUnicode_KIND(instring) == PyUnicode_1BYTE_KIND &&
+            PySet_CheckExact(init_chars) && PySet_CheckExact(body_chars))
+        {
+            const Py_UCS1 *data = PyUnicode_1BYTE_DATA(instring);
+            int c0 = PySet_Contains(init_chars, _Py_LATIN1_CHR(data[pre_loc]));
+            if (c0 < 0) return -1;
+            if (!c0) {
+                fail->loc = pre_loc;
+                fail->elem = elem;
+                fail->exc = NULL;
+                return 0;
+            }
+            end = pre_loc + 1;
+            while (end < limit) {
+                int cb = PySet_Contains(body_chars, _Py_LATIN1_CHR(data[end]));
+                if (cb < 0) return -1;
+                if (!cb) break;
+                end++;
+            }
+        }
+        else {
+            int kind = PyUnicode_KIND(instring);
+            const void *data = PyUnicode_DATA(instring);
+            int c0 = pp_ucs4_in_container(init_chars, PyUnicode_READ(kind, data, pre_loc));
+            if (c0 < 0) return -1;
+            if (!c0) {
+                fail->loc = pre_loc;
+                fail->elem = elem;
+                fail->exc = NULL;
+                return 0;
+            }
+            end = pre_loc + 1;
+            while (end < limit) {
+                int cb = pp_ucs4_in_container(body_chars, PyUnicode_READ(kind, data, end));
+                if (cb < 0) return -1;
+                if (!cb) break;
+                end++;
+            }
+        }
+        if (end - pre_loc < min_len) {
+            fail->loc = is_regex_impl ? pre_loc : end;
+            fail->elem = elem;
+            fail->exc = NULL;
+            return 0;
+        }
+        if (as_kw_obj == Py_True) {
+            if (pre_loc > 0) {
+                int cb = pp_ucs4_in_container(body_chars, PyUnicode_READ_CHAR(instring, pre_loc - 1));
+                if (cb < 0) return -1;
+                if (cb) {
+                    fail->loc = is_regex_impl ? pre_loc : end;
+                    fail->elem = elem;
+                    fail->exc = NULL;
+                    return 0;
+                }
+            }
+            if (end < instrlen) {
+                int cb = pp_ucs4_in_container(body_chars, PyUnicode_READ_CHAR(instring, end));
+                if (cb < 0) return -1;
+                if (cb) {
+                    fail->loc = is_regex_impl ? pre_loc : end;
+                    fail->elem = elem;
+                    fail->exc = NULL;
+                    return 0;
+                }
+            }
+        }
+        tokens = PyUnicode_Substring(instring, pre_loc, end);
+        if (tokens == NULL) {
+            return -1;
+        }
+        post_loc = end;
+    }
+    else if (tp == C->Regex_type) {
+        if (pp_get_inst_attr(elem, C->str_asGroupList) != Py_False ||
+            pp_get_inst_attr(elem, C->str_asMatch) != Py_False)
+        {
+            goto fallback;
+        }
+        PyObject *re_match = pp_get_inst_attr(elem, C->str_re_match);
+        PyObject *re_obj = pp_get_inst_attr(elem, C->str__re);
+        if (re_match == NULL || re_obj == NULL || re_obj == Py_None) {
+            re_match = PyObject_GetAttr(elem, C->str_re_match);
+            if (re_match == NULL) return -1;
+            Py_DECREF(re_match);
+            re_match = pp_get_inst_attr(elem, C->str_re_match);
+            re_obj = pp_get_inst_attr(elem, C->str__re);
+            if (re_match == NULL || re_obj == NULL || re_obj == Py_None) {
+                goto fallback;
+            }
+        }
+        if (pre_loc > instrlen) {
+            PyObject *mre = pp_get_inst_attr(elem, C->str__may_return_empty);
+            if (mre == Py_True) {
+                fail->loc = pre_loc;
+                fail->elem = elem;
+                fail->exc = NULL;
+                return 0;
+            }
+        }
+        PyObject *loc_obj = PyLong_FromSsize_t(pre_loc);
+        if (loc_obj == NULL) return -1;
+        PyObject *m_args[2] = {instring, loc_obj};
+        PyObject *result = PyObject_Vectorcall(re_match, m_args, 2, NULL);
+        Py_DECREF(loc_obj);
+        if (result == NULL) return -1;
+        if (result == Py_None) {
+            Py_DECREF(result);
+            fail->loc = pre_loc;
+            fail->elem = elem;
+            fail->exc = NULL;
+            return 0;
+        }
+        PyObject *end_obj = PyObject_CallMethodNoArgs(result, C->str_end);
+        if (end_obj == NULL) {
+            Py_DECREF(result);
+            return -1;
+        }
+        post_loc = PyLong_AsSsize_t(end_obj);
+        Py_DECREF(end_obj);
+        if (post_loc == -1 && PyErr_Occurred()) {
+            Py_DECREF(result);
+            return -1;
+        }
+        PyObject *grp0 = PyObject_GetItem(result, _PyLong_GetZero());
+        if (grp0 == NULL) {
+            Py_DECREF(result);
+            return -1;
+        }
+        PyObject *ret = pp_create_parse_results(C, grp0, Py_None, 1, 1);
+        Py_DECREF(grp0);
+        if (ret == NULL || ret == (PyObject *)1) {
+            Py_DECREF(result);
+            if (ret == (PyObject *)1) goto fallback;
+            return -1;
+        }
+        PyObject *gi = PyObject_GetAttr(re_obj, C->str_groupindex);
+        if (gi != NULL && PyDict_Check(gi) && PyDict_GET_SIZE(gi) == 0) {
+            Py_DECREF(gi);
+            Py_DECREF(result);
+            tokens = ret;
+        }
+        else {
+            Py_XDECREF(gi);
+            PyErr_Clear();
+            PyObject *gd = PyObject_CallMethodNoArgs(result, C->str_groupdict);
+            Py_DECREF(result);
+            if (gd == NULL) {
+                Py_DECREF(ret);
+                return -1;
+            }
+            if (PyDict_Check(gd) && PyDict_GET_SIZE(gd) > 0) {
+                Py_ssize_t pos = 0;
+                PyObject *k, *v;
+                while (PyDict_Next(gd, &pos, &k, &v)) {
+                    if (pp_pr_set_named_entry(C, ret, k, v, 0) < 0) {
+                        Py_DECREF(gd);
+                        Py_DECREF(ret);
+                        return -1;
+                    }
+                }
+            }
+            Py_DECREF(gd);
+            tokens = ret;
+        }
+    }
+    else if (tp == C->QuotedString_type) {
+        if (pre_loc >= instrlen) {
+            fail->loc = pre_loc;
+            fail->elem = elem;
+            fail->exc = NULL;
+            return 0;
+        }
+        PyObject *fqc = pp_get_inst_attr(elem, C->str_first_quote_char);
+        PyObject *re_match = pp_get_inst_attr(elem, C->str_re_match);
+        PyObject *qlen_obj = pp_get_inst_attr(elem, C->str_quote_char_len);
+        PyObject *eqlen_obj = pp_get_inst_attr(elem, C->str_end_quote_char_len);
+        PyObject *unq_obj = pp_get_inst_attr(elem, C->str_unquote_results);
+        PyObject *cwe_obj = pp_get_inst_attr(elem, C->str_convert_whitespace_escapes);
+        PyObject *hec_obj = pp_get_inst_attr(elem, C->str_has_esc_char);
+        PyObject *ec_obj = pp_get_inst_attr(elem, C->str_esc_char);
+        PyObject *eq_obj = pp_get_inst_attr(elem, C->str_esc_quote);
+        if (fqc == NULL || !PyUnicode_CheckExact(fqc) || PyUnicode_GET_LENGTH(fqc) != 1 ||
+            re_match == NULL || qlen_obj == NULL || !PyLong_CheckExact(qlen_obj) ||
+            eqlen_obj == NULL || !PyLong_CheckExact(eqlen_obj) || unq_obj == NULL ||
+            cwe_obj == NULL || hec_obj == NULL || ec_obj == NULL || !PyUnicode_CheckExact(ec_obj) ||
+            eq_obj == NULL || !PyUnicode_CheckExact(eq_obj))
+        {
+            goto fallback;
+        }
+        Py_UCS4 first_q = PyUnicode_READ_CHAR(fqc, 0);
+        if (PyUnicode_READ_CHAR(instring, pre_loc) != first_q) {
+            fail->loc = pre_loc;
+            fail->elem = elem;
+            fail->exc = NULL;
+            return 0;
+        }
+        Py_ssize_t qlen = PyLong_AsSsize_t(qlen_obj);
+        Py_ssize_t eqlen = PyLong_AsSsize_t(eqlen_obj);
+        PyObject *eqc = pp_get_inst_attr(elem, C->str_end_quote_char);
+        PyObject *ml_obj = pp_get_inst_attr(elem, C->str_multiline);
+        if (PyUnicode_KIND(instring) == PyUnicode_1BYTE_KIND &&
+            qlen == 1 && eqlen == 1 && ml_obj == Py_False &&
+            eqc != NULL && PyUnicode_CheckExact(eqc) && PyUnicode_GET_LENGTH(eqc) == 1 &&
+            PyUnicode_GET_LENGTH(eq_obj) == 0)
+        {
+            Py_UCS4 end_q = PyUnicode_READ_CHAR(eqc, 0);
+            int has_esc = (hec_obj == Py_True && PyUnicode_GET_LENGTH(ec_obj) == 1);
+            Py_UCS4 esc_ch = has_esc ? PyUnicode_READ_CHAR(ec_obj, 0) : 0;
+            const Py_UCS1 *p = PyUnicode_1BYTE_DATA(instring);
+            Py_ssize_t i = pre_loc + 1;
+            int need_regex = 0;
+            while (i < instrlen) {
+                Py_UCS1 ch = p[i];
+                if (ch == end_q) {
+                    break;
+                }
+                if (ch == '\n' || ch == '\r') {
+                    fail->loc = pre_loc;
+                    fail->elem = elem;
+                    fail->exc = NULL;
+                    return 0;
+                }
+                if (ch == '\\' || (has_esc && ch == esc_ch)) {
+                    need_regex = 1;
+                    break;
+                }
+                i++;
+            }
+            if (!need_regex) {
+                if (i >= instrlen) {
+                    fail->loc = pre_loc;
+                    fail->elem = elem;
+                    fail->exc = NULL;
+                    return 0;
+                }
+                if (unq_obj == Py_True) {
+                    tokens = PyUnicode_Substring(instring, pre_loc + 1, i);
+                }
+                else {
+                    tokens = PyUnicode_Substring(instring, pre_loc, i + 1);
+                }
+                if (tokens == NULL) return -1;
+                post_loc = i + 1;
+                goto qs_done;
+            }
+        }
+        PyObject *loc_obj = PyLong_FromSsize_t(pre_loc);
+        if (loc_obj == NULL) return -1;
+        PyObject *m_args[2] = {instring, loc_obj};
+        PyObject *result = PyObject_Vectorcall(re_match, m_args, 2, NULL);
+        Py_DECREF(loc_obj);
+        if (result == NULL) return -1;
+        if (result == Py_None) {
+            Py_DECREF(result);
+            fail->loc = pre_loc;
+            fail->elem = elem;
+            fail->exc = NULL;
+            return 0;
+        }
+        PyObject *end_obj = PyObject_CallMethodNoArgs(result, C->str_end);
+        Py_DECREF(result);
+        if (end_obj == NULL) return -1;
+        Py_ssize_t end_loc = PyLong_AsSsize_t(end_obj);
+        Py_DECREF(end_obj);
+        if (end_loc == -1 && PyErr_Occurred()) return -1;
+
+        if (unq_obj != Py_True) {
+            tokens = PyUnicode_Substring(instring, pre_loc, end_loc);
+            if (tokens == NULL) return -1;
+            post_loc = end_loc;
+        }
+        else {
+            Py_ssize_t inner_start = pre_loc + qlen;
+            Py_ssize_t inner_end = end_loc - eqlen;
+            if (inner_start > inner_end) {
+                goto fallback;
+            }
+            /* Check if inner slice has any escape or esc_quote chars */
+            int has_special = 0;
+            if (cwe_obj == Py_True) {
+                if (PyUnicode_FindChar(instring, '\\', inner_start, inner_end, 1) >= 0) {
+                    has_special = 1;
+                }
+            }
+            if (!has_special && hec_obj == Py_True && PyUnicode_GET_LENGTH(ec_obj) > 0) {
+                Py_UCS4 ec_ch = PyUnicode_READ_CHAR(ec_obj, 0);
+                if (PyUnicode_FindChar(instring, ec_ch, inner_start, inner_end, 1) >= 0) {
+                    has_special = 1;
+                }
+            }
+            if (!has_special && PyUnicode_GET_LENGTH(eq_obj) > 0) {
+                if (PyUnicode_Find(instring, eq_obj, inner_start, inner_end, 1) >= 0) {
+                    has_special = 1;
+                }
+            }
+            if (has_special) {
+                goto fallback;
+            }
+            tokens = PyUnicode_Substring(instring, inner_start, inner_end);
+            if (tokens == NULL) return -1;
+            post_loc = end_loc;
+        }
+    qs_done:;
+    }
+    else if (tp == C->CharsNotIn_type) {
+        if (pre_loc >= instrlen) {
+            fail->loc = pre_loc;
+            fail->elem = elem;
+            fail->exc = NULL;
+            return 0;
+        }
+        PyObject *not_chars = pp_get_inst_attr(elem, C->str_notCharsSet);
+        PyObject *min_len_obj = pp_get_inst_attr(elem, C->str_minLen);
+        PyObject *max_len_obj = pp_get_inst_attr(elem, C->str_maxLen);
+        if (not_chars == NULL || min_len_obj == NULL || !PyLong_CheckExact(min_len_obj) ||
+            max_len_obj == NULL || !PyLong_CheckExact(max_len_obj))
+        {
+            goto fallback;
+        }
+        Py_ssize_t min_len = PyLong_AsSsize_t(min_len_obj);
+        Py_ssize_t max_len = PyLong_AsSsize_t(max_len_obj);
+        int c0 = pp_ucs4_in_container(not_chars, PyUnicode_READ_CHAR(instring, pre_loc));
+        if (c0 < 0) return -1;
+        if (c0) {
+            fail->loc = pre_loc;
+            fail->elem = elem;
+            fail->exc = NULL;
+            return 0;
+        }
+        Py_ssize_t limit = instrlen;
+        if (max_len > 0 && max_len < instrlen - pre_loc) {
+            limit = pre_loc + max_len;
+        }
+        Py_ssize_t end = pre_loc + 1;
+        while (end < limit) {
+            int cb = pp_ucs4_in_container(not_chars, PyUnicode_READ_CHAR(instring, end));
+            if (cb < 0) return -1;
+            if (cb) break;
+            end++;
+        }
+        if (end - pre_loc < min_len) {
+            fail->loc = end;
+            fail->elem = elem;
+            fail->exc = NULL;
+            return 0;
+        }
+        tokens = PyUnicode_Substring(instring, pre_loc, end);
+        if (tokens == NULL) return -1;
+        post_loc = end;
+    }
+    else if (tp == C->Char_type) {
+        if (pre_loc >= instrlen) {
+            fail->loc = pre_loc;
+            fail->elem = elem;
+            fail->exc = NULL;
+            return 0;
+        }
+        PyObject *init_chars = pp_get_inst_attr(elem, C->str_init_chars);
+        PyObject *as_kw_obj = pp_get_inst_attr(elem, C->str_asKeyword);
+        if (init_chars == NULL || as_kw_obj == NULL || as_kw_obj == Py_True) {
+            goto fallback;
+        }
+        int c0 = pp_ucs4_in_container(init_chars, PyUnicode_READ_CHAR(instring, pre_loc));
+        if (c0 < 0) return -1;
+        if (!c0) {
+            fail->loc = pre_loc;
+            fail->elem = elem;
+            fail->exc = NULL;
+            return 0;
+        }
+        tokens = PyUnicode_Substring(instring, pre_loc, pre_loc + 1);
+        if (tokens == NULL) return -1;
+        post_loc = pre_loc + 1;
+    }
+    else if (tp == C->White_type) {
+        if (pre_loc >= instrlen) {
+            fail->loc = pre_loc;
+            fail->elem = elem;
+            fail->exc = NULL;
+            return 0;
+        }
+        PyObject *match_white = pp_get_inst_attr(elem, C->str_matchWhite);
+        if (match_white == NULL) {
+            goto fallback;
+        }
+        goto fallback;
+    }
+    else if (tp == C->Empty_type) {
+        post_loc = pre_loc;
+        tokens = PyList_New(0);
+        if (tokens == NULL) return -1;
+    }
+    else if (tp == C->NoMatch_type) {
+        fail->loc = pre_loc;
+        fail->elem = elem;
+        fail->exc = NULL;
+        return 0;
+    }
+    else if (tp == C->And_type) {
+        PyObject *exprs = pp_get_inst_attr(elem, C->str_exprs);
+        if (exprs == NULL || !PyList_CheckExact(exprs) || PyList_GET_SIZE(exprs) == 0) {
+            goto fallback;
+        }
+        Py_ssize_t n = PyList_GET_SIZE(exprs);
+        Py_ssize_t cur_loc = pre_loc;
+        PyObject *resultlist = NULL;
+        int rc = pp_parse_elem(C, PyList_GET_ITEM(exprs, 0), instring, cur_loc,
+                               do_actions, 0, &cur_loc, &resultlist, fail, depth + 1);
+        if (rc <= 0) {
+            return rc;
+        }
+        if (!Py_IS_TYPE(resultlist, C->ParseResults_type)) {
+            Py_DECREF(resultlist);
+            goto fallback;
+        }
+        for (Py_ssize_t i = 1; i < n; i++) {
+            PyObject *exprtokens = NULL;
+            rc = pp_parse_elem(C, PyList_GET_ITEM(exprs, i), instring, cur_loc,
+                               do_actions, 1, &cur_loc, &exprtokens, fail, depth + 1);
+            if (rc <= 0) {
+                Py_DECREF(resultlist);
+                return rc;
+            }
+            if (!Py_IS_TYPE(exprtokens, C->ParseResults_type)) {
+                Py_DECREF(exprtokens);
+                Py_DECREF(resultlist);
+                goto fallback;
+            }
+            int iadd_rc = pp_parse_results_iadd(C, resultlist, exprtokens);
+            Py_DECREF(exprtokens);
+            if (iadd_rc < 0) {
+                Py_DECREF(resultlist);
+                if (iadd_rc == -2) goto fallback;
+                return -1;
+            }
+        }
+        post_loc = cur_loc;
+        tokens = resultlist;
+    }
+    else if (tp == C->MatchFirst_type) {
+        PyObject *exprs = pp_get_inst_attr(elem, C->str_exprs);
+        if (exprs == NULL || !PyList_CheckExact(exprs) || PyList_GET_SIZE(exprs) == 0) {
+            goto fallback;
+        }
+        Py_ssize_t n = PyList_GET_SIZE(exprs);
+        _PPFailInfo max_fail = {-1, NULL, NULL};
+        int matched = 0;
+        for (Py_ssize_t i = 0; i < n; i++) {
+            _PPFailInfo sub_fail = {-1, NULL, NULL};
+            Py_ssize_t sub_loc = pre_loc;
+            PyObject *sub_toks = NULL;
+            int rc = pp_parse_elem(C, PyList_GET_ITEM(exprs, i), instring, pre_loc,
+                                   do_actions, 1, &sub_loc, &sub_toks, &sub_fail, depth + 1);
+            if (rc == 1) {
+                pp_clear_fail(&max_fail);
+                post_loc = sub_loc;
+                tokens = sub_toks;
+                matched = 1;
+                break;
+            }
+            if (rc < 0) {
+                pp_clear_fail(&sub_fail);
+                pp_clear_fail(&max_fail);
+                return rc;
+            }
+            if (sub_fail.loc > max_fail.loc) {
+                pp_clear_fail(&max_fail);
+                max_fail = sub_fail;
+            }
+            else {
+                pp_clear_fail(&sub_fail);
+            }
+        }
+        if (!matched) {
+            if (max_fail.elem == NULL && max_fail.exc == NULL) {
+                pp_clear_fail(&max_fail);
+                goto fallback;
+            }
+            Py_ssize_t parse_start_loc = pp_pre_parse(C, elem, instring, pre_loc);
+            if (parse_start_loc < 0) {
+                pp_clear_fail(&max_fail);
+                return -1;
+            }
+            if (max_fail.loc == parse_start_loc) {
+                if (max_fail.exc != NULL) {
+                    PyObject *em = PyObject_GetAttr(elem, C->str_errmsg);
+                    if (em != NULL) {
+                        (void)PyObject_SetAttr(max_fail.exc, C->str_msg, em);
+                        Py_DECREF(em);
+                    }
+                    PyErr_Clear();
+                }
+                else {
+                    max_fail.msg_elem = elem;
+                }
+            }
+            *fail = max_fail;
+            return 0;
+        }
+    }
+    else if (tp == C->Opt_type) {
+        PyObject *sub_expr = pp_get_inst_attr(elem, C->str_expr);
+        PyObject *def_val = pp_get_inst_attr(elem, C->str_defaultValue);
+        if (sub_expr == NULL || def_val == NULL) {
+            goto fallback;
+        }
+        tokens = PyList_New(0);
+        if (tokens == NULL) return -1;
+        _PPFailInfo sub_fail = {-1, NULL, NULL};
+        Py_ssize_t sub_loc = pre_loc;
+        PyObject *sub_toks = NULL;
+        int rc = pp_parse_elem(C, sub_expr, instring, pre_loc, do_actions, 0,
+                               &sub_loc, &sub_toks, &sub_fail, depth + 1);
+        pp_clear_fail(&sub_fail);
+        if (rc == 1) {
+            post_loc = sub_loc;
+            Py_SETREF(tokens, sub_toks);
+        }
+        else if (rc < 0) {
+            Py_DECREF(tokens);
+            return rc;
+        }
+        else if (!Py_IS_TYPE(def_val, C->NullToken_type)) {
+            PyObject *sub_rname = pp_get_inst_attr(sub_expr, C->str_resultsName);
+            if (sub_rname != NULL && sub_rname != Py_None &&
+                (!PyUnicode_CheckExact(sub_rname) || PyUnicode_GET_LENGTH(sub_rname) > 0))
+            {
+                Py_DECREF(tokens);
+                goto fallback;
+            }
+            if (PyList_Append(tokens, def_val) < 0) {
+                Py_DECREF(tokens);
+                return -1;
+            }
+        }
+    }
+    else if (tp == C->ZeroOrMore_type) {
+        PyObject *sub_expr = pp_get_inst_attr(elem, C->str_expr);
+        PyObject *not_ender = pp_get_inst_attr(elem, C->str_not_ender);
+        PyObject *max_cnt_obj = pp_get_inst_attr(elem, C->str_max_count);
+        if (sub_expr == NULL ||
+            (not_ender != NULL && not_ender != Py_None) ||
+            (max_cnt_obj != NULL && max_cnt_obj != Py_None && !PyLong_CheckExact(max_cnt_obj)))
+        {
+            goto fallback;
+        }
+        Py_ssize_t max_cnt = (max_cnt_obj != NULL && max_cnt_obj != Py_None)
+                             ? PyLong_AsSsize_t(max_cnt_obj) : -1;
+        _PPFailInfo sub_fail = {-1, NULL, NULL};
+        Py_ssize_t cur_loc = pre_loc;
+        PyObject *first_toks = NULL;
+        int rc = pp_parse_elem(C, sub_expr, instring, cur_loc, do_actions, 1,
+                               &cur_loc, &first_toks, &sub_fail, depth + 1);
+        pp_clear_fail(&sub_fail);
+        if (rc < 0) {
+            return rc;
+        }
+        if (rc == 0) {
+            PyObject *rname = pp_get_inst_attr(elem, C->str_resultsName);
+            if (rname != NULL && rname != Py_None &&
+                (!PyUnicode_CheckExact(rname) || PyUnicode_GET_LENGTH(rname) > 0))
+            {
+                goto fallback;
+            }
+            tokens = PyList_New(0);
+            if (tokens == NULL) return -1;
+            post_loc = pre_loc;
+        }
+        else {
+            if (!Py_IS_TYPE(first_toks, C->ParseResults_type)) {
+                Py_DECREF(first_toks);
+                goto fallback;
+            }
+            tokens = first_toks;
+            Py_ssize_t match_count = 1;
+            while (max_cnt < 0 || match_count < max_cnt) {
+                Py_ssize_t tmp_loc = cur_loc;
+                PyObject *tmp_toks = NULL;
+                rc = pp_parse_elem(C, sub_expr, instring, cur_loc, do_actions, 1,
+                                   &tmp_loc, &tmp_toks, &sub_fail, depth + 1);
+                pp_clear_fail(&sub_fail);
+                if (rc < 0) {
+                    Py_DECREF(tokens);
+                    return rc;
+                }
+                if (rc == 0 || (tmp_loc == cur_loc && max_cnt < 0)) {
+                    Py_XDECREF(tmp_toks);
+                    break;
+                }
+                cur_loc = tmp_loc;
+                int iadd_rc = pp_parse_results_iadd(C, tokens, tmp_toks);
+                Py_DECREF(tmp_toks);
+                if (iadd_rc < 0) {
+                    Py_DECREF(tokens);
+                    if (iadd_rc == -2) goto fallback;
+                    return -1;
+                }
+                match_count++;
+            }
+            post_loc = cur_loc;
+        }
+    }
+    else if (tp == C->OneOrMore_type) {
+        PyObject *sub_expr = pp_get_inst_attr(elem, C->str_expr);
+        PyObject *not_ender = pp_get_inst_attr(elem, C->str_not_ender);
+        PyObject *max_cnt_obj = pp_get_inst_attr(elem, C->str_max_count);
+        if (sub_expr == NULL ||
+            (not_ender != NULL && not_ender != Py_None) ||
+            (max_cnt_obj != NULL && max_cnt_obj != Py_None && !PyLong_CheckExact(max_cnt_obj)))
+        {
+            goto fallback;
+        }
+        Py_ssize_t max_cnt = (max_cnt_obj != NULL && max_cnt_obj != Py_None)
+                             ? PyLong_AsSsize_t(max_cnt_obj) : -1;
+        Py_ssize_t cur_loc = pre_loc;
+        PyObject *first_toks = NULL;
+        int rc = pp_parse_elem(C, sub_expr, instring, cur_loc, do_actions, 1,
+                               &cur_loc, &first_toks, fail, depth + 1);
+        if (rc <= 0) {
+            return rc;
+        }
+        if (!Py_IS_TYPE(first_toks, C->ParseResults_type)) {
+            Py_DECREF(first_toks);
+            goto fallback;
+        }
+        tokens = first_toks;
+        Py_ssize_t match_count = 1;
+        _PPFailInfo sub_fail = {-1, NULL, NULL};
+        while (max_cnt < 0 || match_count < max_cnt) {
+            Py_ssize_t tmp_loc = cur_loc;
+            PyObject *tmp_toks = NULL;
+            rc = pp_parse_elem(C, sub_expr, instring, cur_loc, do_actions, 1,
+                               &tmp_loc, &tmp_toks, &sub_fail, depth + 1);
+            pp_clear_fail(&sub_fail);
+            if (rc < 0) {
+                Py_DECREF(tokens);
+                return rc;
+            }
+            if (rc == 0 || (tmp_loc == cur_loc && max_cnt < 0)) {
+                Py_XDECREF(tmp_toks);
+                break;
+            }
+            cur_loc = tmp_loc;
+            int iadd_rc = pp_parse_results_iadd(C, tokens, tmp_toks);
+            Py_DECREF(tmp_toks);
+            if (iadd_rc < 0) {
+                Py_DECREF(tokens);
+                if (iadd_rc == -2) goto fallback;
+                return -1;
+            }
+            match_count++;
+        }
+        post_loc = cur_loc;
+    }
+    else if (tp == C->NotAny_type) {
+        PyObject *sub_expr = pp_get_inst_attr(elem, C->str_expr);
+        if (sub_expr == NULL) {
+            goto fallback;
+        }
+        _PPFailInfo sub_fail = {-1, NULL, NULL};
+        Py_ssize_t sub_loc = pre_loc;
+        PyObject *sub_toks = NULL;
+        int rc = pp_parse_elem(C, sub_expr, instring, pre_loc, do_actions, 1,
+                               &sub_loc, &sub_toks, &sub_fail, depth + 1);
+        pp_clear_fail(&sub_fail);
+        if (rc < 0) {
+            return rc;
+        }
+        if (rc == 1) {
+            Py_DECREF(sub_toks);
+            fail->loc = pre_loc;
+            fail->elem = elem;
+            fail->exc = NULL;
+            return 0;
+        }
+        post_loc = pre_loc;
+        tokens = PyList_New(0);
+        if (tokens == NULL) return -1;
+    }
+    else if (tp == C->FollowedBy_type) {
+        PyObject *sub_expr = pp_get_inst_attr(elem, C->str_expr);
+        if (sub_expr == NULL) {
+            goto fallback;
+        }
+        Py_ssize_t sub_loc = pre_loc;
+        PyObject *sub_toks = NULL;
+        int rc = pp_parse_elem(C, sub_expr, instring, pre_loc, do_actions, 1,
+                               &sub_loc, &sub_toks, fail, depth + 1);
+        if (rc <= 0) {
+            return rc;
+        }
+        Py_DECREF(sub_toks);
+        post_loc = pre_loc;
+        tokens = PyList_New(0);
+        if (tokens == NULL) return -1;
+    }
+    else if (tp == C->Suppress_type || tp == C->Group_type ||
+             tp == C->Combine_type || tp == C->TokenConverter_type ||
+             tp == C->DelimitedList_type || tp == C->Forward_type)
+    {
+        if (tp == C->Forward_type) {
+            if (!pp_check_pe_flags(C)) {
+                if (_PyType_Lookup(C->ParserElement_type,
+                                   C->str__left_recursion_enabled) != Py_False)
+                {
+                    goto fallback;
+                }
+            }
+        }
+        PyObject *sub_expr = pp_get_inst_attr(elem, C->str_expr);
+        if (sub_expr == NULL || sub_expr == Py_None) {
+            goto fallback;
+        }
+        int rc = pp_parse_elem(C, sub_expr, instring, pre_loc, do_actions, 0,
+                               &post_loc, &tokens, fail, depth + 1);
+        if (rc <= 0) {
+            return rc;
+        }
+    }
+    else {
+        goto fallback;
+    }
+
+    /* Step 3: postParse */
+    if (tp == C->Suppress_type) {
+        PyObject *empty_list = PyList_New(0);
+        if (empty_list == NULL) {
+            Py_DECREF(tokens);
+            return -1;
+        }
+        Py_SETREF(tokens, empty_list);
+    }
+    else if (tp == C->Group_type) {
+        PyObject *as_py_list = pp_get_inst_attr(elem, C->str__asPythonList);
+        if (as_py_list == Py_True) {
+            Py_DECREF(tokens);
+            goto fallback;
+        }
+        PyObject *wrapped = PyList_New(1);
+        if (wrapped == NULL) {
+            Py_DECREF(tokens);
+            return -1;
+        }
+        PyList_SET_ITEM(wrapped, 0, tokens);
+        tokens = wrapped;
+    }
+    else if (tp == C->Combine_type) {
+        if (!Py_IS_TYPE(tokens, C->ParseResults_type)) {
+            Py_DECREF(tokens);
+            goto fallback;
+        }
+        PyObject *join_str = pp_get_inst_attr(elem, C->str_joinString);
+        if (join_str == NULL || !PyUnicode_CheckExact(join_str)) {
+            Py_DECREF(tokens);
+            goto fallback;
+        }
+        PyObject *str_list = PyList_New(0);
+        if (str_list == NULL) {
+            Py_DECREF(tokens);
+            return -1;
+        }
+        int crc = pp_collect_combine_strings(C, tokens, join_str, str_list);
+        if (crc < 0) {
+            Py_DECREF(str_list);
+            Py_DECREF(tokens);
+            if (crc == -2) goto fallback;
+            return -1;
+        }
+        PyObject *empty_str = Py_GetConstant(Py_CONSTANT_EMPTY_STR);
+        PyObject *joined = PyUnicode_Join(empty_str, str_list);
+        Py_DECREF(empty_str);
+        Py_DECREF(str_list);
+        if (joined == NULL) {
+            Py_DECREF(tokens);
+            return -1;
+        }
+        PyObject *ret_toks = pp_pr_copy(C, tokens);
+        Py_DECREF(tokens);
+        if (ret_toks == NULL || ret_toks == (PyObject *)1) {
+            Py_DECREF(joined);
+            if (ret_toks == (PyObject *)1) goto fallback;
+            return -1;
+        }
+        PyObject *rt_tl = PP_PR_SLOT(ret_toks, C->pr_toklist_offset);
+        if (PyList_SetSlice(rt_tl, 0, PyList_GET_SIZE(rt_tl), NULL) < 0) {
+            Py_DECREF(joined);
+            Py_DECREF(ret_toks);
+            return -1;
+        }
+        if (PyList_Append(rt_tl, joined) < 0) {
+            Py_DECREF(joined);
+            Py_DECREF(ret_toks);
+            return -1;
+        }
+        Py_DECREF(joined);
+
+        PyObject *rname = pp_get_inst_attr(elem, C->str_resultsName);
+        PyObject *rt_td = PP_PR_SLOT(ret_toks, C->pr_tokdict_offset);
+        if (rname != NULL && rname != Py_None &&
+            (!PyUnicode_CheckExact(rname) || PyUnicode_GET_LENGTH(rname) > 0) &&
+            PyDict_CheckExact(rt_td) && PyDict_GET_SIZE(rt_td) > 0)
+        {
+            PyObject *wrapped = PyList_New(1);
+            if (wrapped == NULL) {
+                Py_DECREF(ret_toks);
+                return -1;
+            }
+            PyList_SET_ITEM(wrapped, 0, ret_toks);
+            tokens = wrapped;
+        }
+        else {
+            tokens = ret_toks;
+        }
+    }
+
+    /* Step 4: Construct ret_tokens = ParseResults(tokens, self.resultsName, aslist=self.saveAsList, modal=self.modalResults) */
+    PyObject *results_name = pp_get_inst_attr(elem, C->str_resultsName);
+    PyObject *save_as_list_obj = pp_get_inst_attr(elem, C->str_saveAsList);
+    PyObject *modal_obj = pp_get_inst_attr(elem, C->str_modalResults);
+    int save_as_list = (save_as_list_obj == Py_True);
+    int modal_results = (modal_obj != Py_False);
+
+    PyObject *ret_tokens = pp_create_parse_results(C, tokens, results_name,
+                                                   save_as_list, modal_results);
+    Py_DECREF(tokens);
+    if (ret_tokens == NULL) {
+        return -1;
+    }
+    if (ret_tokens == (PyObject *)1) {
+        goto fallback;
+    }
+
+    /* Step 5: parseAction */
+    PyObject *pa = pp_get_inst_attr(elem, C->str_parseAction);
+    if (pa != NULL && PyList_CheckExact(pa) && PyList_GET_SIZE(pa) > 0) {
+        PyObject *cdt = pp_get_inst_attr(elem, C->str_callDuringTry);
+        if (do_actions || cdt == Py_True) {
+            Py_ssize_t npa = PyList_GET_SIZE(pa);
+            PyObject *loc_start_obj = NULL;
+            for (Py_ssize_t i = 0; i < npa; i++) {
+                PyObject *fn = PyList_GET_ITEM(pa, i);
+                PyObject *pa_res = NULL;
+                int used_fast_arity = 0;
+                if (PyFunction_Check(fn) &&
+                    PyFunction_GET_CODE(fn) == (PyObject *)C->fn_trim_arity_wrapper_code)
+                {
+                    PyObject *closure = PyFunction_GET_CLOSURE(fn);
+                    if (closure != NULL && PyTuple_GET_SIZE(closure) == 4) {
+                        PyObject *found_arity = PyCell_GET(PyTuple_GET_ITEM(closure, 0));
+                        PyObject *target_fn = PyCell_GET(PyTuple_GET_ITEM(closure, 1));
+                        PyObject *limit_obj = PyCell_GET(PyTuple_GET_ITEM(closure, 2));
+                        if (found_arity == Py_True && target_fn != NULL &&
+                            limit_obj != NULL && PyLong_CheckExact(limit_obj))
+                        {
+                            Py_ssize_t limit = PyLong_AsSsize_t(limit_obj);
+                            if (limit == 2) {
+                                used_fast_arity = 1;
+                                pa_res = PyObject_Vectorcall(target_fn, &ret_tokens, 1, NULL);
+                            }
+                            else if (limit >= 0 && limit <= 3) {
+                                if (loc_start_obj == NULL) {
+                                    loc_start_obj = PyLong_FromSsize_t(pre_loc);
+                                    if (loc_start_obj == NULL) {
+                                        Py_DECREF(ret_tokens);
+                                        return -1;
+                                    }
+                                }
+                                PyObject *full_args[3] = {instring, loc_start_obj, ret_tokens};
+                                used_fast_arity = 1;
+                                pa_res = PyObject_Vectorcall(target_fn, full_args + limit,
+                                                             (size_t)(3 - limit), NULL);
+                            }
+                        }
+                    }
+                }
+                if (!used_fast_arity ||
+                    (pa_res == NULL && PyErr_ExceptionMatches(PyExc_IndexError)))
+                {
+                    if (pa_res == NULL) {
+                        PyErr_Clear();
+                    }
+                    if (loc_start_obj == NULL) {
+                        loc_start_obj = PyLong_FromSsize_t(pre_loc);
+                        if (loc_start_obj == NULL) {
+                            Py_DECREF(ret_tokens);
+                            return -1;
+                        }
+                    }
+                    PyObject *full_args[3] = {instring, loc_start_obj, ret_tokens};
+                    pa_res = PyObject_Vectorcall(fn, full_args, 3, NULL);
+                }
+                if (pa_res == NULL) {
+                    Py_XDECREF(loc_start_obj);
+                    Py_DECREF(ret_tokens);
+                    if (PyErr_ExceptionMatches((PyObject *)C->ParseException_type)) {
+                        PyObject *exc = PyErr_GetRaisedException();
+                        PyObject *exc_loc_obj = PyObject_GetAttr(exc, C->str_loc);
+                        Py_ssize_t exc_loc = pre_loc;
+                        if (exc_loc_obj != NULL) {
+                            exc_loc = PyLong_AsSsize_t(exc_loc_obj);
+                            Py_DECREF(exc_loc_obj);
+                            if (exc_loc == -1 && PyErr_Occurred()) {
+                                PyErr_Clear();
+                                exc_loc = pre_loc;
+                            }
+                        }
+                        else {
+                            PyErr_Clear();
+                        }
+                        fail->loc = exc_loc;
+                        fail->elem = elem;
+                        fail->exc = exc;
+                        return 0;
+                    }
+                    return -1;
+                }
+                if (pa_res != Py_None && pa_res != ret_tokens) {
+                    int aslist = save_as_list &&
+                        (Py_IS_TYPE(pa_res, C->ParseResults_type) || PyList_Check(pa_res));
+                    PyObject *new_ret = pp_create_parse_results(
+                        C, pa_res, results_name, aslist, modal_results);
+                    Py_DECREF(pa_res);
+                    if (new_ret == NULL) {
+                        Py_XDECREF(loc_start_obj);
+                        Py_DECREF(ret_tokens);
+                        return -1;
+                    }
+                    if (new_ret == (PyObject *)1) {
+                        Py_XDECREF(loc_start_obj);
+                        Py_DECREF(ret_tokens);
+                        goto fallback;
+                    }
+                    Py_SETREF(ret_tokens, new_ret);
+                }
+                else {
+                    Py_DECREF(pa_res);
+                }
+            }
+            Py_XDECREF(loc_start_obj);
+        }
+    }
+
+    *out_loc = post_loc;
+    *out_tokens = ret_tokens;
+    return 1;
+
+fallback:
+    if (depth == 0) {
+        return -2;
+    }
+    return pp_parse_elem_fallback(C, elem, instring, loc, do_actions,
+                                  call_pre_parse, out_loc, out_tokens, fail);
+}
+
+static inline int
+pp_classify_func(_PyparsingCache *C, PyFunctionObject *func)
+{
+    PyCodeObject *code = (PyCodeObject *)PyFunction_GET_CODE(func);
+    uint32_t ver = func->func_version;
+    if (code == C->fn_pe_parseNoCache_code && ver == C->fn_pe_parseNoCache_ver) {
+        return PP_FUNC_PE_PARSE_NO_CACHE;
+    }
+    if (code == C->fn_pe_parse_string_code && ver == C->fn_pe_parse_string_ver) {
+        return PP_FUNC_PE_PARSE_STRING;
+    }
+    if (code == C->fn_pr_as_list_code && ver == C->fn_pr_as_list_ver) {
+        return PP_FUNC_PR_AS_LIST;
+    }
+    if (code == C->fn_pr_as_dict_code && ver == C->fn_pr_as_dict_ver) {
+        return PP_FUNC_PR_AS_DICT;
+    }
+    if (code == C->fn_pr_haskeys_code && ver == C->fn_pr_haskeys_ver) {
+        return PP_FUNC_PR_HASKEYS;
+    }
+    if (code == C->fn_pr_get_code && ver == C->fn_pr_get_ver) {
+        return PP_FUNC_PR_GET;
+    }
+    if (code == C->fn_pr_copy_code && ver == C->fn_pr_copy_ver) {
+        return PP_FUNC_PR_COPY;
+    }
+    return PP_FUNC_NONE;
+}
+
+int
+_PyEval_IsPyparsingFastCall(PyObject *func)
+{
+    if (!PyFunction_Check(func)) {
+        return 0;
+    }
+    _PyparsingCache *C = pp_ensure_cache_for_func((PyFunctionObject *)func);
+    if (C == NULL) {
+        return 0;
+    }
+    return pp_classify_func(C, (PyFunctionObject *)func) != PP_FUNC_NONE;
+}
+
+static PyObject *
+pp_exec_parse_no_cache(_PyparsingCache *C, PyObject *self, PyObject *instring,
+                       PyObject *loc_obj, int do_actions, int call_pre_parse)
+{
+    if (!PyUnicode_CheckExact(instring) || !PyLong_CheckExact(loc_obj)) {
+        return (PyObject *)1;
+    }
+    Py_ssize_t loc = PyLong_AsSsize_t(loc_obj);
+    if (loc < 0) {
+        if (PyErr_Occurred()) {
+            PyErr_Clear();
+        }
+        return (PyObject *)1;
+    }
+    Py_ssize_t out_loc = loc;
+    PyObject *out_tokens = NULL;
+    _PPFailInfo fail = {-1, NULL, NULL};
+    int rc = pp_parse_elem(C, self, instring, loc, do_actions, call_pre_parse,
+                           &out_loc, &out_tokens, &fail, 0);
+    if (rc == 1) {
+        PyObject *new_loc_obj = PyLong_FromSsize_t(out_loc);
+        if (new_loc_obj == NULL) {
+            Py_DECREF(out_tokens);
+            return NULL;
+        }
+        PyObject *ret = PyTuple_New(2);
+        if (ret == NULL) {
+            Py_DECREF(new_loc_obj);
+            Py_DECREF(out_tokens);
+            return NULL;
+        }
+        PyTuple_SET_ITEM(ret, 0, new_loc_obj);
+        PyTuple_SET_ITEM(ret, 1, out_tokens);
+        return ret;
+    }
+    if (rc == 0) {
+        pp_raise_fail(C, instring, &fail);
+        return NULL;
+    }
+    if (rc == -2) {
+        return (PyObject *)1;
+    }
+    return NULL;
+}
+
+static PyObject *
+pp_exec_parse_string(_PyparsingCache *C, PyObject *self, PyObject *instring, int parse_all)
+{
+    if (!PyUnicode_CheckExact(instring)) {
+        return (PyObject *)1;
+    }
+    if (pp_get_inst_attr(self, C->str_streamlined) != Py_True) {
+        return (PyObject *)1;
+    }
+    PyObject *ign = pp_get_inst_attr(self, C->str_ignoreExprs);
+    if (ign == NULL || !PyList_CheckExact(ign) || PyList_GET_SIZE(ign) != 0) {
+        return (PyObject *)1;
+    }
+    /* Verify packrat, left_recursion, and verbose_stacktrace are disabled */
+    if (!pp_check_pe_flags(C)) {
+        return (PyObject *)1;
+    }
+
+    PyObject *work_str = NULL;
+    if (pp_get_inst_attr(self, C->str_keepTabs) == Py_False) {
+        Py_ssize_t len = PyUnicode_GET_LENGTH(instring);
+        int has_tab = 0;
+        if (PyUnicode_KIND(instring) == PyUnicode_1BYTE_KIND) {
+            has_tab = (memchr(PyUnicode_1BYTE_DATA(instring), '\t', (size_t)len) != NULL);
+        }
+        else {
+            has_tab = (PyUnicode_FindChar(instring, '\t', 0, len, 1) >= 0);
+        }
+        if (has_tab) {
+            work_str = PyObject_CallMethodNoArgs(instring, C->str_expandtabs);
+            if (work_str == NULL) {
+                return NULL;
+            }
+        }
+        else {
+            work_str = Py_NewRef(instring);
+        }
+    }
+    else {
+        work_str = Py_NewRef(instring);
+    }
+
+    Py_ssize_t out_loc = 0;
+    PyObject *out_tokens = NULL;
+    _PPFailInfo fail = {-1, NULL, NULL};
+    int rc = pp_parse_elem(C, self, work_str, 0, 1, 1, &out_loc, &out_tokens, &fail, 0);
+    if (rc == 1) {
+        if (parse_all) {
+            Py_ssize_t end_loc = pp_pre_parse(C, self, work_str, out_loc);
+            if (end_loc < 0) {
+                Py_DECREF(out_tokens);
+                Py_DECREF(work_str);
+                return NULL;
+            }
+            if (end_loc != PyUnicode_GET_LENGTH(work_str)) {
+                /* Let Python parse_string raise the exact StringEnd ParseException */
+                Py_DECREF(out_tokens);
+                Py_DECREF(work_str);
+                return (PyObject *)1;
+            }
+        }
+        Py_DECREF(work_str);
+        return out_tokens;
+    }
+    if (rc == 0) {
+        pp_raise_fail(C, work_str, &fail);
+        Py_DECREF(work_str);
+        return NULL;
+    }
+    Py_DECREF(work_str);
+    if (rc == -2) {
+        return (PyObject *)1;
+    }
+    if (PyErr_ExceptionMatches((PyObject *)C->ParseBaseException_type)) {
+        PyObject *exc = PyErr_GetRaisedException();
+        PyException_SetTraceback(exc, Py_None);
+        PyErr_SetRaisedException(exc);
+    }
+    else if (PyErr_Occurred()) {
+        PyObject *exc = PyErr_GetRaisedException();
+        if (strcmp(Py_TYPE(exc)->tp_name, "_ParseActionIndexError") == 0) {
+            PyObject *inner = PyObject_GetAttrString(exc, "exc");
+            if (inner != NULL) {
+                Py_DECREF(exc);
+                PyErr_SetRaisedException(inner);
+                return NULL;
+            }
+            PyErr_Clear();
+        }
+        PyErr_SetRaisedException(exc);
+    }
+    return NULL;
+}
+
+static PyObject *
+pp_try_fast_call_inner(PyFunctionObject *func, PyObject *const *args, Py_ssize_t nargs)
+{
+    if (!_Py_pyparsing_opt_enabled) {
+        return (PyObject *)1;
+    }
+    PyThreadState *tstate = _PyThreadState_GET();
+    if (tstate->c_tracefunc != NULL || tstate->c_profilefunc != NULL) {
+        return (PyObject *)1;
+    }
+    _PyparsingCache *C = pp_ensure_cache_for_func(func);
+    if (C == NULL) {
+        return (PyObject *)1;
+    }
+    int kind = pp_classify_func(C, func);
+    switch (kind) {
+        case PP_FUNC_PE_PARSE_NO_CACHE: {
+            if (nargs < 3 || nargs > 5) {
+                return (PyObject *)1;
+            }
+            int do_actions = 1;
+            int call_pre_parse = 1;
+            if (nargs >= 4) {
+                int b = (args[3] == Py_True) ? 1 : (args[3] == Py_False ? 0 : PyObject_IsTrue(args[3]));
+                if (b < 0) return NULL;
+                do_actions = b;
+            }
+            if (nargs == 5) {
+                int b = (args[4] == Py_True) ? 1 : (args[4] == Py_False ? 0 : PyObject_IsTrue(args[4]));
+                if (b < 0) return NULL;
+                call_pre_parse = b;
+            }
+            return pp_exec_parse_no_cache(C, args[0], args[1], args[2], do_actions, call_pre_parse);
+        }
+        case PP_FUNC_PE_PARSE_STRING: {
+            if (nargs < 2 || nargs > 3) {
+                return (PyObject *)1;
+            }
+            int parse_all = 0;
+            if (nargs == 3) {
+                int b = (args[2] == Py_True) ? 1 : (args[2] == Py_False ? 0 : PyObject_IsTrue(args[2]));
+                if (b < 0) return NULL;
+                parse_all = b;
+            }
+            return pp_exec_parse_string(C, args[0], args[1], parse_all);
+        }
+        case PP_FUNC_PR_AS_LIST: {
+            if (nargs != 1 || !Py_IS_TYPE(args[0], C->ParseResults_type)) {
+                return (PyObject *)1;
+            }
+            return pp_pr_as_list(C, args[0]);
+        }
+        case PP_FUNC_PR_AS_DICT: {
+            if (nargs != 1 || !Py_IS_TYPE(args[0], C->ParseResults_type)) {
+                return (PyObject *)1;
+            }
+            return pp_pr_as_dict(C, args[0]);
+        }
+        case PP_FUNC_PR_HASKEYS: {
+            if (nargs != 1 || !Py_IS_TYPE(args[0], C->ParseResults_type)) {
+                return (PyObject *)1;
+            }
+            PyObject *td = PP_PR_SLOT(args[0], C->pr_tokdict_offset);
+            if (!PyDict_CheckExact(td)) {
+                return (PyObject *)1;
+            }
+            return PyBool_FromLong(PyDict_GET_SIZE(td) > 0);
+        }
+        case PP_FUNC_PR_GET: {
+            if ((nargs != 2 && nargs != 3) || !Py_IS_TYPE(args[0], C->ParseResults_type)) {
+                return (PyObject *)1;
+            }
+            PyObject *td = PP_PR_SLOT(args[0], C->pr_tokdict_offset);
+            if (!PyDict_CheckExact(td)) {
+                return (PyObject *)1;
+            }
+            PyObject *existing = PyDict_GetItemWithError(td, args[1]);
+            if (existing == NULL) {
+                if (PyErr_Occurred()) {
+                    return NULL;
+                }
+                PyObject *def_val = (nargs == 3) ? args[2] : Py_None;
+                return Py_NewRef(def_val);
+            }
+            return pp_pr_getitem_key(C, args[0], args[1]);
+        }
+        case PP_FUNC_PR_COPY: {
+            if (nargs != 1 || !Py_IS_TYPE(args[0], C->ParseResults_type)) {
+                return (PyObject *)1;
+            }
+            return pp_pr_copy(C, args[0]);
+        }
+        default:
+            return (PyObject *)1;
+    }
+}
+
+PyObject *
+_PyEval_TryFastPyparsingCall(PyObject *callable, PyObject *const *args,
+                             Py_ssize_t total_args, int *handled)
+{
+    if (!PyFunction_Check(callable)) {
+        *handled = 0;
+        return NULL;
+    }
+    PyObject *res = pp_try_fast_call_inner((PyFunctionObject *)callable, args, total_args);
+    if (res == (PyObject *)1) {
+        *handled = 0;
+        return NULL;
+    }
+    *handled = 1;
+    return res;
+}
+
+static PyObject *
+pp_try_fast_kw_call_inner(PyFunctionObject *func, PyObject *const *args,
+                          Py_ssize_t total_args, PyObject *kwnames)
+{
+    if (!_Py_pyparsing_opt_enabled || kwnames == NULL || !PyTuple_CheckExact(kwnames)) {
+        return (PyObject *)1;
+    }
+    PyThreadState *tstate = _PyThreadState_GET();
+    if (tstate->c_tracefunc != NULL || tstate->c_profilefunc != NULL) {
+        return (PyObject *)1;
+    }
+    _PyparsingCache *C = pp_ensure_cache_for_func(func);
+    if (C == NULL) {
+        return (PyObject *)1;
+    }
+    int kind = pp_classify_func(C, func);
+    Py_ssize_t nkw = PyTuple_GET_SIZE(kwnames);
+    Py_ssize_t nargs = total_args - nkw;
+    if (nargs < 1) {
+        return (PyObject *)1;
+    }
+    switch (kind) {
+        case PP_FUNC_PE_PARSE_NO_CACHE: {
+            if (nargs < 3 || nargs + nkw > 5) {
+                return (PyObject *)1;
+            }
+            int do_actions = 1;
+            int call_pre_parse = 1;
+            if (nargs >= 4) {
+                int b = (args[3] == Py_True) ? 1 : (args[3] == Py_False ? 0 : PyObject_IsTrue(args[3]));
+                if (b < 0) return NULL;
+                do_actions = b;
+            }
+            if (nargs == 5) {
+                int b = (args[4] == Py_True) ? 1 : (args[4] == Py_False ? 0 : PyObject_IsTrue(args[4]));
+                if (b < 0) return NULL;
+                call_pre_parse = b;
+            }
+            for (Py_ssize_t i = 0; i < nkw; i++) {
+                PyObject *k = PyTuple_GET_ITEM(kwnames, i);
+                PyObject *v = args[nargs + i];
+                if (nargs < 4 && PyUnicode_CompareWithASCIIString(k, "do_actions") == 0) {
+                    int b = (v == Py_True) ? 1 : (v == Py_False ? 0 : PyObject_IsTrue(v));
+                    if (b < 0) return NULL;
+                    do_actions = b;
+                }
+                else if (nargs < 5 && PyUnicode_CompareWithASCIIString(k, "callPreParse") == 0) {
+                    int b = (v == Py_True) ? 1 : (v == Py_False ? 0 : PyObject_IsTrue(v));
+                    if (b < 0) return NULL;
+                    call_pre_parse = b;
+                }
+                else {
+                    return (PyObject *)1;
+                }
+            }
+            return pp_exec_parse_no_cache(C, args[0], args[1], args[2], do_actions, call_pre_parse);
+        }
+        case PP_FUNC_PE_PARSE_STRING: {
+            if (nargs < 2 || nargs > 3 || nkw > 1) {
+                return (PyObject *)1;
+            }
+            int parse_all = 0;
+            if (nargs == 3) {
+                int b = (args[2] == Py_True) ? 1 : (args[2] == Py_False ? 0 : PyObject_IsTrue(args[2]));
+                if (b < 0) return NULL;
+                parse_all = b;
+            }
+            for (Py_ssize_t i = 0; i < nkw; i++) {
+                PyObject *k = PyTuple_GET_ITEM(kwnames, i);
+                PyObject *v = args[nargs + i];
+                if ((nargs < 3 && (k == C->str_parse_all || PyUnicode_CompareWithASCIIString(k, "parse_all") == 0)) ||
+                    k == C->str_parseAll || PyUnicode_CompareWithASCIIString(k, "parseAll") == 0)
+                {
+                    int b = (v == Py_True) ? 1 : (v == Py_False ? 0 : PyObject_IsTrue(v));
+                    if (b < 0) return NULL;
+                    parse_all = parse_all || b;
+                }
+                else {
+                    return (PyObject *)1;
+                }
+            }
+            return pp_exec_parse_string(C, args[0], args[1], parse_all);
+        }
+        case PP_FUNC_PR_AS_LIST: {
+            if (nargs != 1 || nkw != 1 || !Py_IS_TYPE(args[0], C->ParseResults_type)) {
+                return (PyObject *)1;
+            }
+            PyObject *k = PyTuple_GET_ITEM(kwnames, 0);
+            PyObject *v = args[1];
+            if ((k == C->str_flatten || PyUnicode_CompareWithASCIIString(k, "flatten") == 0) &&
+                v == Py_False)
+            {
+                return pp_pr_as_list(C, args[0]);
+            }
+            return (PyObject *)1;
+        }
+        default:
+            return (PyObject *)1;
+    }
+}
+
+PyObject *
+_PyEval_TryFastPyparsingKwCall(PyObject *callable, PyObject *const *args,
+                               Py_ssize_t total_args, PyObject *kwnames, int *handled)
+{
+    if (!PyFunction_Check(callable)) {
+        *handled = 0;
+        return NULL;
+    }
+    PyObject *res = pp_try_fast_kw_call_inner((PyFunctionObject *)callable, args, total_args, kwnames);
+    if (res == (PyObject *)1) {
+        *handled = 0;
+        return NULL;
+    }
+    *handled = 1;
+    return res;
+}
+
+
 
 
 

@@ -2938,13 +2938,20 @@
             _PyStackRef res;
             _PyStackRef _stack_item_0 = _tos_cache0;
             value = _stack_item_0;
+            PyObject *val_o = PyStackRef_AsPyObjectBorrow(value);
             stack_pointer[0] = value;
             stack_pointer += 1;
             ASSERT_WITHIN_STACK_BOUNDS(__FILE__, __LINE__);
             _PyFrame_SetStackPointer(frame, stack_pointer);
             _PyFrame_StackPointerValidate(frame);
-            int err = PyObject_IsTrue(PyStackRef_AsPyObjectBorrow(value));
+            int err = _Py_pyparsing_opt_enabled ? _PyEval_TryFastPyparsingToBool(val_o) : -2;
             _PyFrame_StackPointerInvalidate(frame);
+            if (err == -2) {
+                assert(stack_pointer == _PyFrame_GetStackPointer(frame));
+                _PyFrame_StackPointerValidate(frame);
+                err = PyObject_IsTrue(val_o);
+                _PyFrame_StackPointerInvalidate(frame);
+            }
             stack_pointer += -1;
             ASSERT_WITHIN_STACK_BOUNDS(__FILE__, __LINE__);
             _PyFrame_SetStackPointer(frame, stack_pointer);
@@ -18315,6 +18322,39 @@
                     }
                 }
             }
+            if (!dm_done && _Py_pyparsing_opt_enabled && !tstate->c_tracefunc && !tstate->c_profilefunc &&
+                total_args >= 1 && total_args <= 6)
+            {
+                PyObject *raw_args[6];
+                for (int i = 0; i < total_args; i++) {
+                    raw_args[i] = PyStackRef_AsPyObjectBorrow(args[i]);
+                }
+                int pp_handled = 0;
+                _PyFrame_SetStackPointer(frame, stack_pointer);
+                _PyFrame_StackPointerValidate(frame);
+                PyObject *pp_res = _PyEval_TryFastPyparsingCall(
+                    callable_o, raw_args, total_args, &pp_handled);
+                _PyFrame_StackPointerInvalidate(frame);
+                if (pp_handled) {
+                    dm_done = 1;
+                    _PyStackRef *arguments = args;
+                    int callable_off = PyStackRef_IsNull(self_or_null) ? -2 : -1;
+                    for (int i = 0; i < total_args; i++) {
+                        assert(stack_pointer == _PyFrame_GetStackPointer(frame));
+                        _PyFrame_StackPointerValidate(frame);
+                        PyStackRef_CLOSE(arguments[i]);
+                        _PyFrame_StackPointerInvalidate(frame);
+                    }
+                    assert(stack_pointer == _PyFrame_GetStackPointer(frame));
+                    _PyFrame_StackPointerValidate(frame);
+                    PyStackRef_CLOSE(arguments[callable_off]);
+                    _PyFrame_StackPointerInvalidate(frame);
+                    if (pp_res != NULL) {
+                        arguments[callable_off] = PyStackRef_FromPyObjectSteal(pp_res);
+                        temp = frame;
+                    }
+                }
+            }
             #endif
             if (!dm_done) {
                 int code_flags = ((PyCodeObject*)PyFunction_GET_CODE(callable_o))->co_flags;
@@ -18561,10 +18601,10 @@
             }
             PyObject *res_o = NULL;
             int fast_done = 0;
-            if (_Py_datamodel_opt_enabled && PyStackRef_IsNull(self_or_null)) {
+            if ((_Py_datamodel_opt_enabled || _Py_pyparsing_opt_enabled) && PyStackRef_IsNull(self_or_null)) {
                 PyObject *callable_o = PyStackRef_AsPyObjectBorrow(callable);
                 _PyStackRef c_ref = callable;
-                if (total_args == 3 &&
+                if (_Py_datamodel_opt_enabled && total_args == 3 &&
                     _PyEval_TryFastObjectSetAttr(
                         callable_o,
                         PyStackRef_AsPyObjectBorrow(arguments[0]),
@@ -18590,7 +18630,7 @@
                     res_o = Py_NewRef(Py_None);
                     fast_done = 1;
                 }
-                else if (total_args == 2 &&
+                else if (_Py_datamodel_opt_enabled && total_args == 2 &&
                          _PyEval_TryFastObjectSetAttr(
                              callable_o,
                              NULL,
@@ -18612,7 +18652,7 @@
                     res_o = Py_NewRef(Py_None);
                     fast_done = 1;
                 }
-                else if (total_args == 1 && PyFunction_Check(callable_o)) {
+                else if (_Py_datamodel_opt_enabled && total_args == 1 && PyFunction_Check(callable_o)) {
                     int dm_handled = 0;
                     _PyFrame_SetStackPointer(frame, stack_pointer);
                     _PyFrame_StackPointerValidate(frame);
@@ -18707,6 +18747,38 @@
                         callable_o, raw_args, total_args, &jj_handled);
                     _PyFrame_StackPointerInvalidate(frame);
                     if (jj_handled) {
+                        _PyStackRef c_ref = callable;
+                        for (int i = 0; i < total_args; i++) {
+                            assert(stack_pointer == _PyFrame_GetStackPointer(frame));
+                            _PyFrame_StackPointerValidate(frame);
+                            PyStackRef_CLOSE(arguments[i]);
+                            _PyFrame_StackPointerInvalidate(frame);
+                        }
+                        assert(stack_pointer == _PyFrame_GetStackPointer(frame));
+                        _PyFrame_StackPointerValidate(frame);
+                        PyStackRef_CLOSE(c_ref);
+                        _PyFrame_StackPointerInvalidate(frame);
+                        fast_done = 1;
+                    }
+                }
+            }
+            if (!fast_done && _Py_pyparsing_opt_enabled &&
+                !tstate->c_tracefunc && !tstate->c_profilefunc &&
+                total_args >= 1 && total_args <= 6)
+            {
+                PyObject *callable_o = PyStackRef_AsPyObjectBorrow(callable);
+                if (PyFunction_Check(callable_o)) {
+                    PyObject *raw_args[6];
+                    for (int i = 0; i < total_args; i++) {
+                        raw_args[i] = PyStackRef_AsPyObjectBorrow(arguments[i]);
+                    }
+                    int pp_handled = 0;
+                    _PyFrame_SetStackPointer(frame, stack_pointer);
+                    _PyFrame_StackPointerValidate(frame);
+                    res_o = _PyEval_TryFastPyparsingCall(
+                        callable_o, raw_args, total_args, &pp_handled);
+                    _PyFrame_StackPointerInvalidate(frame);
+                    if (pp_handled) {
                         _PyStackRef c_ref = callable;
                         for (int i = 0; i < total_args; i++) {
                             assert(stack_pointer == _PyFrame_GetStackPointer(frame));
@@ -21606,6 +21678,43 @@
                 }
                 stack_pointer += -1;
             }
+            if (!dm_done && _Py_pyparsing_opt_enabled && !tstate->c_tracefunc && !tstate->c_profilefunc &&
+                total_args >= 2 && total_args <= 6)
+            {
+                PyObject *raw_args[6];
+                for (int i = 0; i < total_args; i++) {
+                    raw_args[i] = PyStackRef_AsPyObjectBorrow(arguments[i]);
+                }
+                int pp_handled = 0;
+                stack_pointer[0] = kwnames;
+                stack_pointer += 1;
+                ASSERT_WITHIN_STACK_BOUNDS(__FILE__, __LINE__);
+                _PyFrame_SetStackPointer(frame, stack_pointer);
+                _PyFrame_StackPointerValidate(frame);
+                PyObject *pp_res = _PyEval_TryFastPyparsingKwCall(
+                    callable_o, raw_args, total_args, kwnames_o, &pp_handled);
+                _PyFrame_StackPointerInvalidate(frame);
+                if (pp_handled) {
+                    dm_done = 1;
+                    int callable_off = PyStackRef_IsNull(self_or_null) ? -2 : -1;
+                    _PyStackRef c_ref = callable;
+                    for (int i = 0; i < total_args; i++) {
+                        assert(stack_pointer == _PyFrame_GetStackPointer(frame));
+                        _PyFrame_StackPointerValidate(frame);
+                        PyStackRef_CLOSE(arguments[i]);
+                        _PyFrame_StackPointerInvalidate(frame);
+                    }
+                    assert(stack_pointer == _PyFrame_GetStackPointer(frame));
+                    _PyFrame_StackPointerValidate(frame);
+                    PyStackRef_CLOSE(c_ref);
+                    _PyFrame_StackPointerInvalidate(frame);
+                    if (pp_res != NULL) {
+                        arguments[callable_off] = PyStackRef_FromPyObjectSteal(pp_res);
+                        temp = frame;
+                    }
+                }
+                stack_pointer += -1;
+            }
             #endif
             if (!dm_done) {
                 int code_flags = ((PyCodeObject*)PyFunction_GET_CODE(callable_o))->co_flags;
@@ -21797,7 +21906,7 @@
             }
             PyObject *res_o = NULL;
             int fast_done = 0;
-            if (_Py_datamodel_opt_enabled && PyStackRef_IsNull(self_or_null) &&
+            if ((_Py_datamodel_opt_enabled || _Py_pyparsing_opt_enabled) && PyStackRef_IsNull(self_or_null) &&
                 total_args <= _PY_DATAMODEL_MAX_FIELDS + 1)
             {
                 PyObject *callable_o = PyStackRef_AsPyObjectBorrow(callable);
@@ -21835,7 +21944,7 @@
                         fast_done = 1;
                     }
                 }
-                else if (PyFunction_Check(callable_o)) {
+                else if (_Py_datamodel_opt_enabled && PyFunction_Check(callable_o)) {
                     PyObject *raw_args[_PY_DATAMODEL_MAX_FIELDS + 1];
                     for (int i = 0; i < total_args; i++) {
                         raw_args[i] = PyStackRef_AsPyObjectBorrow(arguments[i]);
@@ -21870,6 +21979,48 @@
                     stack_pointer += 1;
                 }
                 stack_pointer += -1;
+            }
+            if (!fast_done && _Py_pyparsing_opt_enabled &&
+                !tstate->c_tracefunc && !tstate->c_profilefunc &&
+                total_args >= 2 && total_args <= 6)
+            {
+                PyObject *callable_o = PyStackRef_AsPyObjectBorrow(callable);
+                PyObject *kwnames_o = PyStackRef_AsPyObjectBorrow(kwnames);
+                if (PyFunction_Check(callable_o)) {
+                    PyObject *raw_args[6];
+                    for (int i = 0; i < total_args; i++) {
+                        raw_args[i] = PyStackRef_AsPyObjectBorrow(arguments[i]);
+                    }
+                    int pp_handled = 0;
+                    stack_pointer[0] = kwnames;
+                    stack_pointer += 1;
+                    ASSERT_WITHIN_STACK_BOUNDS(__FILE__, __LINE__);
+                    _PyFrame_SetStackPointer(frame, stack_pointer);
+                    _PyFrame_StackPointerValidate(frame);
+                    res_o = _PyEval_TryFastPyparsingKwCall(
+                        callable_o, raw_args, total_args, kwnames_o, &pp_handled);
+                    _PyFrame_StackPointerInvalidate(frame);
+                    if (pp_handled) {
+                        _PyStackRef c_ref = callable;
+                        _PyStackRef kw_ref = kwnames;
+                        for (int i = 0; i < total_args; i++) {
+                            assert(stack_pointer == _PyFrame_GetStackPointer(frame));
+                            _PyFrame_StackPointerValidate(frame);
+                            PyStackRef_CLOSE(arguments[i]);
+                            _PyFrame_StackPointerInvalidate(frame);
+                        }
+                        assert(stack_pointer == _PyFrame_GetStackPointer(frame));
+                        _PyFrame_StackPointerValidate(frame);
+                        PyStackRef_CLOSE(kw_ref);
+                        _PyFrame_StackPointerInvalidate(frame);
+                        assert(stack_pointer == _PyFrame_GetStackPointer(frame));
+                        _PyFrame_StackPointerValidate(frame);
+                        PyStackRef_CLOSE(c_ref);
+                        _PyFrame_StackPointerInvalidate(frame);
+                        fast_done = 1;
+                    }
+                    stack_pointer += -1;
+                }
             }
             if (!fast_done) {
                 stack_pointer[0] = kwnames;

@@ -2285,6 +2285,9 @@ _PyEval_BinaryOpExtendGuardFast(_PyBinaryOpSpecializationDescr *d,
     if (d->result_unique == 4) {
         return _PyEval_MpmathBinOpGuard(left_o, right_o, oparg);
     }
+    if (d->result_unique == 5) {
+        return _PyEval_PyparsingBinOpGuard(left_o, right_o, oparg);
+    }
     if (d->guard == NULL) {
         return Py_TYPE(left_o) == d->lhs_type && Py_TYPE(right_o) == d->rhs_type;
     }
@@ -2983,6 +2986,18 @@ _PyEval_BinaryOpExtendFast(_PyBinaryOpSpecializationDescr *d,
         }
         return _PyEval_FallbackBinaryOp(left_o, right_o, oparg);
     }
+    if (d->result_unique == 5) {
+        if (_Py_pyparsing_opt_enabled) {
+            PyObject *pp_res = _PyEval_TryFastPyparsingBinOp(left_o, right_o, oparg);
+            if (pp_res != NULL) {
+                return PyStackRef_FromPyObjectSteal(pp_res);
+            }
+            if (_PyErr_Occurred(_PyThreadState_GET())) {
+                return PyStackRef_NULL;
+            }
+        }
+        return _PyEval_FallbackBinaryOp(left_o, right_o, oparg);
+    }
     PyObject *res_o = d->action(left_o, right_o);
     if (res_o == NULL) {
         return PyStackRef_NULL;
@@ -3018,6 +3033,15 @@ _PyEval_BinaryOpInPlace(_PyStackRef *plhs, _PyStackRef *prhs,
                 return res;
             }
             return PyStackRef_FromPyObjectSteal(mp_res);
+        }
+        if (_PyErr_Occurred(_PyThreadState_GET())) {
+            return PyStackRef_NULL;
+        }
+    }
+    if (_Py_pyparsing_opt_enabled && !PyFloat_CheckExact(lhs_o) && !PyLong_CheckExact(lhs_o) && !PyUnicode_CheckExact(lhs_o)) {
+        PyObject *pp_res = _PyEval_TryFastPyparsingBinOp(lhs_o, rhs_o, oparg);
+        if (pp_res != NULL) {
+            return PyStackRef_FromPyObjectSteal(pp_res);
         }
         if (_PyErr_Occurred(_PyThreadState_GET())) {
             return PyStackRef_NULL;

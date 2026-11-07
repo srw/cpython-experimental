@@ -840,7 +840,7 @@ _PyJit_translate_single_bytecode_to_trace(
 
     bool fast_inlined_py_call =
         (opcode == CALL_PY_GENERAL || opcode == CALL_BOUND_METHOD_GENERAL ||
-         opcode == CALL_KW_PY ||
+         opcode == CALL_KW_PY || opcode == CALL_KW_BOUND_METHOD ||
          opcode == CALL_ALLOC_AND_ENTER_INIT) &&
         frame == tracer->prev_state.instr_frame;
     bool needs_guard_ip = OPCODE_HAS_NEEDS_GUARD_IP(opcode) && !fast_inlined_py_call;
@@ -1032,7 +1032,9 @@ _PyJit_translate_single_bytecode_to_trace(
                         uop = _CALL_KW_NON_PY;
                     }
                     else if (uop == _SAVE_RETURN_OFFSET || uop == _PUSH_FRAME ||
-                             uop == _RECORD_CALLABLE || uop == _RECORD_BOUND_METHOD ||
+                             uop == _RECORD_CALLABLE || uop == _RECORD_CALLABLE_KW ||
+                             uop == _RECORD_BOUND_METHOD ||
+                             uop == _CHECK_FUNCTION_VERSION || uop == _CHECK_FUNCTION_VERSION_KW ||
                              uop == _CHECK_OBJECT ||
                              uop == _CHECK_RECURSION_REMAINING || uop == _CREATE_INIT_FRAME)
                     {
