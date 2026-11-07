@@ -399,6 +399,7 @@ PyAPI_DATA(int) _Py_datamodel_opt_enabled;
 PyAPI_DATA(int) _Py_mpmath_opt_enabled;
 PyAPI_DATA(int) _Py_jinja_opt_enabled;
 PyAPI_DATA(int) _Py_pyparsing_opt_enabled;
+PyAPI_DATA(int) _Py_tree_opt_enabled;
 PyAPI_FUNC(PyObject *) _PyType_TryFastInlineIterDict(PyObject *self);
 PyAPI_FUNC(int) _PyEval_TryBulkGraphDictFromGen(PyObject *dict, PyObject *gen_o);
 PyAPI_FUNC(int) _PyEval_FastRationalOpBig(PyObject *left_o, PyObject *right_o,
@@ -430,6 +431,12 @@ PyAPI_FUNC(PyObject *) _PyEval_TryFastPyparsingKwCall(PyObject *callable, PyObje
 PyAPI_FUNC(int) _PyEval_PyparsingBinOpGuard(PyObject *lhs, PyObject *rhs, int oparg);
 PyAPI_FUNC(PyObject *) _PyEval_TryFastPyparsingBinOp(PyObject *lhs, PyObject *rhs, int oparg);
 PyAPI_FUNC(int) _PyEval_TryFastPyparsingToBool(PyObject *obj);
+PyAPI_FUNC(int) _PyEval_IsTreeFastCall(PyObject *func);
+PyAPI_FUNC(int) _PyEval_IsTreeFastProperty(PyObject *fget);
+PyAPI_FUNC(PyObject *) _PyEval_TryFastTreePropertyGet(PyObject *fget, PyObject *self, int *handled);
+PyAPI_FUNC(PyObject *) _PyEval_TryFastTreeCall(PyObject *callable, PyObject *const *args, Py_ssize_t total_args, int *handled);
+PyAPI_FUNC(PyObject *) _PyEval_TryFastTreeKwCall(PyObject *callable, PyObject *const *args, Py_ssize_t total_args, PyObject *kwnames, int *handled);
+PyAPI_FUNC(int) _PyEval_TryFastTreeToBool(PyObject *obj);
 
 struct _specialization_cache {
     // In order to avoid bloating the bytecode with lots of inline caches, the

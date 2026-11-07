@@ -955,7 +955,7 @@
                 PyObject *getitem_o;
                 uint32_t cached_version;
                 if (oparg == NB_SUBSCR) {
-                    if (_Py_graph_opt_enabled && ht->_spec_cache.getitem_plan.enabled) {
+                    if (_Py_graph_opt_enabled && ht->_spec_cache.getitem_plan.enabled && (_Py_tree_opt_enabled || ht->_spec_cache.getitem_plan.wrap_type != NULL) && ht->_spec_cache.getitem_version == tp->tp_version_tag && tp->tp_version_tag != 0) {
                         UPDATE_MISS_STATS(BINARY_OP);
                         assert(_PyOpcode_Deopt[opcode] == (BINARY_OP));
                         JUMP_TO_PREDICTED(BINARY_OP);
@@ -3036,6 +3036,39 @@
                         }
                     }
                 }
+                if (!dm_done && _Py_tree_opt_enabled && !tstate->c_tracefunc && !tstate->c_profilefunc &&
+                    total_args >= 1 && total_args <= 10)
+                {
+                    PyObject *raw_args[10];
+                    for (int i = 0; i < total_args; i++) {
+                        raw_args[i] = PyStackRef_AsPyObjectBorrow(args[i]);
+                    }
+                    int tr_handled = 0;
+                    assert(stack_pointer == _PyFrame_GetStackPointer(frame));
+                    _PyFrame_StackPointerValidate(frame);
+                    PyObject *tr_res = _PyEval_TryFastTreeCall(
+                        callable_o, raw_args, total_args, &tr_handled);
+                    _PyFrame_StackPointerInvalidate(frame);
+                    if (tr_handled) {
+                        dm_done = 1;
+                        _PyStackRef *arguments = args;
+                        int callable_off = PyStackRef_IsNull(self_or_null) ? -2 : -1;
+                        for (int i = 0; i < total_args; i++) {
+                            assert(stack_pointer == _PyFrame_GetStackPointer(frame));
+                            _PyFrame_StackPointerValidate(frame);
+                            PyStackRef_CLOSE(arguments[i]);
+                            _PyFrame_StackPointerInvalidate(frame);
+                        }
+                        assert(stack_pointer == _PyFrame_GetStackPointer(frame));
+                        _PyFrame_StackPointerValidate(frame);
+                        PyStackRef_CLOSE(arguments[callable_off]);
+                        _PyFrame_StackPointerInvalidate(frame);
+                        if (tr_res != NULL) {
+                            arguments[callable_off] = PyStackRef_FromPyObjectSteal(tr_res);
+                            temp = frame;
+                        }
+                    }
+                }
                 #endif
                 if (!dm_done) {
                     int code_flags = ((PyCodeObject*)PyFunction_GET_CODE(callable_o))->co_flags;
@@ -4451,6 +4484,39 @@
                         }
                     }
                 }
+                if (!dm_done && _Py_tree_opt_enabled && !tstate->c_tracefunc && !tstate->c_profilefunc &&
+                    total_args >= 1 && total_args <= 10)
+                {
+                    PyObject *raw_args[10];
+                    for (int i = 0; i < total_args; i++) {
+                        raw_args[i] = PyStackRef_AsPyObjectBorrow(arguments[i]);
+                    }
+                    int tr_handled = 0;
+                    assert(stack_pointer == _PyFrame_GetStackPointer(frame));
+                    _PyFrame_StackPointerValidate(frame);
+                    PyObject *tr_res = _PyEval_TryFastTreeKwCall(
+                        callable_o, raw_args, total_args, kwnames_o, &tr_handled);
+                    _PyFrame_StackPointerInvalidate(frame);
+                    if (tr_handled) {
+                        dm_done = 1;
+                        int callable_off = PyStackRef_IsNull(self_or_null) ? -2 : -1;
+                        _PyStackRef c_ref = callable;
+                        for (int i = 0; i < total_args; i++) {
+                            assert(stack_pointer == _PyFrame_GetStackPointer(frame));
+                            _PyFrame_StackPointerValidate(frame);
+                            PyStackRef_CLOSE(arguments[i]);
+                            _PyFrame_StackPointerInvalidate(frame);
+                        }
+                        assert(stack_pointer == _PyFrame_GetStackPointer(frame));
+                        _PyFrame_StackPointerValidate(frame);
+                        PyStackRef_CLOSE(c_ref);
+                        _PyFrame_StackPointerInvalidate(frame);
+                        if (tr_res != NULL) {
+                            arguments[callable_off] = PyStackRef_FromPyObjectSteal(tr_res);
+                            temp = frame;
+                        }
+                    }
+                }
                 #endif
                 if (!dm_done) {
                     int code_flags = ((PyCodeObject*)PyFunction_GET_CODE(callable_o))->co_flags;
@@ -4672,6 +4738,44 @@
                         }
                     }
                 }
+                if (!fast_done && _Py_tree_opt_enabled &&
+                    !tstate->c_tracefunc && !tstate->c_profilefunc &&
+                    total_args >= 1 && total_args <= 10)
+                {
+                    PyObject *callable_o = PyStackRef_AsPyObjectBorrow(callable);
+                    PyObject *kwnames_o = PyStackRef_AsPyObjectBorrow(kwnames);
+                    if (PyFunction_Check(callable_o)) {
+                        PyObject *raw_args[10];
+                        for (int i = 0; i < total_args; i++) {
+                            raw_args[i] = PyStackRef_AsPyObjectBorrow(arguments[i]);
+                        }
+                        int tr_handled = 0;
+                        _PyFrame_SetStackPointer(frame, stack_pointer);
+                        _PyFrame_StackPointerValidate(frame);
+                        res_o = _PyEval_TryFastTreeKwCall(
+                            callable_o, raw_args, total_args, kwnames_o, &tr_handled);
+                        _PyFrame_StackPointerInvalidate(frame);
+                        if (tr_handled) {
+                            _PyStackRef c_ref = callable;
+                            _PyStackRef kw_ref = kwnames;
+                            for (int i = 0; i < total_args; i++) {
+                                assert(stack_pointer == _PyFrame_GetStackPointer(frame));
+                                _PyFrame_StackPointerValidate(frame);
+                                PyStackRef_CLOSE(arguments[i]);
+                                _PyFrame_StackPointerInvalidate(frame);
+                            }
+                            assert(stack_pointer == _PyFrame_GetStackPointer(frame));
+                            _PyFrame_StackPointerValidate(frame);
+                            PyStackRef_CLOSE(kw_ref);
+                            _PyFrame_StackPointerInvalidate(frame);
+                            assert(stack_pointer == _PyFrame_GetStackPointer(frame));
+                            _PyFrame_StackPointerValidate(frame);
+                            PyStackRef_CLOSE(c_ref);
+                            _PyFrame_StackPointerInvalidate(frame);
+                            fast_done = 1;
+                        }
+                    }
+                }
                 if (!fast_done) {
                     _PyFrame_SetStackPointer(frame, stack_pointer);
                     _PyFrame_StackPointerValidate(frame);
@@ -4834,6 +4938,39 @@
                         _PyFrame_StackPointerInvalidate(frame);
                         if (pp_res != NULL) {
                             arguments[callable_off] = PyStackRef_FromPyObjectSteal(pp_res);
+                            temp = frame;
+                        }
+                    }
+                }
+                if (!dm_done && _Py_tree_opt_enabled && !tstate->c_tracefunc && !tstate->c_profilefunc &&
+                    total_args >= 1 && total_args <= 10)
+                {
+                    PyObject *raw_args[10];
+                    for (int i = 0; i < total_args; i++) {
+                        raw_args[i] = PyStackRef_AsPyObjectBorrow(arguments[i]);
+                    }
+                    int tr_handled = 0;
+                    _PyFrame_SetStackPointer(frame, stack_pointer);
+                    _PyFrame_StackPointerValidate(frame);
+                    PyObject *tr_res = _PyEval_TryFastTreeKwCall(
+                        callable_o, raw_args, total_args, kwnames_o, &tr_handled);
+                    _PyFrame_StackPointerInvalidate(frame);
+                    if (tr_handled) {
+                        dm_done = 1;
+                        int callable_off = PyStackRef_IsNull(self_or_null) ? -2 : -1;
+                        _PyStackRef c_ref = callable;
+                        for (int i = 0; i < total_args; i++) {
+                            assert(stack_pointer == _PyFrame_GetStackPointer(frame));
+                            _PyFrame_StackPointerValidate(frame);
+                            PyStackRef_CLOSE(arguments[i]);
+                            _PyFrame_StackPointerInvalidate(frame);
+                        }
+                        assert(stack_pointer == _PyFrame_GetStackPointer(frame));
+                        _PyFrame_StackPointerValidate(frame);
+                        PyStackRef_CLOSE(c_ref);
+                        _PyFrame_StackPointerInvalidate(frame);
+                        if (tr_res != NULL) {
+                            arguments[callable_off] = PyStackRef_FromPyObjectSteal(tr_res);
                             temp = frame;
                         }
                     }
@@ -5890,6 +6027,38 @@
                         }
                     }
                 }
+                if (!fast_done && _Py_tree_opt_enabled &&
+                    !tstate->c_tracefunc && !tstate->c_profilefunc &&
+                    total_args >= 1 && total_args <= 10)
+                {
+                    PyObject *callable_o = PyStackRef_AsPyObjectBorrow(callable);
+                    if (PyFunction_Check(callable_o)) {
+                        PyObject *raw_args[10];
+                        for (int i = 0; i < total_args; i++) {
+                            raw_args[i] = PyStackRef_AsPyObjectBorrow(arguments[i]);
+                        }
+                        int tr_handled = 0;
+                        _PyFrame_SetStackPointer(frame, stack_pointer);
+                        _PyFrame_StackPointerValidate(frame);
+                        res_o = _PyEval_TryFastTreeCall(
+                            callable_o, raw_args, total_args, &tr_handled);
+                        _PyFrame_StackPointerInvalidate(frame);
+                        if (tr_handled) {
+                            _PyStackRef c_ref = callable;
+                            for (int i = 0; i < total_args; i++) {
+                                assert(stack_pointer == _PyFrame_GetStackPointer(frame));
+                                _PyFrame_StackPointerValidate(frame);
+                                PyStackRef_CLOSE(arguments[i]);
+                                _PyFrame_StackPointerInvalidate(frame);
+                            }
+                            assert(stack_pointer == _PyFrame_GetStackPointer(frame));
+                            _PyFrame_StackPointerValidate(frame);
+                            PyStackRef_CLOSE(c_ref);
+                            _PyFrame_StackPointerInvalidate(frame);
+                            fast_done = 1;
+                        }
+                    }
+                }
                 if (!fast_done) {
                     _PyFrame_SetStackPointer(frame, stack_pointer);
                     _PyFrame_StackPointerValidate(frame);
@@ -6237,6 +6406,39 @@
                         _PyFrame_StackPointerInvalidate(frame);
                         if (pp_res != NULL) {
                             arguments[callable_off] = PyStackRef_FromPyObjectSteal(pp_res);
+                            temp = frame;
+                        }
+                    }
+                }
+                if (!dm_done && _Py_tree_opt_enabled && !tstate->c_tracefunc && !tstate->c_profilefunc &&
+                    total_args >= 1 && total_args <= 10)
+                {
+                    PyObject *raw_args[10];
+                    for (int i = 0; i < total_args; i++) {
+                        raw_args[i] = PyStackRef_AsPyObjectBorrow(args[i]);
+                    }
+                    int tr_handled = 0;
+                    _PyFrame_SetStackPointer(frame, stack_pointer);
+                    _PyFrame_StackPointerValidate(frame);
+                    PyObject *tr_res = _PyEval_TryFastTreeCall(
+                        callable_o, raw_args, total_args, &tr_handled);
+                    _PyFrame_StackPointerInvalidate(frame);
+                    if (tr_handled) {
+                        dm_done = 1;
+                        _PyStackRef *arguments = args;
+                        int callable_off = PyStackRef_IsNull(self_or_null) ? -2 : -1;
+                        for (int i = 0; i < total_args; i++) {
+                            assert(stack_pointer == _PyFrame_GetStackPointer(frame));
+                            _PyFrame_StackPointerValidate(frame);
+                            PyStackRef_CLOSE(arguments[i]);
+                            _PyFrame_StackPointerInvalidate(frame);
+                        }
+                        assert(stack_pointer == _PyFrame_GetStackPointer(frame));
+                        _PyFrame_StackPointerValidate(frame);
+                        PyStackRef_CLOSE(arguments[callable_off]);
+                        _PyFrame_StackPointerInvalidate(frame);
+                        if (tr_res != NULL) {
+                            arguments[callable_off] = PyStackRef_FromPyObjectSteal(tr_res);
                             temp = frame;
                         }
                     }
@@ -14873,6 +15075,12 @@
                 _PyFrame_StackPointerValidate(frame);
                 int err = _Py_pyparsing_opt_enabled ? _PyEval_TryFastPyparsingToBool(val_o) : -2;
                 _PyFrame_StackPointerInvalidate(frame);
+                if (err == -2 && _Py_tree_opt_enabled) {
+                    assert(stack_pointer == _PyFrame_GetStackPointer(frame));
+                    _PyFrame_StackPointerValidate(frame);
+                    err = _PyEval_TryFastTreeToBool(val_o);
+                    _PyFrame_StackPointerInvalidate(frame);
+                }
                 if (err == -2) {
                     assert(stack_pointer == _PyFrame_GetStackPointer(frame));
                     _PyFrame_StackPointerValidate(frame);

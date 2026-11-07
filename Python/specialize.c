@@ -860,6 +860,10 @@ do_specialize_instance_load_attr(PyObject* owner, _Py_CODEUNIT* instr, PyObject*
             if (func_version == 0) {
                 return -1;
             }
+            if (_PyEval_IsTreeFastProperty(fget)) {
+                set_counter((_Py_BackoffCounter *)instr + 1, adaptive_counter_cooldown());
+                return 0;
+            }
             assert(tp_version != 0);
             write_u32(lm_cache->type_version, tp_version);
             write_u32(lm_cache->keys_version, func_version);
@@ -1843,6 +1847,9 @@ specialize_py_call(PyFunctionObject *func, _Py_CODEUNIT *instr, int nargs,
             opcode = bound_method ? CALL_BOUND_METHOD_GENERAL : CALL_PY_GENERAL;
         }
         else if (_PyEval_IsPyparsingFastCall((PyObject *)func)) {
+            opcode = bound_method ? CALL_BOUND_METHOD_GENERAL : CALL_PY_GENERAL;
+        }
+        else if (_PyEval_IsTreeFastCall((PyObject *)func)) {
             opcode = bound_method ? CALL_BOUND_METHOD_GENERAL : CALL_PY_GENERAL;
         }
         else {
@@ -3798,9 +3805,26 @@ spec_get_inline_or_managed_attr(PyObject *obj, int16_t slot_idx, PyObject *attr_
 }
 
 static inline int
-spec_check_getitem_dict(PyObject *lhs, const _PyGetItemInlinePlan *plan)
+spec_is_getitem_plan_enabled(const _PyGetItemInlinePlan *plan)
 {
     if (!plan->enabled) {
+        return 0;
+    }
+    if (plan->wrap_type == NULL && plan->dict_attr_name != NULL &&
+        PyUnicode_CheckExact(plan->dict_attr_name) &&
+        PyUnicode_GET_LENGTH(plan->dict_attr_name) == 5 &&
+        PyUnicode_IS_COMPACT_ASCII(plan->dict_attr_name) &&
+        memcmp(PyUnicode_1BYTE_DATA(plan->dict_attr_name), "attrs", 5) == 0)
+    {
+        return _Py_tree_opt_enabled && _Py_graph_opt_enabled;
+    }
+    return _Py_graph_opt_enabled;
+}
+
+static inline int
+spec_check_getitem_dict(PyObject *lhs, const _PyGetItemInlinePlan *plan)
+{
+    if (!spec_is_getitem_plan_enabled(plan)) {
         return 0;
     }
     if (plan->dict_slot_idx < 0) {
@@ -3836,7 +3860,11 @@ spec_check_getitem_dict(PyObject *lhs, const _PyGetItemInlinePlan *plan)
     }
     PyObject *d = spec_get_inline_or_managed_attr(
         lhs, plan->dict_slot_idx, plan->dict_attr_name);
-    return d != NULL && PyDict_CheckExact(d);
+    return d != NULL &&
+           (PyDict_CheckExact(d) ||
+            (PyDict_Check(d) &&
+             Py_TYPE(d)->tp_as_mapping != NULL &&
+             Py_TYPE(d)->tp_as_mapping->mp_subscript == PyDict_Type.tp_as_mapping->mp_subscript));
 }
 
 static int
@@ -3851,7 +3879,7 @@ compile_getitem_inline_plan(PyHeapTypeObject *ht, PyFunctionObject *func,
         return 0;
     }
     if (ht->_spec_cache.getitem_plan.enabled) {
-        return _Py_graph_opt_enabled && spec_check_getitem_dict(lhs, &ht->_spec_cache.getitem_plan);
+        return spec_check_getitem_dict(lhs, &ht->_spec_cache.getitem_plan);
     }
 
     _PyGetItemInlinePlan plan;
@@ -3874,7 +3902,7 @@ compile_getitem_inline_plan(PyHeapTypeObject *ht, PyFunctionObject *func,
         plan.wrap_type_version = wrap_tp->tp_version_tag;
         plan.wrap_slot_idx = wrap_slot;
         ht->_spec_cache.getitem_plan = plan;
-        return _Py_graph_opt_enabled && spec_check_getitem_dict(lhs, &ht->_spec_cache.getitem_plan);
+        return spec_check_getitem_dict(lhs, &ht->_spec_cache.getitem_plan);
     }
 
     /* Pattern A: `return self.<attr>[key]` */
@@ -3912,7 +3940,7 @@ compile_getitem_inline_plan(PyHeapTypeObject *ht, PyFunctionObject *func,
         plan.dict_slot_idx = dict_slot;
         plan.dict_attr_name = attr_name;
         ht->_spec_cache.getitem_plan = plan;
-        return _Py_graph_opt_enabled && spec_check_getitem_dict(lhs, &ht->_spec_cache.getitem_plan);
+        return spec_check_getitem_dict(lhs, &ht->_spec_cache.getitem_plan);
     }
 
     PyObject *class_descr = _PyType_Lookup(tp, attr_name);
@@ -16539,6 +16567,2956 @@ _PyEval_TryFastPyparsingKwCall(PyObject *callable, PyObject *const *args,
     *handled = 1;
     return res;
 }
+
+/* =========================================================================
+ * Ecosystem #6: stdlib `ast` & `bs4 4.15.0` (BeautifulSoup) Fast-Path Engine
+ * ========================================================================= */
+
+int _Py_tree_opt_enabled = 1;
+
+typedef enum {
+    TREE_FUNC_NONE = 0,
+    /* stdlib ast */
+    TREE_FUNC_AST_ITER_FIELDS = 1,
+    TREE_FUNC_AST_ITER_CHILD_NODES = 2,
+    TREE_FUNC_AST_WALK = 3,
+    TREE_FUNC_AST_NV_VISIT = 4,
+    TREE_FUNC_AST_NV_GENERIC_VISIT = 5,
+    TREE_FUNC_AST_NT_GENERIC_VISIT = 6,
+    /* bs4 4.15.0 */
+    TREE_FUNC_BS4_TAG_GET = 10,
+    TREE_FUNC_BS4_STRAINER_MATCHES_TAG = 11,
+    TREE_FUNC_BS4_STRAINER_MATCH = 12,
+    TREE_FUNC_BS4_EF_FIND_ALL = 13,
+    TREE_FUNC_BS4_EF_FIND = 14,
+    TREE_FUNC_BS4_EF_FILTER = 15,
+    TREE_FUNC_BS4_PE_FIND_ALL = 16,
+    TREE_FUNC_BS4_PE_FIND = 17,
+    TREE_FUNC_BS4_PE__FIND_ALL = 18,
+} _TreeFuncKind;
+
+#define AST_MAX_FIELDS 16
+#define AST_NODE_CACHE_SIZE 256
+#define AST_DISPATCH_CACHE_SIZE 256
+
+typedef struct {
+    PyTypeObject *tp;
+    unsigned int tp_version_tag;
+    PyDictKeysObject *keys;
+    PyObject *fields_tuple;      /* borrowed from tp while tp_version_tag valid */
+    Py_ssize_t nfields;
+    int16_t inline_idx[AST_MAX_FIELDS];
+    PyObject *class_default[AST_MAX_FIELDS]; /* borrowed from tp while tp_version_tag valid */
+    PyObject *visit_method_name; /* owned interned string "visit_<Name>" */
+} _AstNodeTypeCacheEntry;
+
+typedef struct {
+    PyTypeObject *visitor_tp;
+    unsigned int visitor_ver;
+    PyTypeObject *node_tp;
+    unsigned int node_ver;
+    PyObject *method_descr; /* borrowed from visitor_tp while visitor_ver valid, or Py_None */
+    int is_pyfunc;
+} _AstVisitorDispatchEntry;
+
+#define BS4_STRAINER_CACHE_SIZE 16
+#define BS4_STRAINER_MAX_KW 4
+
+typedef struct {
+    unsigned int strainer_ver;
+    unsigned int mr_ver;
+    unsigned int tnmr_ver;
+    unsigned int avmr_ver;
+    unsigned int smr_ver;
+    PyObject *name;
+    PyObject *attrs; /* NULL or Py_None or exact immutable tuple of (k,v) */
+    PyObject *string;
+    Py_ssize_t nkw;
+    PyObject *kw_keys[BS4_STRAINER_MAX_KW];
+    PyObject *kw_vals[BS4_STRAINER_MAX_KW];
+    PyObject *strainer; /* owned SoupStrainer */
+} _Bs4StrainerCacheEntry;
+
+typedef struct {
+    int ast_ready;
+    int bs4_ready;
+
+    /* Common interned strings */
+    PyObject *str__fields;
+    PyObject *str_iter_fields;
+    PyObject *str_iter_child_nodes;
+    PyObject *str_walk;
+    PyObject *str_visit;
+    PyObject *str_generic_visit;
+    PyObject *str_AST;
+    PyObject *str_NodeVisitor;
+    PyObject *str_NodeTransformer;
+
+    /* bs4 interned strings */
+    PyObject *str_contents;
+    PyObject *str_next_element;
+    PyObject *str_name;
+    PyObject *str_prefix;
+    PyObject *str_attrs;
+    PyObject *str_string;
+    PyObject *str_name_rules;
+    PyObject *str_attribute_rules;
+    PyObject *str_string_rules;
+    PyObject *str_pattern;
+    PyObject *str_function;
+    PyObject *str_present;
+    PyObject *str_exclude_everything;
+    PyObject *str_search;
+    PyObject *str_descendants;
+    PyObject *str__last_descendant;
+    PyObject *str_find_all;
+    PyObject *str_find;
+    PyObject *str__find_all;
+    PyObject *str_filter;
+    PyObject *str_match;
+    PyObject *str_matches_tag;
+    PyObject *str__attribute_match;
+    PyObject *str_matches_any_string_rule;
+    PyObject *str_matches_string;
+    PyObject *str__base_match;
+    PyObject *str___bool__;
+    PyObject *str_get;
+    PyObject *str_limit;
+    PyObject *str_recursive;
+    PyObject *str_text;
+    PyObject *str__class;
+    PyObject *str__stacklevel;
+    PyObject *str_generator;
+    PyObject *str__known_rules;
+    PyObject *str_default;
+    PyObject *str_key;
+    PyObject *str_space;
+
+    /* stdlib ast cached pointers */
+    PyObject *ast_mod_dict;
+    PyTypeObject *AST_type;
+    PyTypeObject *NodeVisitor_type;
+    PyTypeObject *NodeTransformer_type;
+    PyObject *fn_iter_fields;
+    PyObject *code_iter_fields;
+    PyObject *fn_iter_child_nodes;
+    PyObject *code_iter_child_nodes;
+    PyObject *fn_walk;
+    PyObject *code_walk;
+    PyObject *fn_nv_visit;
+    PyObject *code_nv_visit;
+    PyObject *fn_nv_generic_visit;
+    PyObject *code_nv_generic_visit;
+    PyObject *fn_nt_generic_visit;
+    PyObject *code_nt_generic_visit;
+
+    _AstNodeTypeCacheEntry node_cache[AST_NODE_CACHE_SIZE];
+    _AstVisitorDispatchEntry dispatch_cache[AST_DISPATCH_CACHE_SIZE];
+
+    /* bs4 cached pointers */
+    PyObject *bs4_element_dict;
+    PyObject *bs4_filter_dict;
+    PyTypeObject *PageElement_type;
+    PyTypeObject *Tag_type;
+    PyTypeObject *NavigableString_type;
+    PyTypeObject *BeautifulSoup_type;
+    PyTypeObject *ResultSet_type;
+    PyTypeObject *ElementFilter_type;
+    PyTypeObject *SoupStrainer_type;
+    PyTypeObject *MatchRule_type;
+    PyTypeObject *TagNameMatchRule_type;
+    PyTypeObject *AttributeValueMatchRule_type;
+    PyTypeObject *StringMatchRule_type;
+
+    unsigned int pe_tp_ver;
+    unsigned int tag_tp_ver;
+    unsigned int ns_tp_ver;
+    unsigned int bs_tp_ver;
+    unsigned int rs_tp_ver;
+    unsigned int ef_tp_ver;
+    unsigned int ss_tp_ver;
+    unsigned int mr_tp_ver;
+    unsigned int tnmr_tp_ver;
+    unsigned int avmr_tp_ver;
+    unsigned int smr_tp_ver;
+
+    PyObject *prop_pe_descendants;
+    PyObject *fn_pe_descendants;
+    PyObject *code_pe_descendants;
+    PyObject *fn_pe_last_descendant;
+    PyObject *code_pe_last_descendant;
+    PyObject *fn_pe_find_all;
+    PyObject *code_pe_find_all;
+    PyObject *fn_pe_find;
+    PyObject *code_pe_find;
+    PyObject *fn_pe__find_all;
+    PyObject *code_pe__find_all;
+    PyObject *fn_tag_get;
+    PyObject *code_tag_get;
+    PyObject *fn_tag_bool;
+    PyObject *code_tag_bool;
+    PyObject *fn_ef_find_all;
+    PyObject *code_ef_find_all;
+    PyObject *fn_ef_find;
+    PyObject *code_ef_find;
+    PyObject *fn_ef_filter;
+    PyObject *code_ef_filter;
+    PyObject *fn_ss_match;
+    PyObject *code_ss_match;
+    PyObject *fn_ss_matches_tag;
+    PyObject *code_ss_matches_tag;
+    PyObject *fn_ss_attr_match;
+    PyObject *code_ss_attr_match;
+    PyObject *fn_ss_any_str_rule;
+    PyObject *code_ss_any_str_rule;
+    PyObject *fn_mr_base_match;
+    PyObject *code_mr_base_match;
+    PyObject *fn_mr_matches_string;
+    PyObject *code_mr_matches_string;
+    PyObject *fn_tnmr_matches_tag;
+    PyObject *code_tnmr_matches_tag;
+
+    _Bs4StrainerCacheEntry strainer_cache[BS4_STRAINER_CACHE_SIZE];
+    int strainer_cache_hand;
+} _TreeFastCache;
+
+static _TreeFastCache _tree_cache = {0};
+
+static int
+tree_code_filename_ends_with(PyCodeObject *co, const char *suffix1, const char *suffix2)
+{
+    if (co == NULL || co->co_filename == NULL || !PyUnicode_Check(co->co_filename)) {
+        return 0;
+    }
+    const char *fn = PyUnicode_AsUTF8(co->co_filename);
+    if (fn == NULL) {
+        PyErr_Clear();
+        return 0;
+    }
+    size_t len = strlen(fn);
+    size_t s1 = strlen(suffix1);
+    if (len >= s1 && strcmp(fn + len - s1, suffix1) == 0) {
+        return 1;
+    }
+    if (suffix2 != NULL) {
+        size_t s2 = strlen(suffix2);
+        if (len >= s2 && strcmp(fn + len - s2, suffix2) == 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int
+tree_ensure_strings(_TreeFastCache *C)
+{
+    if (C->str__fields != NULL) {
+        return 1;
+    }
+#define INIT_STR(field, lit) \
+    do { \
+        C->field = PyUnicode_InternFromString(lit); \
+        if (C->field == NULL) { PyErr_Clear(); return 0; } \
+    } while (0)
+
+    INIT_STR(str__fields, "_fields");
+    INIT_STR(str_iter_fields, "iter_fields");
+    INIT_STR(str_iter_child_nodes, "iter_child_nodes");
+    INIT_STR(str_walk, "walk");
+    INIT_STR(str_visit, "visit");
+    INIT_STR(str_generic_visit, "generic_visit");
+    INIT_STR(str_AST, "AST");
+    INIT_STR(str_NodeVisitor, "NodeVisitor");
+    INIT_STR(str_NodeTransformer, "NodeTransformer");
+
+    INIT_STR(str_contents, "contents");
+    INIT_STR(str_next_element, "next_element");
+    INIT_STR(str_name, "name");
+    INIT_STR(str_prefix, "prefix");
+    INIT_STR(str_attrs, "attrs");
+    INIT_STR(str_string, "string");
+    INIT_STR(str_name_rules, "name_rules");
+    INIT_STR(str_attribute_rules, "attribute_rules");
+    INIT_STR(str_string_rules, "string_rules");
+    INIT_STR(str_pattern, "pattern");
+    INIT_STR(str_function, "function");
+    INIT_STR(str_present, "present");
+    INIT_STR(str_exclude_everything, "exclude_everything");
+    INIT_STR(str_search, "search");
+    INIT_STR(str_descendants, "descendants");
+    INIT_STR(str__last_descendant, "_last_descendant");
+    INIT_STR(str_find_all, "find_all");
+    INIT_STR(str_find, "find");
+    INIT_STR(str__find_all, "_find_all");
+    INIT_STR(str_filter, "filter");
+    INIT_STR(str_match, "match");
+    INIT_STR(str_matches_tag, "matches_tag");
+    INIT_STR(str__attribute_match, "_attribute_match");
+    INIT_STR(str_matches_any_string_rule, "matches_any_string_rule");
+    INIT_STR(str_matches_string, "matches_string");
+    INIT_STR(str__base_match, "_base_match");
+    INIT_STR(str___bool__, "__bool__");
+    INIT_STR(str_get, "get");
+    INIT_STR(str_limit, "limit");
+    INIT_STR(str_recursive, "recursive");
+    INIT_STR(str_text, "text");
+    INIT_STR(str__class, "_class");
+    INIT_STR(str__stacklevel, "_stacklevel");
+    INIT_STR(str_generator, "generator");
+    INIT_STR(str__known_rules, "_known_rules");
+    INIT_STR(str_default, "default");
+    INIT_STR(str_key, "key");
+    INIT_STR(str_space, " ");
+
+#undef INIT_STR
+    return 1;
+}
+
+static int
+tree_ensure_ast_loaded(_TreeFastCache *C, PyObject *ast_globals)
+{
+    if (!tree_ensure_strings(C)) {
+        return 0;
+    }
+    if (C->ast_ready && C->ast_mod_dict == ast_globals) {
+        return 1;
+    }
+    if (ast_globals == NULL || !PyDict_CheckExact(ast_globals)) {
+        return 0;
+    }
+    PyObject *ast_tp = PyDict_GetItemWithError(ast_globals, C->str_AST);
+    PyObject *nv_tp = PyDict_GetItemWithError(ast_globals, C->str_NodeVisitor);
+    PyObject *nt_tp = PyDict_GetItemWithError(ast_globals, C->str_NodeTransformer);
+    PyObject *f_if = PyDict_GetItemWithError(ast_globals, C->str_iter_fields);
+    PyObject *f_icn = PyDict_GetItemWithError(ast_globals, C->str_iter_child_nodes);
+    PyObject *f_walk = PyDict_GetItemWithError(ast_globals, C->str_walk);
+    if (ast_tp == NULL || !PyType_Check(ast_tp) ||
+        nv_tp == NULL || !PyType_Check(nv_tp) ||
+        nt_tp == NULL || !PyType_Check(nt_tp) ||
+        f_if == NULL || !PyFunction_Check(f_if) ||
+        f_icn == NULL || !PyFunction_Check(f_icn) ||
+        f_walk == NULL || !PyFunction_Check(f_walk))
+    {
+        PyErr_Clear();
+        return 0;
+    }
+    PyObject *f_nv_visit = _PyType_Lookup((PyTypeObject *)nv_tp, C->str_visit);
+    PyObject *f_nv_gv = _PyType_Lookup((PyTypeObject *)nv_tp, C->str_generic_visit);
+    PyObject *f_nt_gv = _PyType_Lookup((PyTypeObject *)nt_tp, C->str_generic_visit);
+    if (f_nv_visit == NULL || !PyFunction_Check(f_nv_visit) ||
+        f_nv_gv == NULL || !PyFunction_Check(f_nv_gv) ||
+        f_nt_gv == NULL || !PyFunction_Check(f_nt_gv))
+    {
+        return 0;
+    }
+    C->ast_mod_dict = ast_globals;
+    C->AST_type = (PyTypeObject *)ast_tp;
+    C->NodeVisitor_type = (PyTypeObject *)nv_tp;
+    C->NodeTransformer_type = (PyTypeObject *)nt_tp;
+    C->fn_iter_fields = f_if;
+    C->code_iter_fields = ((PyFunctionObject *)f_if)->func_code;
+    C->fn_iter_child_nodes = f_icn;
+    C->code_iter_child_nodes = ((PyFunctionObject *)f_icn)->func_code;
+    C->fn_walk = f_walk;
+    C->code_walk = ((PyFunctionObject *)f_walk)->func_code;
+    C->fn_nv_visit = f_nv_visit;
+    C->code_nv_visit = ((PyFunctionObject *)f_nv_visit)->func_code;
+    C->fn_nv_generic_visit = f_nv_gv;
+    C->code_nv_generic_visit = ((PyFunctionObject *)f_nv_gv)->func_code;
+    C->fn_nt_generic_visit = f_nt_gv;
+    C->code_nt_generic_visit = ((PyFunctionObject *)f_nt_gv)->func_code;
+    C->ast_ready = 1;
+    return 1;
+}
+
+static int
+tree_ensure_bs4_loaded(_TreeFastCache *C)
+{
+    if (!tree_ensure_strings(C)) {
+        return 0;
+    }
+    if (C->bs4_ready) {
+        return 1;
+    }
+    PyObject *modules = PyImport_GetModuleDict();
+    if (modules == NULL) {
+        return 0;
+    }
+    PyObject *mod_elem = PyDict_GetItemString(modules, "bs4.element");
+    PyObject *mod_filt = PyDict_GetItemString(modules, "bs4.filter");
+    PyObject *mod_bs4 = PyDict_GetItemString(modules, "bs4");
+    if (mod_elem == NULL || mod_filt == NULL) {
+        return 0;
+    }
+    PyObject *ed = PyModule_GetDict(mod_elem);
+    PyObject *fd = PyModule_GetDict(mod_filt);
+    if (ed == NULL || fd == NULL) {
+        return 0;
+    }
+    PyObject *pe_tp = PyDict_GetItemString(ed, "PageElement");
+    PyObject *tag_tp = PyDict_GetItemString(ed, "Tag");
+    PyObject *ns_tp = PyDict_GetItemString(ed, "NavigableString");
+    PyObject *rs_tp = PyDict_GetItemString(ed, "ResultSet");
+    PyObject *bs_tp = (mod_bs4 != NULL) ? PyDict_GetItemString(PyModule_GetDict(mod_bs4), "BeautifulSoup") : NULL;
+    PyObject *ef_tp = PyDict_GetItemString(fd, "ElementFilter");
+    PyObject *ss_tp = PyDict_GetItemString(fd, "SoupStrainer");
+    PyObject *mr_tp = PyDict_GetItemString(fd, "MatchRule");
+    PyObject *tnmr_tp = PyDict_GetItemString(fd, "TagNameMatchRule");
+    PyObject *avmr_tp = PyDict_GetItemString(fd, "AttributeValueMatchRule");
+    PyObject *smr_tp = PyDict_GetItemString(fd, "StringMatchRule");
+
+    if (pe_tp == NULL || !PyType_Check(pe_tp) ||
+        tag_tp == NULL || !PyType_Check(tag_tp) ||
+        ns_tp == NULL || !PyType_Check(ns_tp) ||
+        rs_tp == NULL || !PyType_Check(rs_tp) ||
+        ef_tp == NULL || !PyType_Check(ef_tp) ||
+        ss_tp == NULL || !PyType_Check(ss_tp) ||
+        mr_tp == NULL || !PyType_Check(mr_tp) ||
+        tnmr_tp == NULL || !PyType_Check(tnmr_tp) ||
+        avmr_tp == NULL || !PyType_Check(avmr_tp) ||
+        smr_tp == NULL || !PyType_Check(smr_tp))
+    {
+        return 0;
+    }
+
+    PyObject *prop_desc = _PyType_Lookup((PyTypeObject *)tag_tp, C->str_descendants);
+    if (prop_desc == NULL || !PyObject_TypeCheck(prop_desc, &PyProperty_Type)) {
+        return 0;
+    }
+    /* First field in propertyobject after PyObject_HEAD is prop_get */
+    typedef struct {
+        PyObject_HEAD
+        PyObject *prop_get;
+        PyObject *prop_set;
+        PyObject *prop_del;
+        PyObject *prop_doc;
+        PyObject *prop_name;
+        int getter_doc;
+    } _LocalPropObj;
+    PyObject *fn_desc = ((_LocalPropObj *)prop_desc)->prop_get;
+    if (fn_desc == NULL || !PyFunction_Check(fn_desc)) {
+        return 0;
+    }
+
+    PyObject *fn_last_desc = _PyType_Lookup((PyTypeObject *)pe_tp, C->str__last_descendant);
+    PyObject *fn_pe_fa = _PyType_Lookup((PyTypeObject *)tag_tp, C->str_find_all);
+    PyObject *fn_pe_f = _PyType_Lookup((PyTypeObject *)tag_tp, C->str_find);
+    PyObject *fn_pe__fa = _PyType_Lookup((PyTypeObject *)pe_tp, C->str__find_all);
+    PyObject *fn_t_get = _PyType_Lookup((PyTypeObject *)tag_tp, C->str_get);
+    PyObject *fn_t_bool = _PyType_Lookup((PyTypeObject *)tag_tp, C->str___bool__);
+    PyObject *fn_ef_fa = _PyType_Lookup((PyTypeObject *)ef_tp, C->str_find_all);
+    PyObject *fn_ef_f = _PyType_Lookup((PyTypeObject *)ef_tp, C->str_find);
+    PyObject *fn_ef_filt = _PyType_Lookup((PyTypeObject *)ef_tp, C->str_filter);
+    PyObject *fn_ss_m = _PyType_Lookup((PyTypeObject *)ss_tp, C->str_match);
+    PyObject *fn_ss_mt = _PyType_Lookup((PyTypeObject *)ss_tp, C->str_matches_tag);
+    PyObject *fn_ss_am = _PyType_Lookup((PyTypeObject *)ss_tp, C->str__attribute_match);
+    PyObject *fn_ss_asr = _PyType_Lookup((PyTypeObject *)ss_tp, C->str_matches_any_string_rule);
+    PyObject *fn_mr_bm = _PyType_Lookup((PyTypeObject *)mr_tp, C->str__base_match);
+    PyObject *fn_mr_ms = _PyType_Lookup((PyTypeObject *)mr_tp, C->str_matches_string);
+    PyObject *fn_tnmr_mt = _PyType_Lookup((PyTypeObject *)tnmr_tp, C->str_matches_tag);
+
+    if (!fn_last_desc || !PyFunction_Check(fn_last_desc) ||
+        !fn_pe_fa || !PyFunction_Check(fn_pe_fa) ||
+        !fn_pe_f || !PyFunction_Check(fn_pe_f) ||
+        !fn_pe__fa || !PyFunction_Check(fn_pe__fa) ||
+        !fn_t_get || !PyFunction_Check(fn_t_get) ||
+        !fn_t_bool || !PyFunction_Check(fn_t_bool) ||
+        !fn_ef_fa || !PyFunction_Check(fn_ef_fa) ||
+        !fn_ef_f || !PyFunction_Check(fn_ef_f) ||
+        !fn_ef_filt || !PyFunction_Check(fn_ef_filt) ||
+        !fn_ss_m || !PyFunction_Check(fn_ss_m) ||
+        !fn_ss_mt || !PyFunction_Check(fn_ss_mt) ||
+        !fn_ss_am || !PyFunction_Check(fn_ss_am) ||
+        !fn_ss_asr || !PyFunction_Check(fn_ss_asr) ||
+        !fn_mr_bm || !PyFunction_Check(fn_mr_bm) ||
+        !fn_mr_ms || !PyFunction_Check(fn_mr_ms) ||
+        !fn_tnmr_mt || !PyFunction_Check(fn_tnmr_mt))
+    {
+        return 0;
+    }
+
+    C->bs4_element_dict = ed;
+    C->bs4_filter_dict = fd;
+    C->PageElement_type = (PyTypeObject *)pe_tp;
+    C->Tag_type = (PyTypeObject *)tag_tp;
+    C->NavigableString_type = (PyTypeObject *)ns_tp;
+    C->BeautifulSoup_type = (bs_tp != NULL && PyType_Check(bs_tp)) ? (PyTypeObject *)bs_tp : NULL;
+    C->ResultSet_type = (PyTypeObject *)rs_tp;
+    C->ElementFilter_type = (PyTypeObject *)ef_tp;
+    C->SoupStrainer_type = (PyTypeObject *)ss_tp;
+    C->MatchRule_type = (PyTypeObject *)mr_tp;
+    C->TagNameMatchRule_type = (PyTypeObject *)tnmr_tp;
+    C->AttributeValueMatchRule_type = (PyTypeObject *)avmr_tp;
+    C->StringMatchRule_type = (PyTypeObject *)smr_tp;
+
+    C->pe_tp_ver = C->PageElement_type->tp_version_tag;
+    C->tag_tp_ver = C->Tag_type->tp_version_tag;
+    C->ns_tp_ver = C->NavigableString_type->tp_version_tag;
+    C->bs_tp_ver = C->BeautifulSoup_type ? C->BeautifulSoup_type->tp_version_tag : 0;
+    C->rs_tp_ver = C->ResultSet_type->tp_version_tag;
+    C->ef_tp_ver = C->ElementFilter_type->tp_version_tag;
+    C->ss_tp_ver = C->SoupStrainer_type->tp_version_tag;
+    C->mr_tp_ver = C->MatchRule_type->tp_version_tag;
+    C->tnmr_tp_ver = C->TagNameMatchRule_type->tp_version_tag;
+    C->avmr_tp_ver = C->AttributeValueMatchRule_type->tp_version_tag;
+    C->smr_tp_ver = C->StringMatchRule_type->tp_version_tag;
+
+    C->prop_pe_descendants = prop_desc;
+    C->fn_pe_descendants = fn_desc;
+    C->code_pe_descendants = ((PyFunctionObject *)fn_desc)->func_code;
+    C->fn_pe_last_descendant = fn_last_desc;
+    C->code_pe_last_descendant = ((PyFunctionObject *)fn_last_desc)->func_code;
+    C->fn_pe_find_all = fn_pe_fa;
+    C->code_pe_find_all = ((PyFunctionObject *)fn_pe_fa)->func_code;
+    C->fn_pe_find = fn_pe_f;
+    C->code_pe_find = ((PyFunctionObject *)fn_pe_f)->func_code;
+    C->fn_pe__find_all = fn_pe__fa;
+    C->code_pe__find_all = ((PyFunctionObject *)fn_pe__fa)->func_code;
+    C->fn_tag_get = fn_t_get;
+    C->code_tag_get = ((PyFunctionObject *)fn_t_get)->func_code;
+    C->fn_tag_bool = fn_t_bool;
+    C->code_tag_bool = ((PyFunctionObject *)fn_t_bool)->func_code;
+    C->fn_ef_find_all = fn_ef_fa;
+    C->code_ef_find_all = ((PyFunctionObject *)fn_ef_fa)->func_code;
+    C->fn_ef_find = fn_ef_f;
+    C->code_ef_find = ((PyFunctionObject *)fn_ef_f)->func_code;
+    C->fn_ef_filter = fn_ef_filt;
+    C->code_ef_filter = ((PyFunctionObject *)fn_ef_filt)->func_code;
+    C->fn_ss_match = fn_ss_m;
+    C->code_ss_match = ((PyFunctionObject *)fn_ss_m)->func_code;
+    C->fn_ss_matches_tag = fn_ss_mt;
+    C->code_ss_matches_tag = ((PyFunctionObject *)fn_ss_mt)->func_code;
+    C->fn_ss_attr_match = fn_ss_am;
+    C->code_ss_attr_match = ((PyFunctionObject *)fn_ss_am)->func_code;
+    C->fn_ss_any_str_rule = fn_ss_asr;
+    C->code_ss_any_str_rule = ((PyFunctionObject *)fn_ss_asr)->func_code;
+    C->fn_mr_base_match = fn_mr_bm;
+    C->code_mr_base_match = ((PyFunctionObject *)fn_mr_bm)->func_code;
+    C->fn_mr_matches_string = fn_mr_ms;
+    C->code_mr_matches_string = ((PyFunctionObject *)fn_mr_ms)->func_code;
+    C->fn_tnmr_matches_tag = fn_tnmr_mt;
+    C->code_tnmr_matches_tag = ((PyFunctionObject *)fn_tnmr_mt)->func_code;
+
+    C->bs4_ready = 1;
+    return 1;
+}
+
+static int
+tree_classify_func(_TreeFastCache *C, PyFunctionObject *func)
+{
+    PyObject *fobj = (PyObject *)func;
+    PyObject *cobj = func->func_code;
+    if (C->ast_ready) {
+        if (fobj == C->fn_nv_visit && cobj == C->code_nv_visit) return TREE_FUNC_AST_NV_VISIT;
+        if (fobj == C->fn_nv_generic_visit && cobj == C->code_nv_generic_visit) return TREE_FUNC_AST_NV_GENERIC_VISIT;
+        if (fobj == C->fn_nt_generic_visit && cobj == C->code_nt_generic_visit) return TREE_FUNC_AST_NT_GENERIC_VISIT;
+        if (fobj == C->fn_walk && cobj == C->code_walk) return TREE_FUNC_AST_WALK;
+        if (fobj == C->fn_iter_child_nodes && cobj == C->code_iter_child_nodes) return TREE_FUNC_AST_ITER_CHILD_NODES;
+        if (fobj == C->fn_iter_fields && cobj == C->code_iter_fields) return TREE_FUNC_AST_ITER_FIELDS;
+    }
+    if (C->bs4_ready) {
+        if (fobj == C->fn_pe_find_all && cobj == C->code_pe_find_all) return TREE_FUNC_BS4_PE_FIND_ALL;
+        if (fobj == C->fn_pe_find && cobj == C->code_pe_find) return TREE_FUNC_BS4_PE_FIND;
+        if (fobj == C->fn_pe__find_all && cobj == C->code_pe__find_all) return TREE_FUNC_BS4_PE__FIND_ALL;
+        if (fobj == C->fn_ss_matches_tag && cobj == C->code_ss_matches_tag) return TREE_FUNC_BS4_STRAINER_MATCHES_TAG;
+        if (fobj == C->fn_ss_match && cobj == C->code_ss_match) return TREE_FUNC_BS4_STRAINER_MATCH;
+        if (fobj == C->fn_ef_find_all && cobj == C->code_ef_find_all) return TREE_FUNC_BS4_EF_FIND_ALL;
+        if (fobj == C->fn_ef_find && cobj == C->code_ef_find) return TREE_FUNC_BS4_EF_FIND;
+        if (fobj == C->fn_ef_filter && cobj == C->code_ef_filter) return TREE_FUNC_BS4_EF_FILTER;
+    }
+    if (C->ast_ready && C->bs4_ready) {
+        return TREE_FUNC_NONE;
+    }
+    PyCodeObject *co = (PyCodeObject *)cobj;
+    if (!C->ast_ready && tree_code_filename_ends_with(co, "/ast.py", "\\ast.py")) {
+        if (!tree_ensure_ast_loaded(C, func->func_globals)) {
+            return TREE_FUNC_NONE;
+        }
+        return tree_classify_func(C, func);
+    }
+    if (!C->bs4_ready &&
+        (tree_code_filename_ends_with(co, "/bs4/element.py", "\\bs4\\element.py") ||
+         tree_code_filename_ends_with(co, "/bs4/filter.py", "\\bs4\\filter.py")))
+    {
+        if (!tree_ensure_bs4_loaded(C)) {
+            return TREE_FUNC_NONE;
+        }
+        return tree_classify_func(C, func);
+    }
+    return TREE_FUNC_NONE;
+}
+
+int
+_PyEval_IsTreeFastCall(PyObject *func_obj)
+{
+    if (!PyFunction_Check(func_obj)) {
+        return 0;
+    }
+    PyFunctionObject *func = (PyFunctionObject *)func_obj;
+    PyCodeObject *co = (PyCodeObject *)func->func_code;
+    if (tree_code_filename_ends_with(co, "/ast.py", "\\ast.py")) {
+        PyObject *qn = func->func_qualname;
+        if (qn != NULL && PyUnicode_Check(qn)) {
+            if (PyUnicode_CompareWithASCIIString(qn, "iter_fields") == 0 ||
+                PyUnicode_CompareWithASCIIString(qn, "iter_child_nodes") == 0 ||
+                PyUnicode_CompareWithASCIIString(qn, "walk") == 0 ||
+                PyUnicode_CompareWithASCIIString(qn, "NodeVisitor.visit") == 0 ||
+                PyUnicode_CompareWithASCIIString(qn, "NodeVisitor.generic_visit") == 0 ||
+                PyUnicode_CompareWithASCIIString(qn, "NodeTransformer.generic_visit") == 0)
+            {
+                return 1;
+            }
+        }
+    }
+    if (tree_code_filename_ends_with(co, "/bs4/element.py", "\\bs4\\element.py") ||
+        tree_code_filename_ends_with(co, "/bs4/filter.py", "\\bs4\\filter.py"))
+    {
+        PyObject *qn = func->func_qualname;
+        if (qn != NULL && PyUnicode_Check(qn)) {
+            if (PyUnicode_CompareWithASCIIString(qn, "Tag.find_all") == 0 ||
+                PyUnicode_CompareWithASCIIString(qn, "Tag.find") == 0 ||
+                PyUnicode_CompareWithASCIIString(qn, "PageElement._find_all") == 0 ||
+                PyUnicode_CompareWithASCIIString(qn, "SoupStrainer.matches_tag") == 0 ||
+                PyUnicode_CompareWithASCIIString(qn, "SoupStrainer.match") == 0 ||
+                PyUnicode_CompareWithASCIIString(qn, "ElementFilter.find_all") == 0 ||
+                PyUnicode_CompareWithASCIIString(qn, "ElementFilter.find") == 0 ||
+                PyUnicode_CompareWithASCIIString(qn, "ElementFilter.filter") == 0)
+            {
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+int
+_PyEval_IsTreeFastProperty(PyObject *fget)
+{
+    if (fget == NULL || !PyFunction_Check(fget)) {
+        return 0;
+    }
+    PyFunctionObject *func = (PyFunctionObject *)fget;
+    PyCodeObject *co = (PyCodeObject *)func->func_code;
+    if (tree_code_filename_ends_with(co, "/bs4/element.py", "\\bs4\\element.py")) {
+        PyObject *qn = func->func_qualname;
+        if (qn != NULL && PyUnicode_Check(qn) &&
+            PyUnicode_CompareWithASCIIString(qn, "Tag.descendants") == 0)
+        {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* --- stdlib ast Fast-Path Helpers --- */
+
+static inline int
+ast_iter_fields_unmodified(_TreeFastCache *C)
+{
+    if (!C->ast_ready || C->ast_mod_dict == NULL) {
+        return 0;
+    }
+    PyObject *cur = PyDict_GetItemWithError(C->ast_mod_dict, C->str_iter_fields);
+    if (cur != C->fn_iter_fields || !PyFunction_Check(cur) ||
+        ((PyFunctionObject *)cur)->func_code != C->code_iter_fields)
+    {
+        return 0;
+    }
+    return 1;
+}
+
+static inline int
+ast_iter_child_nodes_unmodified(_TreeFastCache *C)
+{
+    if (!ast_iter_fields_unmodified(C)) {
+        return 0;
+    }
+    PyObject *cur = PyDict_GetItemWithError(C->ast_mod_dict, C->str_iter_child_nodes);
+    if (cur != C->fn_iter_child_nodes || !PyFunction_Check(cur) ||
+        ((PyFunctionObject *)cur)->func_code != C->code_iter_child_nodes)
+    {
+        return 0;
+    }
+    return 1;
+}
+
+static void
+ast_refresh_node_entry_keys(_AstNodeTypeCacheEntry *entry)
+{
+    PyTypeObject *tp = entry->tp;
+    if (!(tp->tp_flags & Py_TPFLAGS_HEAPTYPE)) {
+        entry->keys = NULL;
+        for (Py_ssize_t i = 0; i < entry->nfields; i++) {
+            entry->inline_idx[i] = -1;
+        }
+        return;
+    }
+    PyDictKeysObject *keys = ((PyHeapTypeObject *)tp)->ht_cached_keys;
+    entry->keys = keys;
+    for (Py_ssize_t i = 0; i < entry->nfields; i++) {
+        PyObject *fname = PyTuple_GET_ITEM(entry->fields_tuple, i);
+        int16_t found_ix = -1;
+        if (keys != NULL && DK_IS_UNICODE(keys)) {
+            PyDictUnicodeEntry *ep = DK_UNICODE_ENTRIES(keys);
+            Py_ssize_t n = keys->dk_nentries;
+            for (Py_ssize_t k = 0; k < n; k++) {
+                if (ep[k].me_key == fname ||
+                    (ep[k].me_key != NULL && PyUnicode_Compare(ep[k].me_key, fname) == 0))
+                {
+                    found_ix = (int16_t)k;
+                    break;
+                }
+            }
+        }
+        entry->inline_idx[i] = found_ix;
+    }
+}
+
+static _AstNodeTypeCacheEntry *
+ast_get_node_type_entry(_TreeFastCache *C, PyTypeObject *tp)
+{
+    uintptr_t h = (((uintptr_t)tp >> 4) ^ ((uintptr_t)tp >> 12)) & (AST_NODE_CACHE_SIZE - 1);
+    _AstNodeTypeCacheEntry *entry = &C->node_cache[h];
+    if (entry->tp == tp && entry->tp_version_tag == tp->tp_version_tag && tp->tp_version_tag != 0) {
+        if ((tp->tp_flags & Py_TPFLAGS_HEAPTYPE) &&
+            ((PyHeapTypeObject *)tp)->ht_cached_keys != entry->keys)
+        {
+            ast_refresh_node_entry_keys(entry);
+        }
+        return entry;
+    }
+    if (!PyType_IsSubtype(tp, C->AST_type) ||
+        tp->tp_getattro != PyObject_GenericGetAttr ||
+        tp->tp_version_tag == 0)
+    {
+        return NULL;
+    }
+    PyObject *fields = _PyType_Lookup(tp, C->str__fields);
+    if (fields == NULL || !PyTuple_CheckExact(fields)) {
+        return NULL;
+    }
+    Py_ssize_t nfields = PyTuple_GET_SIZE(fields);
+    if (nfields < 0 || nfields > AST_MAX_FIELDS) {
+        return NULL;
+    }
+    for (Py_ssize_t i = 0; i < nfields; i++) {
+        PyObject *fname = PyTuple_GET_ITEM(fields, i);
+        if (!PyUnicode_CheckExact(fname)) {
+            return NULL;
+        }
+        PyObject *descr = _PyType_Lookup(tp, fname);
+        if (descr != NULL && Py_TYPE(descr)->tp_descr_get != NULL) {
+            return NULL;
+        }
+        entry->class_default[i] = descr;
+    }
+    PyObject *vname = PyUnicode_FromFormat("visit_%s", _PyType_Name(tp));
+    if (vname == NULL) {
+        PyErr_Clear();
+        return NULL;
+    }
+    PyUnicode_InternInPlace(&vname);
+    Py_XDECREF(entry->visit_method_name);
+    entry->visit_method_name = vname;
+    entry->tp = tp;
+    entry->tp_version_tag = tp->tp_version_tag;
+    entry->fields_tuple = fields;
+    entry->nfields = nfields;
+    ast_refresh_node_entry_keys(entry);
+    return entry;
+}
+
+/* Returns field value:
+ * *out_state = 0 -> borrowed non-NULL reference
+ * *out_state = 1 -> owned new non-NULL reference
+ * *out_state = 2 -> attribute missing (AttributeError suppressed), returns NULL
+ * *out_state = -1 -> exception occurred, returns NULL
+ */
+static inline PyObject *
+ast_get_field_fast(_AstNodeTypeCacheEntry *entry, PyObject *node, Py_ssize_t i, int *out_state)
+{
+    if ((entry->tp->tp_flags & Py_TPFLAGS_INLINE_VALUES) &&
+        _PyObject_InlineValues(node)->valid)
+    {
+        int16_t ix = entry->inline_idx[i];
+        PyObject *val = (ix >= 0) ? _PyObject_InlineValues(node)->values[ix] : NULL;
+        if (val == NULL) {
+            val = entry->class_default[i];
+        }
+        if (val != NULL) {
+            *out_state = 0;
+            return val;
+        }
+        *out_state = 2;
+        return NULL;
+    }
+    PyObject *fname = PyTuple_GET_ITEM(entry->fields_tuple, i);
+    PyObject *val = PyObject_GetAttr(node, fname);
+    if (val != NULL) {
+        *out_state = 1;
+        return val;
+    }
+    if (PyErr_ExceptionMatches(PyExc_AttributeError)) {
+        PyErr_Clear();
+        *out_state = 2;
+        return NULL;
+    }
+    *out_state = -1;
+    return NULL;
+}
+
+static PyObject *
+ast_fast_iter_fields(_TreeFastCache *C, PyObject *node)
+{
+    if (!ast_iter_fields_unmodified(C)) {
+        return (PyObject *)1;
+    }
+    _AstNodeTypeCacheEntry *entry = ast_get_node_type_entry(C, Py_TYPE(node));
+    if (entry == NULL) {
+        return (PyObject *)1;
+    }
+    PyObject *res_list = PyList_New(0);
+    if (res_list == NULL) {
+        return NULL;
+    }
+    Py_ssize_t nfields = entry->nfields;
+    for (Py_ssize_t i = 0; i < nfields; i++) {
+        int st = 0;
+        PyObject *val = ast_get_field_fast(entry, node, i, &st);
+        if (st == -1) {
+            Py_DECREF(res_list);
+            return NULL;
+        }
+        if (st == 2) {
+            continue;
+        }
+        PyObject *fname = PyTuple_GET_ITEM(entry->fields_tuple, i);
+        PyObject *pair = PyTuple_Pack(2, fname, val);
+        if (st == 1) {
+            Py_DECREF(val);
+        }
+        if (pair == NULL) {
+            Py_DECREF(res_list);
+            return NULL;
+        }
+        int err = PyList_Append(res_list, pair);
+        Py_DECREF(pair);
+        if (err < 0) {
+            Py_DECREF(res_list);
+            return NULL;
+        }
+    }
+    PyObject *it = PyObject_GetIter(res_list);
+    Py_DECREF(res_list);
+    return it;
+}
+
+static int
+ast_append_child_nodes(_TreeFastCache *C, PyObject *node, PyObject *res_list)
+{
+    _AstNodeTypeCacheEntry *entry = ast_get_node_type_entry(C, Py_TYPE(node));
+    if (entry == NULL) {
+        return 0;
+    }
+    PyTypeObject *ast_tp = C->AST_type;
+    Py_ssize_t nfields = entry->nfields;
+    for (Py_ssize_t i = 0; i < nfields; i++) {
+        int st = 0;
+        PyObject *val = ast_get_field_fast(entry, node, i, &st);
+        if (st == -1) {
+            return -1;
+        }
+        if (st == 2 || val == Py_None) {
+            if (st == 1) Py_DECREF(val);
+            continue;
+        }
+        if (PyList_CheckExact(val)) {
+            Py_ssize_t sz = PyList_GET_SIZE(val);
+            for (Py_ssize_t j = 0; j < sz; j++) {
+                PyObject *item = PyList_GET_ITEM(val, j);
+                if (PyObject_TypeCheck(item, ast_tp)) {
+                    if (PyList_Append(res_list, item) < 0) {
+                        if (st == 1) Py_DECREF(val);
+                        return -1;
+                    }
+                }
+            }
+        }
+        else if (PyObject_TypeCheck(val, ast_tp)) {
+            if (PyList_Append(res_list, val) < 0) {
+                if (st == 1) Py_DECREF(val);
+                return -1;
+            }
+        }
+        else if (PyList_Check(val)) {
+            if (st == 1) Py_DECREF(val);
+            return 0;
+        }
+        if (st == 1) {
+            Py_DECREF(val);
+        }
+    }
+    return 1;
+}
+
+static PyObject *
+ast_fast_iter_child_nodes(_TreeFastCache *C, PyObject *node)
+{
+    if (!ast_iter_fields_unmodified(C)) {
+        return (PyObject *)1;
+    }
+    PyObject *res_list = PyList_New(0);
+    if (res_list == NULL) {
+        return NULL;
+    }
+    int status = ast_append_child_nodes(C, node, res_list);
+    if (status <= 0) {
+        Py_DECREF(res_list);
+        return (status == 0) ? (PyObject *)1 : NULL;
+    }
+    PyObject *it = PyObject_GetIter(res_list);
+    Py_DECREF(res_list);
+    return it;
+}
+
+static PyObject *
+ast_fast_walk(_TreeFastCache *C, PyObject *node)
+{
+    if (!ast_iter_child_nodes_unmodified(C) || !PyObject_TypeCheck(node, C->AST_type)) {
+        return (PyObject *)1;
+    }
+    PyObject *res_list = PyList_New(1);
+    if (res_list == NULL) {
+        return NULL;
+    }
+    PyList_SET_ITEM(res_list, 0, Py_NewRef(node));
+    for (Py_ssize_t idx = 0; idx < PyList_GET_SIZE(res_list); idx++) {
+        PyObject *cur = PyList_GET_ITEM(res_list, idx);
+        int status = ast_append_child_nodes(C, cur, res_list);
+        if (status <= 0) {
+            Py_DECREF(res_list);
+            return (status == 0) ? (PyObject *)1 : NULL;
+        }
+    }
+    PyObject *it = PyObject_GetIter(res_list);
+    Py_DECREF(res_list);
+    return it;
+}
+
+static int
+ast_visitor_instance_clean(_TreeFastCache *C, PyObject *visitor_self)
+{
+    PyTypeObject *vtp = Py_TYPE(visitor_self);
+    if (vtp->tp_getattro != PyObject_GenericGetAttr) {
+        return 0;
+    }
+    if ((vtp->tp_flags & Py_TPFLAGS_INLINE_VALUES) &&
+        _PyObject_InlineValues(visitor_self)->valid)
+    {
+        PyDictKeysObject *keys = ((PyHeapTypeObject *)vtp)->ht_cached_keys;
+        if (keys != NULL && DK_IS_UNICODE(keys)) {
+            PyDictUnicodeEntry *ep = DK_UNICODE_ENTRIES(keys);
+            Py_ssize_t n = keys->dk_nentries;
+            for (Py_ssize_t i = 0; i < n; i++) {
+                PyObject *k = ep[i].me_key;
+                if (k == NULL) continue;
+                if (k == C->str_visit || k == C->str_generic_visit) {
+                    if (_PyObject_InlineValues(visitor_self)->values[i] != NULL) {
+                        return 0;
+                    }
+                }
+                const char *s = PyUnicode_AsUTF8(k);
+                if (s != NULL && strncmp(s, "visit_", 6) == 0) {
+                    if (_PyObject_InlineValues(visitor_self)->values[i] != NULL) {
+                        return 0;
+                    }
+                }
+            }
+            return 1;
+        }
+    }
+    PyObject **dictptr = _PyObject_ComputedDictPointer(visitor_self);
+    if (dictptr == NULL || *dictptr == NULL) {
+        return 1;
+    }
+    PyObject *d = *dictptr;
+    if (!PyDict_CheckExact(d)) {
+        return 0;
+    }
+    if (PyDict_Size(d) == 0) {
+        return 1;
+    }
+    Py_ssize_t pos = 0;
+    PyObject *k, *v;
+    while (PyDict_Next(d, &pos, &k, &v)) {
+        if (!PyUnicode_Check(k)) continue;
+        if (k == C->str_visit || k == C->str_generic_visit) {
+            return 0;
+        }
+        const char *s = PyUnicode_AsUTF8(k);
+        if (s != NULL && strncmp(s, "visit_", 6) == 0) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static int
+ast_check_visitor_mode(_TreeFastCache *C, PyObject *visitor_self, int *is_transformer)
+{
+    if (!_Py_tree_opt_enabled || !ast_iter_fields_unmodified(C)) {
+        return 0;
+    }
+    PyTypeObject *vtp = Py_TYPE(visitor_self);
+    if (!PyType_IsSubtype(vtp, C->NodeVisitor_type) || vtp->tp_version_tag == 0) {
+        return 0;
+    }
+    PyObject *m_visit = _PyType_Lookup(vtp, C->str_visit);
+    if (m_visit != C->fn_nv_visit || !PyFunction_Check(m_visit) ||
+        ((PyFunctionObject *)m_visit)->func_code != C->code_nv_visit)
+    {
+        return 0;
+    }
+    PyObject *m_gv = _PyType_Lookup(vtp, C->str_generic_visit);
+    if (m_gv == C->fn_nv_generic_visit && PyFunction_Check(m_gv) &&
+        ((PyFunctionObject *)m_gv)->func_code == C->code_nv_generic_visit)
+    {
+        *is_transformer = 0;
+    }
+    else if (m_gv == C->fn_nt_generic_visit && PyFunction_Check(m_gv) &&
+             ((PyFunctionObject *)m_gv)->func_code == C->code_nt_generic_visit)
+    {
+        *is_transformer = 1;
+    }
+    else {
+        return 0;
+    }
+    return ast_visitor_instance_clean(C, visitor_self);
+}
+
+static _AstVisitorDispatchEntry *
+ast_get_visitor_dispatch(_TreeFastCache *C, PyTypeObject *vtp, _AstNodeTypeCacheEntry *nentry)
+{
+    PyTypeObject *ntp = nentry->tp;
+    uintptr_t h = ((((uintptr_t)vtp >> 4) * 31u) ^ ((uintptr_t)ntp >> 4)) & (AST_DISPATCH_CACHE_SIZE - 1);
+    _AstVisitorDispatchEntry *d = &C->dispatch_cache[h];
+    if (d->visitor_tp == vtp && d->visitor_ver == vtp->tp_version_tag &&
+        d->node_tp == ntp && d->node_ver == ntp->tp_version_tag)
+    {
+        return d;
+    }
+    PyObject *descr = _PyType_Lookup(vtp, nentry->visit_method_name);
+    d->visitor_tp = vtp;
+    d->visitor_ver = vtp->tp_version_tag;
+    d->node_tp = ntp;
+    d->node_ver = ntp->tp_version_tag;
+    if (descr == NULL) {
+        d->method_descr = Py_None;
+        d->is_pyfunc = 0;
+    }
+    else {
+        d->method_descr = descr;
+        d->is_pyfunc = PyFunction_Check(descr);
+    }
+    return d;
+}
+
+static PyObject *
+ast_visit_node_fast(_TreeFastCache *C, PyThreadState *tstate,
+                    PyObject *visitor_self, int is_transformer, PyObject *node, int depth);
+
+static PyObject *
+ast_generic_visit_nv_fast(_TreeFastCache *C, PyThreadState *tstate,
+                          PyObject *visitor_self, PyObject *node, int depth)
+{
+    if (depth > 500) {
+        return (PyObject *)1;
+    }
+    _AstNodeTypeCacheEntry *entry = ast_get_node_type_entry(C, Py_TYPE(node));
+    if (entry == NULL) {
+        return (PyObject *)1;
+    }
+    PyTypeObject *ast_tp = C->AST_type;
+    Py_ssize_t nfields = entry->nfields;
+    for (Py_ssize_t i = 0; i < nfields; i++) {
+        int st = 0;
+        PyObject *val = ast_get_field_fast(entry, node, i, &st);
+        if (st == -1) {
+            return NULL;
+        }
+        if (st == 2 || val == Py_None) {
+            if (st == 1) Py_DECREF(val);
+            continue;
+        }
+        if (PyList_CheckExact(val)) {
+            Py_INCREF(val);
+            for (Py_ssize_t j = 0; j < PyList_GET_SIZE(val); j++) {
+                PyObject *item = PyList_GET_ITEM(val, j);
+                if (PyObject_TypeCheck(item, ast_tp)) {
+                    Py_INCREF(item);
+                    PyObject *r = ast_visit_node_fast(C, tstate, visitor_self, 0, item, depth + 1);
+                    Py_DECREF(item);
+                    if (r == NULL) {
+                        Py_DECREF(val);
+                        if (st == 1) Py_DECREF(val);
+                        return NULL;
+                    }
+                    Py_DECREF(r);
+                }
+            }
+            Py_DECREF(val);
+        }
+        else if (PyObject_TypeCheck(val, ast_tp)) {
+            Py_INCREF(val);
+            PyObject *r = ast_visit_node_fast(C, tstate, visitor_self, 0, val, depth + 1);
+            Py_DECREF(val);
+            if (r == NULL) {
+                if (st == 1) Py_DECREF(val);
+                return NULL;
+            }
+            Py_DECREF(r);
+        }
+        else if (PyList_Check(val)) {
+            if (st == 1) Py_DECREF(val);
+            return (PyObject *)1;
+        }
+        if (st == 1) {
+            Py_DECREF(val);
+        }
+    }
+    Py_RETURN_NONE;
+}
+
+static PyObject *
+ast_generic_visit_nt_fast(_TreeFastCache *C, PyThreadState *tstate,
+                          PyObject *visitor_self, PyObject *node, int depth)
+{
+    if (depth > 500) {
+        return (PyObject *)1;
+    }
+    _AstNodeTypeCacheEntry *entry = ast_get_node_type_entry(C, Py_TYPE(node));
+    if (entry == NULL) {
+        return (PyObject *)1;
+    }
+    PyTypeObject *ast_tp = C->AST_type;
+    Py_ssize_t nfields = entry->nfields;
+    for (Py_ssize_t i = 0; i < nfields; i++) {
+        int st = 0;
+        PyObject *old_val = ast_get_field_fast(entry, node, i, &st);
+        if (st == -1) {
+            return NULL;
+        }
+        if (st == 2 || old_val == Py_None) {
+            if (st == 1) Py_DECREF(old_val);
+            continue;
+        }
+        PyObject *fname = PyTuple_GET_ITEM(entry->fields_tuple, i);
+        if (PyList_CheckExact(old_val)) {
+            Py_INCREF(old_val);
+            PyObject *new_values = PyList_New(0);
+            if (new_values == NULL) {
+                Py_DECREF(old_val);
+                if (st == 1) Py_DECREF(old_val);
+                return NULL;
+            }
+            for (Py_ssize_t j = 0; j < PyList_GET_SIZE(old_val); j++) {
+                PyObject *item = PyList_GET_ITEM(old_val, j);
+                if (PyObject_TypeCheck(item, ast_tp)) {
+                    Py_INCREF(item);
+                    PyObject *new_item = ast_visit_node_fast(C, tstate, visitor_self, 1, item, depth + 1);
+                    Py_DECREF(item);
+                    if (new_item == NULL) {
+                        Py_DECREF(new_values);
+                        Py_DECREF(old_val);
+                        if (st == 1) Py_DECREF(old_val);
+                        return NULL;
+                    }
+                    if (new_item == Py_None) {
+                        Py_DECREF(new_item);
+                        continue;
+                    }
+                    if (!PyObject_TypeCheck(new_item, ast_tp)) {
+                        PyObject *ext = _PyList_Extend((PyListObject *)new_values, new_item);
+                        Py_DECREF(new_item);
+                        if (ext == NULL) {
+                            Py_DECREF(new_values);
+                            Py_DECREF(old_val);
+                            if (st == 1) Py_DECREF(old_val);
+                            return NULL;
+                        }
+                        Py_DECREF(ext);
+                        continue;
+                    }
+                    int err = PyList_Append(new_values, new_item);
+                    Py_DECREF(new_item);
+                    if (err < 0) {
+                        Py_DECREF(new_values);
+                        Py_DECREF(old_val);
+                        if (st == 1) Py_DECREF(old_val);
+                        return NULL;
+                    }
+                }
+                else {
+                    if (PyList_Append(new_values, item) < 0) {
+                        Py_DECREF(new_values);
+                        Py_DECREF(old_val);
+                        if (st == 1) Py_DECREF(old_val);
+                        return NULL;
+                    }
+                }
+            }
+            int serr = PyList_SetSlice(old_val, 0, PyList_GET_SIZE(old_val), new_values);
+            Py_DECREF(new_values);
+            Py_DECREF(old_val);
+            if (st == 1) Py_DECREF(old_val);
+            if (serr < 0) {
+                return NULL;
+            }
+        }
+        else if (PyObject_TypeCheck(old_val, ast_tp)) {
+            Py_INCREF(old_val);
+            PyObject *new_node = ast_visit_node_fast(C, tstate, visitor_self, 1, old_val, depth + 1);
+            if (new_node == NULL) {
+                Py_DECREF(old_val);
+                if (st == 1) Py_DECREF(old_val);
+                return NULL;
+            }
+            int aerr = 0;
+            if (new_node == Py_None) {
+                aerr = PyObject_DelAttr(node, fname);
+            }
+            else if (new_node != old_val) {
+                aerr = PyObject_SetAttr(node, fname, new_node);
+            }
+            Py_DECREF(new_node);
+            Py_DECREF(old_val);
+            if (st == 1) Py_DECREF(old_val);
+            if (aerr < 0) {
+                return NULL;
+            }
+        }
+        else {
+            if (st == 1) Py_DECREF(old_val);
+        }
+    }
+    return Py_NewRef(node);
+}
+
+static PyObject *
+ast_visit_node_fast(_TreeFastCache *C, PyThreadState *tstate,
+                    PyObject *visitor_self, int is_transformer, PyObject *node, int depth)
+{
+    int cur_trans = 0;
+    if (depth > 500 || !ast_check_visitor_mode(C, visitor_self, &cur_trans) ||
+        cur_trans != is_transformer)
+    {
+        return PyObject_CallMethodOneArg(visitor_self, C->str_visit, node);
+    }
+    _AstNodeTypeCacheEntry *nentry = ast_get_node_type_entry(C, Py_TYPE(node));
+    if (nentry == NULL) {
+        return PyObject_CallMethodOneArg(visitor_self, C->str_visit, node);
+    }
+    _AstVisitorDispatchEntry *d = ast_get_visitor_dispatch(C, Py_TYPE(visitor_self), nentry);
+    if (d->method_descr == Py_None) {
+        if (!is_transformer) {
+            PyObject *res = ast_generic_visit_nv_fast(C, tstate, visitor_self, node, depth);
+            if (res == (PyObject *)1) {
+                return PyObject_CallMethodOneArg(visitor_self, C->str_generic_visit, node);
+            }
+            return res;
+        }
+        else {
+            PyObject *res = ast_generic_visit_nt_fast(C, tstate, visitor_self, node, depth);
+            if (res == (PyObject *)1) {
+                return PyObject_CallMethodOneArg(visitor_self, C->str_generic_visit, node);
+            }
+            return res;
+        }
+    }
+    if (d->is_pyfunc) {
+        PyObject *call_args[2] = {visitor_self, node};
+        return _PyObject_VectorcallTstate(tstate, d->method_descr, call_args, 2, NULL);
+    }
+    return PyObject_CallMethodOneArg(visitor_self, nentry->visit_method_name, node);
+}
+
+/* --- bs4 4.15.0 Fast-Path Helpers --- */
+
+static inline int
+bs4_types_unmodified(_TreeFastCache *C)
+{
+    if (!C->bs4_ready) {
+        return 0;
+    }
+    if (C->PageElement_type->tp_version_tag != C->pe_tp_ver ||
+        C->Tag_type->tp_version_tag != C->tag_tp_ver ||
+        C->NavigableString_type->tp_version_tag != C->ns_tp_ver ||
+        C->ResultSet_type->tp_version_tag != C->rs_tp_ver ||
+        C->ElementFilter_type->tp_version_tag != C->ef_tp_ver ||
+        C->SoupStrainer_type->tp_version_tag != C->ss_tp_ver ||
+        C->MatchRule_type->tp_version_tag != C->mr_tp_ver ||
+        C->TagNameMatchRule_type->tp_version_tag != C->tnmr_tp_ver ||
+        C->AttributeValueMatchRule_type->tp_version_tag != C->avmr_tp_ver ||
+        C->StringMatchRule_type->tp_version_tag != C->smr_tp_ver ||
+        (C->BeautifulSoup_type && C->BeautifulSoup_type->tp_version_tag != C->bs_tp_ver))
+    {
+        /* Re-validate method pointers and code objects if any tp_version_tag changed */
+        if (_PyType_Lookup(C->Tag_type, C->str_descendants) != C->prop_pe_descendants ||
+            ((PyFunctionObject *)C->fn_pe_descendants)->func_code != C->code_pe_descendants ||
+            _PyType_Lookup(C->PageElement_type, C->str__last_descendant) != C->fn_pe_last_descendant ||
+            ((PyFunctionObject *)C->fn_pe_last_descendant)->func_code != C->code_pe_last_descendant ||
+            _PyType_Lookup(C->Tag_type, C->str_find_all) != C->fn_pe_find_all ||
+            ((PyFunctionObject *)C->fn_pe_find_all)->func_code != C->code_pe_find_all ||
+            _PyType_Lookup(C->Tag_type, C->str_find) != C->fn_pe_find ||
+            ((PyFunctionObject *)C->fn_pe_find)->func_code != C->code_pe_find ||
+            _PyType_Lookup(C->PageElement_type, C->str__find_all) != C->fn_pe__find_all ||
+            ((PyFunctionObject *)C->fn_pe__find_all)->func_code != C->code_pe__find_all ||
+            _PyType_Lookup(C->Tag_type, C->str_get) != C->fn_tag_get ||
+            ((PyFunctionObject *)C->fn_tag_get)->func_code != C->code_tag_get ||
+            _PyType_Lookup(C->Tag_type, C->str___bool__) != C->fn_tag_bool ||
+            ((PyFunctionObject *)C->fn_tag_bool)->func_code != C->code_tag_bool ||
+            _PyType_Lookup(C->ElementFilter_type, C->str_find_all) != C->fn_ef_find_all ||
+            ((PyFunctionObject *)C->fn_ef_find_all)->func_code != C->code_ef_find_all ||
+            _PyType_Lookup(C->ElementFilter_type, C->str_find) != C->fn_ef_find ||
+            ((PyFunctionObject *)C->fn_ef_find)->func_code != C->code_ef_find ||
+            _PyType_Lookup(C->ElementFilter_type, C->str_filter) != C->fn_ef_filter ||
+            ((PyFunctionObject *)C->fn_ef_filter)->func_code != C->code_ef_filter ||
+            _PyType_Lookup(C->SoupStrainer_type, C->str_match) != C->fn_ss_match ||
+            ((PyFunctionObject *)C->fn_ss_match)->func_code != C->code_ss_match ||
+            _PyType_Lookup(C->SoupStrainer_type, C->str_matches_tag) != C->fn_ss_matches_tag ||
+            ((PyFunctionObject *)C->fn_ss_matches_tag)->func_code != C->code_ss_matches_tag ||
+            _PyType_Lookup(C->SoupStrainer_type, C->str__attribute_match) != C->fn_ss_attr_match ||
+            ((PyFunctionObject *)C->fn_ss_attr_match)->func_code != C->code_ss_attr_match ||
+            _PyType_Lookup(C->SoupStrainer_type, C->str_matches_any_string_rule) != C->fn_ss_any_str_rule ||
+            ((PyFunctionObject *)C->fn_ss_any_str_rule)->func_code != C->code_ss_any_str_rule ||
+            _PyType_Lookup(C->MatchRule_type, C->str__base_match) != C->fn_mr_base_match ||
+            ((PyFunctionObject *)C->fn_mr_base_match)->func_code != C->code_mr_base_match ||
+            _PyType_Lookup(C->MatchRule_type, C->str_matches_string) != C->fn_mr_matches_string ||
+            ((PyFunctionObject *)C->fn_mr_matches_string)->func_code != C->code_mr_matches_string ||
+            _PyType_Lookup(C->TagNameMatchRule_type, C->str_matches_tag) != C->fn_tnmr_matches_tag ||
+            ((PyFunctionObject *)C->fn_tnmr_matches_tag)->func_code != C->code_tnmr_matches_tag)
+        {
+            return 0;
+        }
+        if (C->PageElement_type->tp_version_tag == 0 ||
+            C->Tag_type->tp_version_tag == 0 ||
+            C->SoupStrainer_type->tp_version_tag == 0 ||
+            C->MatchRule_type->tp_version_tag == 0)
+        {
+            return 0;
+        }
+        C->pe_tp_ver = C->PageElement_type->tp_version_tag;
+        C->tag_tp_ver = C->Tag_type->tp_version_tag;
+        C->ns_tp_ver = C->NavigableString_type->tp_version_tag;
+        C->bs_tp_ver = C->BeautifulSoup_type ? C->BeautifulSoup_type->tp_version_tag : 0;
+        C->rs_tp_ver = C->ResultSet_type->tp_version_tag;
+        C->ef_tp_ver = C->ElementFilter_type->tp_version_tag;
+        C->ss_tp_ver = C->SoupStrainer_type->tp_version_tag;
+        C->mr_tp_ver = C->MatchRule_type->tp_version_tag;
+        C->tnmr_tp_ver = C->TagNameMatchRule_type->tp_version_tag;
+        C->avmr_tp_ver = C->AttributeValueMatchRule_type->tp_version_tag;
+        C->smr_tp_ver = C->StringMatchRule_type->tp_version_tag;
+    }
+    return 1;
+}
+
+/* Fast instance attribute lookup on standard heaptype objects (Tag, NavigableString, SoupStrainer, MatchRule).
+ * Uses a 64-entry (PyDictKeysObject *, attr_name) -> slot_idx cache for inline values,
+ * and direct _PyObject_GetManagedDict + _PyDict_GetItem_KnownHash for variable-length types (NavigableString).
+ * Returns a NEW reference, or NULL with exception set.
+ */
+typedef struct {
+    PyDictKeysObject *keys;
+    PyObject *attr_name;
+    int16_t ix;
+} _Bs4AttrSlotCacheEntry;
+
+static _Bs4AttrSlotCacheEntry _bs4_attr_slot_cache[64] = {{0}};
+
+static inline PyObject *
+bs4_fast_getattr_ref(PyObject *obj, PyObject *attr_name)
+{
+    PyTypeObject *tp = Py_TYPE(obj);
+    if (tp->tp_getattro == PyObject_GenericGetAttr) {
+        if ((tp->tp_flags & Py_TPFLAGS_INLINE_VALUES) &&
+            _PyObject_InlineValues(obj)->valid)
+        {
+            PyDictKeysObject *keys = ((PyHeapTypeObject *)tp)->ht_cached_keys;
+            uintptr_t h = ((((uintptr_t)keys >> 4) * 31u) ^ ((uintptr_t)attr_name >> 4)) & 63u;
+            _Bs4AttrSlotCacheEntry *ce = &_bs4_attr_slot_cache[h];
+            int16_t ix;
+            if (ce->keys == keys && ce->attr_name == attr_name && keys != NULL) {
+                ix = ce->ix;
+            }
+            else if (keys != NULL && DK_IS_UNICODE(keys)) {
+                ix = -1;
+                PyDictUnicodeEntry *ep = DK_UNICODE_ENTRIES(keys);
+                Py_ssize_t n = keys->dk_nentries;
+                for (Py_ssize_t k = 0; k < n; k++) {
+                    if (ep[k].me_key == attr_name ||
+                        (ep[k].me_key != NULL && PyUnicode_Compare(ep[k].me_key, attr_name) == 0))
+                    {
+                        ix = (int16_t)k;
+                        break;
+                    }
+                }
+                ce->keys = keys;
+                ce->attr_name = attr_name;
+                ce->ix = ix;
+            }
+            else {
+                ix = -1;
+            }
+            if (ix >= 0) {
+                PyObject *val = _PyObject_InlineValues(obj)->values[ix];
+                if (val != NULL) {
+                    return Py_NewRef(val);
+                }
+            }
+        }
+        else if (tp->tp_flags & Py_TPFLAGS_MANAGED_DICT) {
+            PyDictObject *dict = _PyObject_GetManagedDict(obj);
+            if (dict != NULL && PyDict_CheckExact((PyObject *)dict)) {
+                Py_hash_t hash = ((PyASCIIObject *)attr_name)->hash;
+                if (hash != -1) {
+                    PyObject *val = _PyDict_GetItem_KnownHash((PyObject *)dict, attr_name, hash);
+                    if (val != NULL) {
+                        return Py_NewRef(val);
+                    }
+                }
+            }
+        }
+    }
+    return PyObject_GetAttr(obj, attr_name);
+}
+
+/* Find stopNode = obj._last_descendant().next_element and first = obj.contents[0] (borrowed or new refs).
+ * Returns:
+ *   1 -> success (*out_first and *out_stop are NEW references; if empty, *out_first = NULL, *out_stop = NULL)
+ *   0 -> bail out to Python
+ *  -1 -> exception occurred
+ */
+static int
+bs4_get_descendants_bounds(_TreeFastCache *C, PyObject *obj,
+                           PyObject **out_first, PyObject **out_stop)
+{
+    if (!bs4_types_unmodified(C)) {
+        return 0;
+    }
+    PyTypeObject *tp = Py_TYPE(obj);
+    if (tp != C->Tag_type && tp != C->BeautifulSoup_type) {
+        if (!PyType_IsSubtype(tp, C->PageElement_type) ||
+            _PyType_Lookup(tp, C->str_descendants) != C->prop_pe_descendants ||
+            _PyType_Lookup(tp, C->str__last_descendant) != C->fn_pe_last_descendant)
+        {
+            return 0;
+        }
+    }
+    PyObject *contents = bs4_fast_getattr_ref(obj, C->str_contents);
+    if (contents == NULL) {
+        return -1;
+    }
+    if (!PyList_CheckExact(contents)) {
+        Py_DECREF(contents);
+        return 0;
+    }
+    if (PyList_GET_SIZE(contents) == 0) {
+        Py_DECREF(contents);
+        *out_first = NULL;
+        *out_stop = NULL;
+        return 1;
+    }
+    PyObject *first = Py_NewRef(PyList_GET_ITEM(contents, 0));
+    Py_DECREF(contents);
+
+    PyObject *last_child = Py_NewRef(obj);
+    int steps = 0;
+    while (PyObject_TypeCheck(last_child, C->Tag_type)) {
+        if (++steps > 1000000) {
+            Py_DECREF(last_child);
+            Py_DECREF(first);
+            return 0;
+        }
+        PyObject *lc_contents = bs4_fast_getattr_ref(last_child, C->str_contents);
+        if (lc_contents == NULL) {
+            Py_DECREF(last_child);
+            Py_DECREF(first);
+            return -1;
+        }
+        if (!PyList_CheckExact(lc_contents)) {
+            Py_DECREF(lc_contents);
+            Py_DECREF(last_child);
+            Py_DECREF(first);
+            return 0;
+        }
+        Py_ssize_t sz = PyList_GET_SIZE(lc_contents);
+        if (sz == 0) {
+            Py_DECREF(lc_contents);
+            break;
+        }
+        PyObject *next_lc = Py_NewRef(PyList_GET_ITEM(lc_contents, sz - 1));
+        Py_DECREF(lc_contents);
+        Py_DECREF(last_child);
+        last_child = next_lc;
+    }
+    PyObject *stop = bs4_fast_getattr_ref(last_child, C->str_next_element);
+    Py_DECREF(last_child);
+    if (stop == NULL) {
+        Py_DECREF(first);
+        return -1;
+    }
+    *out_first = first;
+    *out_stop = stop;
+    return 1;
+}
+
+PyObject *
+_PyEval_TryFastTreePropertyGet(PyObject *fget, PyObject *obj, int *handled)
+{
+    if (!_Py_tree_opt_enabled || obj == NULL || obj == Py_None || !PyFunction_Check(fget)) {
+        *handled = 0;
+        return NULL;
+    }
+    PyThreadState *tstate = _PyThreadState_GET();
+    if (tstate->c_tracefunc != NULL || tstate->c_profilefunc != NULL) {
+        *handled = 0;
+        return NULL;
+    }
+    _TreeFastCache *C = &_tree_cache;
+    if (!C->bs4_ready) {
+        PyCodeObject *co = (PyCodeObject *)((PyFunctionObject *)fget)->func_code;
+        if (!tree_code_filename_ends_with(co, "/bs4/element.py", "\\bs4\\element.py") ||
+            !tree_ensure_bs4_loaded(C))
+        {
+            *handled = 0;
+            return NULL;
+        }
+    }
+    if (fget != C->fn_pe_descendants ||
+        ((PyFunctionObject *)fget)->func_code != C->code_pe_descendants)
+    {
+        *handled = 0;
+        return NULL;
+    }
+    PyObject *first = NULL;
+    PyObject *stop = NULL;
+    int st = bs4_get_descendants_bounds(C, obj, &first, &stop);
+    if (st == 0) {
+        *handled = 0;
+        return NULL;
+    }
+    if (st < 0) {
+        *handled = 1;
+        return NULL;
+    }
+    PyObject *res_list = PyList_New(0);
+    if (res_list == NULL) {
+        Py_XDECREF(first);
+        Py_XDECREF(stop);
+        *handled = 1;
+        return NULL;
+    }
+    if (first != NULL) {
+        PyObject *cur = first;
+        Py_ssize_t count = 0;
+        while (cur != stop && cur != Py_None) {
+            if (++count > 5000000) {
+                Py_DECREF(cur);
+                Py_DECREF(stop);
+                Py_DECREF(res_list);
+                *handled = 0;
+                return NULL;
+            }
+            if (PyList_Append(res_list, cur) < 0) {
+                Py_DECREF(cur);
+                Py_DECREF(stop);
+                Py_DECREF(res_list);
+                *handled = 1;
+                return NULL;
+            }
+            PyObject *nxt = bs4_fast_getattr_ref(cur, C->str_next_element);
+            Py_DECREF(cur);
+            if (nxt == NULL) {
+                Py_DECREF(stop);
+                Py_DECREF(res_list);
+                *handled = 1;
+                return NULL;
+            }
+            cur = nxt;
+        }
+        Py_DECREF(cur);
+        Py_DECREF(stop);
+    }
+    PyObject *it = PyObject_GetIter(res_list);
+    Py_DECREF(res_list);
+    *handled = 1;
+    return it;
+}
+
+int
+_PyEval_TryFastTreeToBool(PyObject *obj)
+{
+    if (!_Py_tree_opt_enabled) {
+        return -2;
+    }
+    _TreeFastCache *C = &_tree_cache;
+    if (!C->bs4_ready) {
+        return -2;
+    }
+    PyTypeObject *tp = Py_TYPE(obj);
+    if ((tp == C->Tag_type && tp->tp_version_tag == C->tag_tp_ver && C->tag_tp_ver != 0) ||
+        (tp == C->BeautifulSoup_type && tp->tp_version_tag == C->bs_tp_ver && C->bs_tp_ver != 0))
+    {
+        return 1;
+    }
+    if (PyType_IsSubtype(tp, C->Tag_type)) {
+        PyObject *bm = _PyType_Lookup(tp, C->str___bool__);
+        if (bm == C->fn_tag_bool && PyFunction_Check(bm) &&
+            ((PyFunctionObject *)bm)->func_code == C->code_tag_bool)
+        {
+            return 1;
+        }
+    }
+    return -2;
+}
+
+/* Evaluate MatchRule._base_match(rule, s):
+ *   1 -> matched True
+ *   0 -> matched False
+ *   2 -> returned None (need function check)
+ *  -1 -> exception
+ *  -2 -> bail out to Python
+ */
+static int
+bs4_rule_base_match(_TreeFastCache *C, PyObject *rule, PyObject *s)
+{
+    PyTypeObject *rtp = Py_TYPE(rule);
+    if (rtp != C->TagNameMatchRule_type &&
+        rtp != C->AttributeValueMatchRule_type &&
+        rtp != C->StringMatchRule_type &&
+        rtp != C->MatchRule_type)
+    {
+        return -2;
+    }
+    PyObject *excl = bs4_fast_getattr_ref(rule, C->str_exclude_everything);
+    if (excl == NULL) return -1;
+    if (excl != Py_None && excl != Py_False) {
+        int b = (excl == Py_True) ? 1 : PyObject_IsTrue(excl);
+        Py_DECREF(excl);
+        if (b < 0) return -1;
+        if (b) return 0;
+    }
+    else {
+        Py_DECREF(excl);
+    }
+
+    PyObject *pres = bs4_fast_getattr_ref(rule, C->str_present);
+    if (pres == NULL) return -1;
+    if (pres == Py_True) {
+        Py_DECREF(pres);
+        return (s != Py_None) ? 1 : 0;
+    }
+    if (pres == Py_False) {
+        Py_DECREF(pres);
+        return (s == Py_None) ? 1 : 0;
+    }
+    Py_DECREF(pres);
+
+    PyObject *rstr = bs4_fast_getattr_ref(rule, C->str_string);
+    if (rstr == NULL) return -1;
+    if (rstr != Py_None) {
+        if (s == Py_None) {
+            Py_DECREF(rstr);
+            return 0;
+        }
+        int eq;
+        if (rstr == s) {
+            eq = 1;
+        }
+        else if (PyUnicode_CheckExact(rstr) && PyUnicode_CheckExact(s)) {
+            eq = (PyUnicode_Compare(rstr, s) == 0);
+        }
+        else {
+            eq = PyObject_RichCompareBool(rstr, s, Py_EQ);
+        }
+        Py_DECREF(rstr);
+        return eq;
+    }
+    Py_DECREF(rstr);
+
+    PyObject *pat = bs4_fast_getattr_ref(rule, C->str_pattern);
+    if (pat == NULL) return -1;
+    if (pat != Py_None) {
+        if (s == Py_None) {
+            Py_DECREF(pat);
+            return 0;
+        }
+        PyObject *mres = PyObject_CallMethodOneArg(pat, C->str_search, s);
+        Py_DECREF(pat);
+        if (mres == NULL) return -1;
+        int matched = (mres != Py_None);
+        Py_DECREF(mres);
+        return matched;
+    }
+    Py_DECREF(pat);
+    return 2;
+}
+
+static int
+bs4_rule_matches_string(_TreeFastCache *C, PyObject *rule, PyObject *s)
+{
+    int bm = bs4_rule_base_match(C, rule, s);
+    if (bm != 2) {
+        return bm;
+    }
+    PyObject *fn = bs4_fast_getattr_ref(rule, C->str_function);
+    if (fn == NULL) return -1;
+    if (fn != Py_None) {
+        PyObject *fres = PyObject_CallOneArg(fn, s);
+        Py_DECREF(fn);
+        if (fres == NULL) return -1;
+        int truth = PyObject_IsTrue(fres);
+        Py_DECREF(fres);
+        if (truth < 0) return -1;
+        return truth ? 1 : 0;
+    }
+    Py_DECREF(fn);
+    return 1;
+}
+
+static int
+bs4_tag_name_rule_matches(_TreeFastCache *C, PyObject *rule, PyObject *tag,
+                          PyObject *tag_name, PyObject *prefixed_name)
+{
+    int bm = bs4_rule_base_match(C, rule, tag_name);
+    if (bm == -1 || bm == -2) {
+        return bm;
+    }
+    if (bm == 1) {
+        return 1;
+    }
+    if (bm == 2) {
+        /* Function rule on TagNameMatchRule: called once with tag */
+        PyObject *fn = bs4_fast_getattr_ref(rule, C->str_function);
+        if (fn == NULL) return -1;
+        PyObject *fres = PyObject_CallOneArg(fn, tag);
+        Py_DECREF(fn);
+        if (fres == NULL) return -1;
+        int truth = PyObject_IsTrue(fres);
+        Py_DECREF(fres);
+        if (truth < 0) return -1;
+        return truth ? 1 : 0;
+    }
+    /* bm == 0 and rule.function is None: check prefixed_name if present */
+    if (prefixed_name != NULL) {
+        return bs4_rule_matches_string(C, rule, prefixed_name);
+    }
+    return 0;
+}
+
+static int
+bs4_attribute_match(_TreeFastCache *C, PyObject *attr_value, PyObject *rules)
+{
+    if (!PyList_CheckExact(rules)) {
+        return -2;
+    }
+    Py_ssize_t nrules = PyList_GET_SIZE(rules);
+    if (PyList_Check(attr_value)) {
+        Py_ssize_t nvals = PyList_GET_SIZE(attr_value);
+        for (Py_ssize_t r = 0; r < nrules; r++) {
+            PyObject *rule = PyList_GET_ITEM(rules, r);
+            for (Py_ssize_t v = 0; v < nvals; v++) {
+                PyObject *av = PyList_GET_ITEM(attr_value, v);
+                int m = bs4_rule_matches_string(C, rule, av);
+                if (m < 0) return m;
+                if (m == 1) return 1;
+            }
+        }
+        if (nvals != 1) {
+            PyObject *joined = PyUnicode_Join(C->str_space, attr_value);
+            if (joined == NULL) return -1;
+            for (Py_ssize_t r = 0; r < nrules; r++) {
+                PyObject *rule = PyList_GET_ITEM(rules, r);
+                int m = bs4_rule_matches_string(C, rule, joined);
+                if (m < 0) {
+                    Py_DECREF(joined);
+                    return m;
+                }
+                if (m == 1) {
+                    Py_DECREF(joined);
+                    return 1;
+                }
+            }
+            Py_DECREF(joined);
+        }
+        return 0;
+    }
+    else {
+        for (Py_ssize_t r = 0; r < nrules; r++) {
+            PyObject *rule = PyList_GET_ITEM(rules, r);
+            int m = bs4_rule_matches_string(C, rule, attr_value);
+            if (m < 0) return m;
+            if (m == 1) return 1;
+        }
+        return 0;
+    }
+}
+
+static int
+bs4_matches_any_string_rule(_TreeFastCache *C, PyObject *s, PyObject *string_rules)
+{
+    if (!PyList_CheckExact(string_rules)) {
+        return -2;
+    }
+    Py_ssize_t n = PyList_GET_SIZE(string_rules);
+    if (n == 0) {
+        return 1;
+    }
+    for (Py_ssize_t i = 0; i < n; i++) {
+        PyObject *rule = PyList_GET_ITEM(string_rules, i);
+        int m = bs4_rule_matches_string(C, rule, s);
+        if (m < 0) return m;
+        if (m == 1) return 1;
+    }
+    return 0;
+}
+
+/* Returns:
+ *   1 -> True
+ *   0 -> False
+ *  -1 -> exception
+ *  -2 -> bail out to Python
+ */
+static int
+bs4_strainer_matches_tag_int(_TreeFastCache *C, PyObject *strainer, PyObject *tag)
+{
+    if (!bs4_types_unmodified(C) ||
+        !Py_IS_TYPE(strainer, C->SoupStrainer_type) ||
+        !PyObject_TypeCheck(tag, C->Tag_type))
+    {
+        return -2;
+    }
+    if (Py_TYPE(tag) != C->Tag_type && Py_TYPE(tag) != C->BeautifulSoup_type) {
+        if (_PyType_Lookup(Py_TYPE(tag), C->str_get) != C->fn_tag_get) {
+            return -2;
+        }
+    }
+    PyObject *name_rules = bs4_fast_getattr_ref(strainer, C->str_name_rules);
+    PyObject *attr_rules = bs4_fast_getattr_ref(strainer, C->str_attribute_rules);
+    PyObject *str_rules = bs4_fast_getattr_ref(strainer, C->str_string_rules);
+    if (name_rules == NULL || attr_rules == NULL || str_rules == NULL) {
+        Py_XDECREF(name_rules);
+        Py_XDECREF(attr_rules);
+        Py_XDECREF(str_rules);
+        return -1;
+    }
+    if (!PyList_CheckExact(name_rules) ||
+        !PyDict_Check(attr_rules) ||
+        !PyList_CheckExact(str_rules))
+    {
+        Py_DECREF(name_rules);
+        Py_DECREF(attr_rules);
+        Py_DECREF(str_rules);
+        return -2;
+    }
+    Py_ssize_t n_name = PyList_GET_SIZE(name_rules);
+    Py_ssize_t n_attr = PyDict_Size(attr_rules);
+    Py_ssize_t n_str = PyList_GET_SIZE(str_rules);
+    if (n_name == 0 && n_attr == 0) {
+        Py_DECREF(name_rules);
+        Py_DECREF(attr_rules);
+        Py_DECREF(str_rules);
+        return 0;
+    }
+
+    if (n_name > 0) {
+        PyObject *tag_name = bs4_fast_getattr_ref(tag, C->str_name);
+        PyObject *tag_prefix = bs4_fast_getattr_ref(tag, C->str_prefix);
+        if (tag_name == NULL || tag_prefix == NULL) {
+            Py_XDECREF(tag_name);
+            Py_XDECREF(tag_prefix);
+            Py_DECREF(name_rules);
+            Py_DECREF(attr_rules);
+            Py_DECREF(str_rules);
+            return -1;
+        }
+        int has_prefix = 0;
+        if (tag_prefix != Py_None) {
+            if (PyUnicode_CheckExact(tag_prefix)) {
+                has_prefix = (PyUnicode_GET_LENGTH(tag_prefix) > 0);
+            }
+            else {
+                has_prefix = PyObject_IsTrue(tag_prefix);
+                if (has_prefix < 0) {
+                    Py_DECREF(tag_name);
+                    Py_DECREF(tag_prefix);
+                    Py_DECREF(name_rules);
+                    Py_DECREF(attr_rules);
+                    Py_DECREF(str_rules);
+                    return -1;
+                }
+            }
+        }
+        /* Fast path for single exact-string TagNameMatchRule without prefix */
+        if (!has_prefix && n_name == 1) {
+            PyObject *r0 = PyList_GET_ITEM(name_rules, 0);
+            if (Py_IS_TYPE(r0, C->TagNameMatchRule_type)) {
+                PyObject *r0_str = bs4_fast_getattr_ref(r0, C->str_string);
+                if (r0_str == NULL) {
+                    Py_DECREF(tag_name);
+                    Py_DECREF(tag_prefix);
+                    Py_DECREF(name_rules);
+                    Py_DECREF(attr_rules);
+                    Py_DECREF(str_rules);
+                    return -1;
+                }
+                if (r0_str != Py_None && PyUnicode_CheckExact(r0_str) && PyUnicode_CheckExact(tag_name)) {
+                    int eq = (r0_str == tag_name) || (PyUnicode_Compare(r0_str, tag_name) == 0);
+                    Py_DECREF(r0_str);
+                    Py_DECREF(tag_name);
+                    Py_DECREF(tag_prefix);
+                    if (!eq) {
+                        Py_DECREF(name_rules);
+                        Py_DECREF(attr_rules);
+                        Py_DECREF(str_rules);
+                        return 0;
+                    }
+                    goto check_attr_rules;
+                }
+                Py_DECREF(r0_str);
+            }
+        }
+        PyObject *prefixed_name = NULL;
+        if (has_prefix) {
+            prefixed_name = PyUnicode_FromFormat("%U:%U", tag_prefix, tag_name);
+            if (prefixed_name == NULL) {
+                Py_DECREF(tag_name);
+                Py_DECREF(tag_prefix);
+                Py_DECREF(name_rules);
+                Py_DECREF(attr_rules);
+                Py_DECREF(str_rules);
+                return -1;
+            }
+        }
+        int name_matched = 0;
+        for (Py_ssize_t i = 0; i < n_name; i++) {
+            PyObject *rule = PyList_GET_ITEM(name_rules, i);
+            int m = bs4_tag_name_rule_matches(C, rule, tag, tag_name, prefixed_name);
+            if (m < 0) {
+                Py_XDECREF(prefixed_name);
+                Py_DECREF(tag_name);
+                Py_DECREF(tag_prefix);
+                Py_DECREF(name_rules);
+                Py_DECREF(attr_rules);
+                Py_DECREF(str_rules);
+                return m;
+            }
+            if (m == 1) {
+                name_matched = 1;
+                break;
+            }
+        }
+        Py_XDECREF(prefixed_name);
+        Py_DECREF(tag_name);
+        Py_DECREF(tag_prefix);
+        if (!name_matched) {
+            Py_DECREF(name_rules);
+            Py_DECREF(attr_rules);
+            Py_DECREF(str_rules);
+            return 0;
+        }
+    }
+
+check_attr_rules:
+    if (n_attr > 0) {
+        PyObject *tag_attrs = bs4_fast_getattr_ref(tag, C->str_attrs);
+        if (tag_attrs == NULL) {
+            Py_DECREF(name_rules);
+            Py_DECREF(attr_rules);
+            Py_DECREF(str_rules);
+            return -1;
+        }
+        if (!PyDict_Check(tag_attrs)) {
+            Py_DECREF(tag_attrs);
+            Py_DECREF(name_rules);
+            Py_DECREF(attr_rules);
+            Py_DECREF(str_rules);
+            return -2;
+        }
+        Py_ssize_t pos = 0;
+        PyObject *attr_key, *rules_list;
+        while (PyDict_Next(attr_rules, &pos, &attr_key, &rules_list)) {
+            PyObject *attr_val = PyDict_GetItemWithError(tag_attrs, attr_key);
+            if (attr_val == NULL) {
+                if (PyErr_Occurred()) {
+                    Py_DECREF(tag_attrs);
+                    Py_DECREF(name_rules);
+                    Py_DECREF(attr_rules);
+                    Py_DECREF(str_rules);
+                    return -1;
+                }
+                attr_val = Py_None;
+            }
+            int am = bs4_attribute_match(C, attr_val, rules_list);
+            if (am <= 0) {
+                Py_DECREF(tag_attrs);
+                Py_DECREF(name_rules);
+                Py_DECREF(attr_rules);
+                Py_DECREF(str_rules);
+                return am;
+            }
+        }
+        Py_DECREF(tag_attrs);
+    }
+
+    if (n_str > 0) {
+        PyObject *tstr = PyObject_GetAttr(tag, C->str_string);
+        if (tstr == NULL) {
+            Py_DECREF(name_rules);
+            Py_DECREF(attr_rules);
+            Py_DECREF(str_rules);
+            return -1;
+        }
+        if (tstr == Py_None) {
+            Py_DECREF(tstr);
+            Py_DECREF(name_rules);
+            Py_DECREF(attr_rules);
+            Py_DECREF(str_rules);
+            return 0;
+        }
+        int sm = bs4_matches_any_string_rule(C, tstr, str_rules);
+        Py_DECREF(tstr);
+        Py_DECREF(name_rules);
+        Py_DECREF(attr_rules);
+        Py_DECREF(str_rules);
+        return sm;
+    }
+
+    Py_DECREF(name_rules);
+    Py_DECREF(attr_rules);
+    Py_DECREF(str_rules);
+    return 1;
+}
+
+static int
+bs4_strainer_match_int(_TreeFastCache *C, PyObject *strainer, PyObject *element, int known_rules)
+{
+    if (!bs4_types_unmodified(C) || !Py_IS_TYPE(strainer, C->SoupStrainer_type)) {
+        return -2;
+    }
+    if (!known_rules) {
+        PyObject *name_rules = bs4_fast_getattr_ref(strainer, C->str_name_rules);
+        PyObject *attr_rules = bs4_fast_getattr_ref(strainer, C->str_attribute_rules);
+        PyObject *str_rules = bs4_fast_getattr_ref(strainer, C->str_string_rules);
+        if (name_rules == NULL || attr_rules == NULL || str_rules == NULL) {
+            Py_XDECREF(name_rules);
+            Py_XDECREF(attr_rules);
+            Py_XDECREF(str_rules);
+            return -1;
+        }
+        int inc_all = (PyList_CheckExact(name_rules) && PyList_GET_SIZE(name_rules) == 0 &&
+                       PyDict_Check(attr_rules) && PyDict_Size(attr_rules) == 0 &&
+                       PyList_CheckExact(str_rules) && PyList_GET_SIZE(str_rules) == 0);
+        Py_DECREF(name_rules);
+        Py_DECREF(attr_rules);
+        Py_DECREF(str_rules);
+        if (inc_all) {
+            return 1;
+        }
+    }
+    if (PyObject_TypeCheck(element, C->Tag_type)) {
+        return bs4_strainer_matches_tag_int(C, strainer, element);
+    }
+    if (PyObject_TypeCheck(element, C->NavigableString_type)) {
+        PyObject *name_rules = bs4_fast_getattr_ref(strainer, C->str_name_rules);
+        PyObject *attr_rules = bs4_fast_getattr_ref(strainer, C->str_attribute_rules);
+        PyObject *str_rules = bs4_fast_getattr_ref(strainer, C->str_string_rules);
+        if (name_rules == NULL || attr_rules == NULL || str_rules == NULL) {
+            Py_XDECREF(name_rules);
+            Py_XDECREF(attr_rules);
+            Py_XDECREF(str_rules);
+            return -1;
+        }
+        if (!PyList_CheckExact(name_rules) || !PyDict_Check(attr_rules) || !PyList_CheckExact(str_rules)) {
+            Py_DECREF(name_rules);
+            Py_DECREF(attr_rules);
+            Py_DECREF(str_rules);
+            return -2;
+        }
+        if (PyList_GET_SIZE(name_rules) > 0 || PyDict_Size(attr_rules) > 0) {
+            Py_DECREF(name_rules);
+            Py_DECREF(attr_rules);
+            Py_DECREF(str_rules);
+            return 0;
+        }
+        int sm = bs4_matches_any_string_rule(C, element, str_rules);
+        Py_DECREF(name_rules);
+        Py_DECREF(attr_rules);
+        Py_DECREF(str_rules);
+        return sm;
+    }
+    return -2;
+}
+
+static int
+bs4_strainer_inspect_rules(_TreeFastCache *C, PyObject *strainer, int *out_has_tag_rules)
+{
+    PyObject *name_rules = bs4_fast_getattr_ref(strainer, C->str_name_rules);
+    PyObject *attr_rules = bs4_fast_getattr_ref(strainer, C->str_attribute_rules);
+    PyObject *str_rules = bs4_fast_getattr_ref(strainer, C->str_string_rules);
+    if (name_rules == NULL || attr_rules == NULL || str_rules == NULL) {
+        Py_XDECREF(name_rules);
+        Py_XDECREF(attr_rules);
+        Py_XDECREF(str_rules);
+        return -1;
+    }
+    if (!PyList_CheckExact(name_rules) || !PyDict_Check(attr_rules) || !PyList_CheckExact(str_rules)) {
+        Py_DECREF(name_rules);
+        Py_DECREF(attr_rules);
+        Py_DECREF(str_rules);
+        return -2;
+    }
+    int has_tag = (PyList_GET_SIZE(name_rules) > 0 || PyDict_Size(attr_rules) > 0);
+    int inc = (!has_tag && PyList_GET_SIZE(str_rules) == 0);
+    if (out_has_tag_rules != NULL) {
+        *out_has_tag_rules = has_tag;
+    }
+    Py_DECREF(name_rules);
+    Py_DECREF(attr_rules);
+    Py_DECREF(str_rules);
+    return inc;
+}
+
+static int
+bs4_element_is_truthy(_TreeFastCache *C, PyObject *elem)
+{
+    PyTypeObject *tp = Py_TYPE(elem);
+    if (tp == C->Tag_type || tp == C->BeautifulSoup_type) {
+        return 1;
+    }
+    if (tp == C->NavigableString_type || PyUnicode_CheckExact(elem)) {
+        return PyUnicode_GET_LENGTH(elem) > 0;
+    }
+    return PyObject_IsTrue(elem);
+}
+
+/* Filter an arbitrary iterator `gen_arg` using `strainer`, up to `max_count` (-1 for unlimited).
+ * If `return_first_only` is 1, returns the first matching element (or Py_None).
+ * If `wrap_result_set` is 1, returns ResultSet(strainer, results), else returns list_iterator(results).
+ */
+static PyObject *
+bs4_strainer_run_on_iterator(_TreeFastCache *C, PyObject *strainer, PyObject *gen_arg,
+                             Py_ssize_t max_count, int return_first_only, int wrap_result_set)
+{
+    if (!bs4_types_unmodified(C) || !Py_IS_TYPE(strainer, C->SoupStrainer_type)) {
+        return (PyObject *)1;
+    }
+    int has_tag_rules = 0;
+    int inc_all = bs4_strainer_inspect_rules(C, strainer, &has_tag_rules);
+    if (inc_all < 0) {
+        return (inc_all == -2) ? (PyObject *)1 : NULL;
+    }
+    PyObject *it = PyObject_GetIter(gen_arg);
+    if (it == NULL) {
+        return NULL;
+    }
+    PyObject *res_list = NULL;
+    if (!return_first_only) {
+        res_list = PyList_New(0);
+        if (res_list == NULL) {
+            Py_DECREF(it);
+            return NULL;
+        }
+    }
+    for (;;) {
+        if (!return_first_only && max_count >= 0 && PyList_GET_SIZE(res_list) >= max_count) {
+            break;
+        }
+        PyObject *item = PyIter_Next(it);
+        if (item == NULL) {
+            if (PyErr_Occurred()) {
+                Py_XDECREF(res_list);
+                Py_DECREF(it);
+                return NULL;
+            }
+            break;
+        }
+        int matched = 0;
+        if (inc_all) {
+            matched = 1;
+        }
+        else if (has_tag_rules && Py_IS_TYPE(item, C->NavigableString_type)) {
+            matched = 0;
+        }
+        else {
+            int truthy = bs4_element_is_truthy(C, item);
+            if (truthy < 0) {
+                Py_DECREF(item);
+                Py_XDECREF(res_list);
+                Py_DECREF(it);
+                return NULL;
+            }
+            if (truthy) {
+                matched = bs4_strainer_match_int(C, strainer, item, 1);
+                if (matched < 0) {
+                    Py_DECREF(item);
+                    Py_XDECREF(res_list);
+                    Py_DECREF(it);
+                    return NULL;
+                }
+            }
+        }
+        if (matched) {
+            if (return_first_only) {
+                Py_DECREF(it);
+                return item;
+            }
+            if (PyList_Append(res_list, item) < 0) {
+                Py_DECREF(item);
+                Py_DECREF(res_list);
+                Py_DECREF(it);
+                return NULL;
+            }
+        }
+        Py_DECREF(item);
+    }
+    Py_DECREF(it);
+    if (return_first_only) {
+        Py_RETURN_NONE;
+    }
+    if (wrap_result_set) {
+        PyObject *rs = PyObject_CallFunctionObjArgs((PyObject *)C->ResultSet_type, strainer, res_list, NULL);
+        Py_DECREF(res_list);
+        return rs;
+    }
+    PyObject *res_it = PyObject_GetIter(res_list);
+    Py_DECREF(res_list);
+    return res_it;
+}
+
+static inline int
+bs4_is_cacheable_filter_arg(PyObject *v)
+{
+    if (v == Py_None || v == Py_True || v == Py_False ||
+        PyUnicode_CheckExact(v) || PyBytes_CheckExact(v))
+    {
+        return 1;
+    }
+    if (PyList_CheckExact(v) && PyList_GET_SIZE(v) <= 4) {
+        for (Py_ssize_t i = 0; i < PyList_GET_SIZE(v); i++) {
+            if (!PyUnicode_CheckExact(PyList_GET_ITEM(v, i))) {
+                return 0;
+            }
+        }
+        return 1;
+    }
+    return 0;
+}
+
+static inline int
+bs4_name_arg_matches(PyObject *cached_name, PyObject *name)
+{
+    if (cached_name == name) {
+        return 1;
+    }
+    if (PyTuple_CheckExact(cached_name) && PyList_CheckExact(name) &&
+        PyTuple_GET_SIZE(cached_name) == PyList_GET_SIZE(name))
+    {
+        for (Py_ssize_t i = 0; i < PyTuple_GET_SIZE(cached_name); i++) {
+            if (PyTuple_GET_ITEM(cached_name, i) != PyList_GET_ITEM(name, i)) {
+                return 0;
+            }
+        }
+        return 1;
+    }
+    return 0;
+}
+
+static PyObject *
+bs4_get_or_create_strainer(_TreeFastCache *C, PyObject *name, PyObject *attrs,
+                           PyObject *string, Py_ssize_t nkw,
+                           PyObject *const *kw_keys, PyObject *const *kw_vals)
+{
+    PyObject *attr_k0 = NULL;
+    PyObject *attr_v0 = NULL;
+    int attrs_ok = 0;
+    if (attrs == Py_None || (PyDict_CheckExact(attrs) && PyDict_Size(attrs) == 0)) {
+        attrs_ok = 1;
+    }
+    else if (PyDict_CheckExact(attrs) && PyDict_Size(attrs) == 1) {
+        Py_ssize_t pos = 0;
+        PyDict_Next(attrs, &pos, &attr_k0, &attr_v0);
+        if (PyUnicode_CheckExact(attr_k0) && bs4_is_cacheable_filter_arg(attr_v0)) {
+            attrs_ok = 1;
+        }
+    }
+    int can_cache = (nkw <= BS4_STRAINER_MAX_KW &&
+                     bs4_is_cacheable_filter_arg(name) &&
+                     bs4_is_cacheable_filter_arg(string) &&
+                     attrs_ok);
+    if (can_cache) {
+        for (Py_ssize_t i = 0; i < nkw; i++) {
+            if (!PyUnicode_CheckExact(kw_keys[i]) || !bs4_is_cacheable_filter_arg(kw_vals[i])) {
+                can_cache = 0;
+                break;
+            }
+        }
+    }
+    if (can_cache) {
+        for (int idx = 0; idx < BS4_STRAINER_CACHE_SIZE; idx++) {
+            _Bs4StrainerCacheEntry *e = &C->strainer_cache[idx];
+            if (e->strainer == NULL ||
+                e->strainer_ver != C->ss_tp_ver ||
+                e->mr_ver != C->mr_tp_ver ||
+                e->tnmr_ver != C->tnmr_tp_ver ||
+                e->avmr_ver != C->avmr_tp_ver ||
+                e->smr_ver != C->smr_tp_ver ||
+                e->nkw != nkw ||
+                !bs4_name_arg_matches(e->name, name) ||
+                e->string != string)
+            {
+                continue;
+            }
+            if (attr_k0 == NULL) {
+                if (e->attrs != Py_None) continue;
+            }
+            else {
+                if (!PyTuple_CheckExact(e->attrs) ||
+                    PyTuple_GET_ITEM(e->attrs, 0) != attr_k0 ||
+                    PyTuple_GET_ITEM(e->attrs, 1) != attr_v0)
+                {
+                    continue;
+                }
+            }
+            int kw_match = 1;
+            for (Py_ssize_t i = 0; i < nkw; i++) {
+                if (e->kw_keys[i] != kw_keys[i] || e->kw_vals[i] != kw_vals[i]) {
+                    kw_match = 0;
+                    break;
+                }
+            }
+            if (kw_match) {
+                return Py_NewRef(e->strainer);
+            }
+        }
+    }
+
+    PyObject *pos_args = PyTuple_Pack(3, name, attrs, string);
+    if (pos_args == NULL) {
+        return NULL;
+    }
+    PyObject *kw_dict = NULL;
+    if (nkw > 0) {
+        kw_dict = PyDict_New();
+        if (kw_dict == NULL) {
+            Py_DECREF(pos_args);
+            return NULL;
+        }
+        for (Py_ssize_t i = 0; i < nkw; i++) {
+            if (PyDict_SetItem(kw_dict, kw_keys[i], kw_vals[i]) < 0) {
+                Py_DECREF(pos_args);
+                Py_DECREF(kw_dict);
+                return NULL;
+            }
+        }
+    }
+    PyObject *strainer = PyObject_Call((PyObject *)C->SoupStrainer_type, pos_args, kw_dict);
+    Py_DECREF(pos_args);
+    Py_XDECREF(kw_dict);
+    if (strainer == NULL) {
+        return NULL;
+    }
+    if (can_cache && Py_IS_TYPE(strainer, C->SoupStrainer_type)) {
+        PyObject *stored_name = PyList_CheckExact(name) ? PyList_AsTuple(name) : Py_NewRef(name);
+        PyObject *stored_attrs = (attr_k0 != NULL) ? PyTuple_Pack(2, attr_k0, attr_v0) : Py_NewRef(Py_None);
+        if (stored_name != NULL && stored_attrs != NULL) {
+            int slot = C->strainer_cache_hand;
+            C->strainer_cache_hand = (slot + 1) & (BS4_STRAINER_CACHE_SIZE - 1);
+            _Bs4StrainerCacheEntry *e = &C->strainer_cache[slot];
+            Py_XDECREF(e->name);
+            Py_XDECREF(e->attrs);
+            Py_XDECREF(e->string);
+            for (Py_ssize_t i = 0; i < e->nkw; i++) {
+                Py_XDECREF(e->kw_keys[i]);
+                Py_XDECREF(e->kw_vals[i]);
+            }
+            Py_XDECREF(e->strainer);
+            e->strainer_ver = C->ss_tp_ver;
+            e->mr_ver = C->mr_tp_ver;
+            e->tnmr_ver = C->tnmr_tp_ver;
+            e->avmr_ver = C->avmr_tp_ver;
+            e->smr_ver = C->smr_tp_ver;
+            e->name = stored_name;
+            e->attrs = stored_attrs;
+            e->string = Py_NewRef(string);
+            e->nkw = nkw;
+            for (Py_ssize_t i = 0; i < nkw; i++) {
+                e->kw_keys[i] = Py_NewRef(kw_keys[i]);
+                e->kw_vals[i] = Py_NewRef(kw_vals[i]);
+            }
+            e->strainer = Py_NewRef(strainer);
+        }
+        else {
+            PyErr_Clear();
+            Py_XDECREF(stored_name);
+            Py_XDECREF(stored_attrs);
+        }
+    }
+    return strainer;
+}
+
+/* Direct C execution of PageElement._find_all / find_all / find over descendants or children */
+static PyObject *
+bs4_pe_exec_find(_TreeFastCache *C, PyObject *self_obj,
+                 PyObject *name, PyObject *attrs, PyObject *string,
+                 PyObject *limit_obj, int recursive, PyObject *gen_override,
+                 Py_ssize_t nkw, PyObject *const *kw_keys, PyObject *const *kw_vals,
+                 int is_find_single)
+{
+    if (!bs4_types_unmodified(C)) {
+        return (PyObject *)1;
+    }
+    PyTypeObject *tp = Py_TYPE(self_obj);
+    if (tp != C->Tag_type && tp != C->BeautifulSoup_type) {
+        if (!PyType_IsSubtype(tp, C->PageElement_type) ||
+            _PyType_Lookup(tp, C->str_find_all) != C->fn_pe_find_all ||
+            _PyType_Lookup(tp, C->str_find) != C->fn_pe_find ||
+            _PyType_Lookup(tp, C->str__find_all) != C->fn_pe__find_all ||
+            _PyType_Lookup(tp, C->str_descendants) != C->prop_pe_descendants)
+        {
+            return (PyObject *)1;
+        }
+    }
+    /* Bail out if deprecated 'text' or '_class' keyword arguments are passed (they emit warnings) */
+    for (Py_ssize_t i = 0; i < nkw; i++) {
+        PyObject *k = kw_keys[i];
+        if (k == C->str_text || k == C->str__class ||
+            PyUnicode_CompareWithASCIIString(k, "text") == 0 ||
+            PyUnicode_CompareWithASCIIString(k, "_class") == 0)
+        {
+            return (PyObject *)1;
+        }
+    }
+    Py_ssize_t max_count = -1;
+    if (is_find_single) {
+        max_count = 1;
+    }
+    else if (limit_obj != Py_None) {
+        if (!PyLong_CheckExact(limit_obj)) {
+            return (PyObject *)1;
+        }
+        max_count = PyLong_AsSsize_t(limit_obj);
+        if (max_count == -1 && PyErr_Occurred()) {
+            PyErr_Clear();
+            return (PyObject *)1;
+        }
+        if (max_count <= 0) {
+            return (PyObject *)1;
+        }
+    }
+
+    PyObject *strainer = NULL;
+    if (Py_IS_TYPE(name, C->SoupStrainer_type)) {
+        strainer = Py_NewRef(name);
+    }
+    else if (PyObject_TypeCheck(name, C->ElementFilter_type)) {
+        return (PyObject *)1;
+    }
+    else if (name == Py_None && string == Py_None && nkw == 0 &&
+             (attrs == Py_None || (PyDict_CheckExact(attrs) && PyDict_Size(attrs) == 0)))
+    {
+        strainer = NULL; /* matches everything */
+    }
+    else {
+        strainer = bs4_get_or_create_strainer(C, name, attrs, string, nkw, kw_keys, kw_vals);
+        if (strainer == NULL) {
+            return NULL;
+        }
+        if (!Py_IS_TYPE(strainer, C->SoupStrainer_type)) {
+            Py_DECREF(strainer);
+            return (PyObject *)1;
+        }
+    }
+
+    if (gen_override != NULL && gen_override != Py_None) {
+        if (strainer == NULL) {
+            Py_XDECREF(strainer);
+            return (PyObject *)1;
+        }
+        PyObject *res = bs4_strainer_run_on_iterator(C, strainer, gen_override,
+                                                     max_count, is_find_single, 1);
+        Py_DECREF(strainer);
+        return res;
+    }
+
+    if (!recursive) {
+        /* Iterate over self.contents directly */
+        PyObject *contents = bs4_fast_getattr_ref(self_obj, C->str_contents);
+        if (contents == NULL) {
+            Py_XDECREF(strainer);
+            return NULL;
+        }
+        if (!PyList_CheckExact(contents)) {
+            Py_DECREF(contents);
+            Py_XDECREF(strainer);
+            return (PyObject *)1;
+        }
+        if (strainer == NULL) {
+            if (is_find_single) {
+                PyObject *r = (PyList_GET_SIZE(contents) > 0)
+                    ? Py_NewRef(PyList_GET_ITEM(contents, 0))
+                    : Py_NewRef(Py_None);
+                Py_DECREF(contents);
+                return r;
+            }
+            PyObject *slice = (max_count >= 0 && max_count < PyList_GET_SIZE(contents))
+                ? PyList_GetSlice(contents, 0, max_count)
+                : Py_NewRef(contents);
+            Py_DECREF(contents);
+            if (slice == NULL) return NULL;
+            PyObject *rs = PyObject_CallFunctionObjArgs((PyObject *)C->ResultSet_type, Py_None, slice, NULL);
+            Py_DECREF(slice);
+            return rs;
+        }
+        PyObject *res = bs4_strainer_run_on_iterator(C, strainer, contents,
+                                                     max_count, is_find_single, 1);
+        Py_DECREF(contents);
+        Py_DECREF(strainer);
+        return res;
+    }
+
+    /* recursive=True: walk descendants (.next_element chain) directly in C! */
+    int inc_all = 1;
+    int has_tag_rules = 0;
+    if (strainer != NULL) {
+        inc_all = bs4_strainer_inspect_rules(C, strainer, &has_tag_rules);
+        if (inc_all < 0) {
+            Py_DECREF(strainer);
+            return (inc_all == -2) ? (PyObject *)1 : NULL;
+        }
+    }
+
+    PyObject *first = NULL;
+    PyObject *stop = NULL;
+    int bst = bs4_get_descendants_bounds(C, self_obj, &first, &stop);
+    if (bst <= 0) {
+        Py_XDECREF(strainer);
+        return (bst == 0) ? (PyObject *)1 : NULL;
+    }
+
+    PyObject *res_list = NULL;
+    if (!is_find_single) {
+        res_list = PyList_New(0);
+        if (res_list == NULL) {
+            Py_XDECREF(first);
+            Py_XDECREF(stop);
+            Py_XDECREF(strainer);
+            return NULL;
+        }
+    }
+
+    if (first != NULL) {
+        PyObject *cur = first;
+        Py_ssize_t steps = 0;
+        while (cur != stop && cur != Py_None) {
+            if (!is_find_single && max_count >= 0 && PyList_GET_SIZE(res_list) >= max_count) {
+                break;
+            }
+            if (++steps > 5000000) {
+                Py_DECREF(cur);
+                Py_DECREF(stop);
+                Py_XDECREF(res_list);
+                Py_XDECREF(strainer);
+                return (PyObject *)1;
+            }
+            int matched = 0;
+            if (inc_all) {
+                matched = 1;
+            }
+            else if (has_tag_rules && Py_IS_TYPE(cur, C->NavigableString_type)) {
+                matched = 0;
+            }
+            else {
+                int truthy = bs4_element_is_truthy(C, cur);
+                if (truthy < 0) {
+                    Py_DECREF(cur);
+                    Py_DECREF(stop);
+                    Py_XDECREF(res_list);
+                    Py_XDECREF(strainer);
+                    return NULL;
+                }
+                if (truthy) {
+                    matched = bs4_strainer_match_int(C, strainer, cur, 1);
+                    if (matched < 0) {
+                        Py_DECREF(cur);
+                        Py_DECREF(stop);
+                        Py_XDECREF(res_list);
+                        Py_XDECREF(strainer);
+                        return (matched == -2) ? (PyObject *)1 : NULL;
+                    }
+                }
+            }
+            if (matched) {
+                if (is_find_single) {
+                    Py_DECREF(stop);
+                    Py_XDECREF(strainer);
+                    return cur; /* already owns reference */
+                }
+                if (PyList_Append(res_list, cur) < 0) {
+                    Py_DECREF(cur);
+                    Py_DECREF(stop);
+                    Py_DECREF(res_list);
+                    Py_XDECREF(strainer);
+                    return NULL;
+                }
+            }
+            PyObject *nxt = bs4_fast_getattr_ref(cur, C->str_next_element);
+            Py_DECREF(cur);
+            if (nxt == NULL) {
+                Py_DECREF(stop);
+                Py_XDECREF(res_list);
+                Py_XDECREF(strainer);
+                return NULL;
+            }
+            cur = nxt;
+        }
+        Py_DECREF(cur);
+        Py_DECREF(stop);
+    }
+
+    if (is_find_single) {
+        Py_XDECREF(strainer);
+        Py_RETURN_NONE;
+    }
+    PyObject *source = (strainer != NULL) ? strainer : Py_None;
+    PyObject *rs = PyObject_CallFunctionObjArgs((PyObject *)C->ResultSet_type, source, res_list, NULL);
+    Py_DECREF(res_list);
+    Py_XDECREF(strainer);
+    return rs;
+}
+
+static PyObject *
+tree_try_fast_call_inner(PyFunctionObject *func, PyObject *const *args, Py_ssize_t nargs)
+{
+    if (!_Py_tree_opt_enabled) {
+        return (PyObject *)1;
+    }
+    PyThreadState *tstate = _PyThreadState_GET();
+    if (tstate->c_tracefunc != NULL || tstate->c_profilefunc != NULL) {
+        return (PyObject *)1;
+    }
+    _TreeFastCache *C = &_tree_cache;
+    int kind = tree_classify_func(C, func);
+    switch (kind) {
+        case TREE_FUNC_AST_ITER_FIELDS:
+            if (nargs != 1) return (PyObject *)1;
+            return ast_fast_iter_fields(C, args[0]);
+
+        case TREE_FUNC_AST_ITER_CHILD_NODES:
+            if (nargs != 1) return (PyObject *)1;
+            return ast_fast_iter_child_nodes(C, args[0]);
+
+        case TREE_FUNC_AST_WALK:
+            if (nargs != 1) return (PyObject *)1;
+            return ast_fast_walk(C, args[0]);
+
+        case TREE_FUNC_AST_NV_VISIT: {
+            if (nargs != 2) return (PyObject *)1;
+            int is_trans = 0;
+            if (!ast_check_visitor_mode(C, args[0], &is_trans)) {
+                return (PyObject *)1;
+            }
+            return ast_visit_node_fast(C, tstate, args[0], is_trans, args[1], 0);
+        }
+
+        case TREE_FUNC_AST_NV_GENERIC_VISIT: {
+            if (nargs != 2) return (PyObject *)1;
+            int is_trans = 0;
+            if (!ast_check_visitor_mode(C, args[0], &is_trans) || is_trans != 0) {
+                return (PyObject *)1;
+            }
+            return ast_generic_visit_nv_fast(C, tstate, args[0], args[1], 0);
+        }
+
+        case TREE_FUNC_AST_NT_GENERIC_VISIT: {
+            if (nargs != 2) return (PyObject *)1;
+            int is_trans = 0;
+            if (!ast_check_visitor_mode(C, args[0], &is_trans) || is_trans != 1) {
+                return (PyObject *)1;
+            }
+            return ast_generic_visit_nt_fast(C, tstate, args[0], args[1], 0);
+        }
+
+        case TREE_FUNC_BS4_TAG_GET: {
+            if (nargs < 2 || nargs > 3 || !bs4_types_unmodified(C) ||
+                !PyObject_TypeCheck(args[0], C->Tag_type))
+            {
+                return (PyObject *)1;
+            }
+            PyObject *def_val = (nargs == 3) ? args[2] : Py_None;
+            PyObject *attrs = bs4_fast_getattr_ref(args[0], C->str_attrs);
+            if (attrs == NULL) return NULL;
+            if (!PyDict_CheckExact(attrs)) {
+                Py_DECREF(attrs);
+                return (PyObject *)1;
+            }
+            PyObject *val = PyDict_GetItemWithError(attrs, args[1]);
+            if (val != NULL) {
+                Py_INCREF(val);
+                Py_DECREF(attrs);
+                return val;
+            }
+            Py_DECREF(attrs);
+            if (PyErr_Occurred()) {
+                return NULL;
+            }
+            return Py_NewRef(def_val);
+        }
+
+        case TREE_FUNC_BS4_STRAINER_MATCHES_TAG: {
+            if (nargs != 2) return (PyObject *)1;
+            int m = bs4_strainer_matches_tag_int(C, args[0], args[1]);
+            if (m == -2) return (PyObject *)1;
+            if (m < 0) return NULL;
+            return Py_NewRef(m ? Py_True : Py_False);
+        }
+
+        case TREE_FUNC_BS4_STRAINER_MATCH: {
+            if (nargs < 2 || nargs > 3) return (PyObject *)1;
+            int known = 0;
+            if (nargs == 3) {
+                known = (args[2] == Py_True) ? 1 : (args[2] == Py_False ? 0 : PyObject_IsTrue(args[2]));
+                if (known < 0) return NULL;
+            }
+            int m = bs4_strainer_match_int(C, args[0], args[1], known);
+            if (m == -2) return (PyObject *)1;
+            if (m < 0) return NULL;
+            return Py_NewRef(m ? Py_True : Py_False);
+        }
+
+        case TREE_FUNC_BS4_EF_FIND_ALL: {
+            if (nargs < 2 || nargs > 3) return (PyObject *)1;
+            PyObject *limit_obj = (nargs == 3) ? args[2] : Py_None;
+            Py_ssize_t max_count = -1;
+            if (limit_obj != Py_None) {
+                if (!PyLong_CheckExact(limit_obj)) return (PyObject *)1;
+                max_count = PyLong_AsSsize_t(limit_obj);
+                if (max_count == -1 && PyErr_Occurred()) {
+                    PyErr_Clear();
+                    return (PyObject *)1;
+                }
+                if (max_count <= 0) return (PyObject *)1;
+            }
+            return bs4_strainer_run_on_iterator(C, args[0], args[1], max_count, 0, 1);
+        }
+
+        case TREE_FUNC_BS4_EF_FIND: {
+            if (nargs != 2) return (PyObject *)1;
+            return bs4_strainer_run_on_iterator(C, args[0], args[1], 1, 1, 0);
+        }
+
+        case TREE_FUNC_BS4_EF_FILTER: {
+            if (nargs != 2) return (PyObject *)1;
+            return bs4_strainer_run_on_iterator(C, args[0], args[1], -1, 0, 0);
+        }
+
+        case TREE_FUNC_BS4_PE_FIND_ALL: {
+            /* find_all(self, name=None, attrs={}, recursive=True, string=None, limit=None, _stacklevel=2, **kwargs) */
+            if (nargs < 1 || nargs > 6) return (PyObject *)1;
+            PyObject *name = (nargs >= 2) ? args[1] : Py_None;
+            PyObject *attrs = (nargs >= 3) ? args[2] : Py_None;
+            int recursive = 1;
+            if (nargs >= 4) {
+                recursive = (args[3] == Py_True) ? 1 : (args[3] == Py_False ? 0 : PyObject_IsTrue(args[3]));
+                if (recursive < 0) return NULL;
+            }
+            PyObject *string = (nargs >= 5) ? args[4] : Py_None;
+            PyObject *limit = (nargs >= 6) ? args[5] : Py_None;
+            return bs4_pe_exec_find(C, args[0], name, attrs, string, limit, recursive, NULL, 0, NULL, NULL, 0);
+        }
+
+        case TREE_FUNC_BS4_PE_FIND: {
+            /* find(self, name=None, attrs={}, recursive=True, string=None, **kwargs) */
+            if (nargs < 1 || nargs > 5) return (PyObject *)1;
+            PyObject *name = (nargs >= 2) ? args[1] : Py_None;
+            PyObject *attrs = (nargs >= 3) ? args[2] : Py_None;
+            int recursive = 1;
+            if (nargs >= 4) {
+                recursive = (args[3] == Py_True) ? 1 : (args[3] == Py_False ? 0 : PyObject_IsTrue(args[3]));
+                if (recursive < 0) return NULL;
+            }
+            PyObject *string = (nargs >= 5) ? args[4] : Py_None;
+            return bs4_pe_exec_find(C, args[0], name, attrs, string, Py_None, recursive, NULL, 0, NULL, NULL, 1);
+        }
+
+        case TREE_FUNC_BS4_PE__FIND_ALL: {
+            /* _find_all(self, name, attrs, string, limit, generator, _stacklevel=3, **kwargs) */
+            if (nargs < 6 || nargs > 7) return (PyObject *)1;
+            return bs4_pe_exec_find(C, args[0], args[1], args[2], args[3], args[4], 1, args[5], 0, NULL, NULL, 0);
+        }
+
+        default:
+            return (PyObject *)1;
+    }
+}
+
+static PyObject *
+tree_try_fast_kw_call_inner(PyFunctionObject *func, PyObject *const *args,
+                            Py_ssize_t total_args, PyObject *kwnames)
+{
+    if (!_Py_tree_opt_enabled || kwnames == NULL || !PyTuple_CheckExact(kwnames)) {
+        return (PyObject *)1;
+    }
+    PyThreadState *tstate = _PyThreadState_GET();
+    if (tstate->c_tracefunc != NULL || tstate->c_profilefunc != NULL) {
+        return (PyObject *)1;
+    }
+    _TreeFastCache *C = &_tree_cache;
+    int kind = tree_classify_func(C, func);
+    Py_ssize_t nkw = PyTuple_GET_SIZE(kwnames);
+    Py_ssize_t nargs = total_args - nkw;
+    if (nargs < 1) {
+        return (PyObject *)1;
+    }
+
+    switch (kind) {
+        case TREE_FUNC_BS4_PE_FIND_ALL:
+        case TREE_FUNC_BS4_PE_FIND: {
+            int is_single = (kind == TREE_FUNC_BS4_PE_FIND);
+            Py_ssize_t max_pos = is_single ? 5 : 6;
+            if (nargs > max_pos) {
+                return (PyObject *)1;
+            }
+            PyObject *name = (nargs >= 2) ? args[1] : Py_None;
+            PyObject *attrs = (nargs >= 3) ? args[2] : Py_None;
+            int recursive = 1;
+            if (nargs >= 4) {
+                recursive = (args[3] == Py_True) ? 1 : (args[3] == Py_False ? 0 : PyObject_IsTrue(args[3]));
+                if (recursive < 0) return NULL;
+            }
+            PyObject *string = (nargs >= 5) ? args[4] : Py_None;
+            PyObject *limit = (!is_single && nargs >= 6) ? args[5] : Py_None;
+
+            PyObject *extra_keys[8];
+            PyObject *extra_vals[8];
+            Py_ssize_t n_extra = 0;
+
+            for (Py_ssize_t i = 0; i < nkw; i++) {
+                PyObject *k = PyTuple_GET_ITEM(kwnames, i);
+                PyObject *v = args[nargs + i];
+                if (k == C->str_name || PyUnicode_CompareWithASCIIString(k, "name") == 0) {
+                    if (nargs >= 2) return (PyObject *)1;
+                    name = v;
+                }
+                else if (k == C->str_attrs || PyUnicode_CompareWithASCIIString(k, "attrs") == 0) {
+                    if (nargs >= 3) return (PyObject *)1;
+                    attrs = v;
+                }
+                else if (k == C->str_recursive || PyUnicode_CompareWithASCIIString(k, "recursive") == 0) {
+                    if (nargs >= 4) return (PyObject *)1;
+                    recursive = (v == Py_True) ? 1 : (v == Py_False ? 0 : PyObject_IsTrue(v));
+                    if (recursive < 0) return NULL;
+                }
+                else if (k == C->str_string || PyUnicode_CompareWithASCIIString(k, "string") == 0) {
+                    if (nargs >= 5) return (PyObject *)1;
+                    string = v;
+                }
+                else if (!is_single && (k == C->str_limit || PyUnicode_CompareWithASCIIString(k, "limit") == 0)) {
+                    if (nargs >= 6) return (PyObject *)1;
+                    limit = v;
+                }
+                else if (!is_single && (k == C->str__stacklevel || PyUnicode_CompareWithASCIIString(k, "_stacklevel") == 0)) {
+                    /* ignore _stacklevel */
+                }
+                else {
+                    if (n_extra >= 8) return (PyObject *)1;
+                    extra_keys[n_extra] = k;
+                    extra_vals[n_extra] = v;
+                    n_extra++;
+                }
+            }
+            return bs4_pe_exec_find(C, args[0], name, attrs, string, limit,
+                                    recursive, NULL, n_extra, extra_keys, extra_vals, is_single);
+        }
+
+        case TREE_FUNC_BS4_PE__FIND_ALL: {
+            if (nargs < 6 || nargs > 7) return (PyObject *)1;
+            PyObject *extra_keys[8];
+            PyObject *extra_vals[8];
+            Py_ssize_t n_extra = 0;
+            for (Py_ssize_t i = 0; i < nkw; i++) {
+                PyObject *k = PyTuple_GET_ITEM(kwnames, i);
+                PyObject *v = args[nargs + i];
+                if (k == C->str__stacklevel || PyUnicode_CompareWithASCIIString(k, "_stacklevel") == 0) {
+                    if (nargs >= 7) return (PyObject *)1;
+                }
+                else {
+                    if (n_extra >= 8) return (PyObject *)1;
+                    extra_keys[n_extra] = k;
+                    extra_vals[n_extra] = v;
+                    n_extra++;
+                }
+            }
+            return bs4_pe_exec_find(C, args[0], args[1], args[2], args[3], args[4],
+                                    1, args[5], n_extra, extra_keys, extra_vals, 0);
+        }
+
+        case TREE_FUNC_BS4_STRAINER_MATCH: {
+            if (nargs != 2 || nkw != 1) return (PyObject *)1;
+            PyObject *k = PyTuple_GET_ITEM(kwnames, 0);
+            if (k != C->str__known_rules && PyUnicode_CompareWithASCIIString(k, "_known_rules") != 0) {
+                return (PyObject *)1;
+            }
+            PyObject *v = args[2];
+            int known = (v == Py_True) ? 1 : (v == Py_False ? 0 : PyObject_IsTrue(v));
+            if (known < 0) return NULL;
+            int m = bs4_strainer_match_int(C, args[0], args[1], known);
+            if (m == -2) return (PyObject *)1;
+            if (m < 0) return NULL;
+            return Py_NewRef(m ? Py_True : Py_False);
+        }
+
+        default:
+            return (PyObject *)1;
+    }
+}
+
+PyObject *
+_PyEval_TryFastTreeCall(PyObject *callable, PyObject *const *args,
+                        Py_ssize_t total_args, int *handled)
+{
+    if (!PyFunction_Check(callable)) {
+        *handled = 0;
+        return NULL;
+    }
+    PyObject *res = tree_try_fast_call_inner((PyFunctionObject *)callable, args, total_args);
+    if (res == (PyObject *)1) {
+        *handled = 0;
+        return NULL;
+    }
+    *handled = 1;
+    return res;
+}
+
+PyObject *
+_PyEval_TryFastTreeKwCall(PyObject *callable, PyObject *const *args,
+                          Py_ssize_t total_args, PyObject *kwnames, int *handled)
+{
+    if (!PyFunction_Check(callable)) {
+        *handled = 0;
+        return NULL;
+    }
+    PyObject *res = tree_try_fast_kw_call_inner((PyFunctionObject *)callable, args, total_args, kwnames);
+    if (res == (PyObject *)1) {
+        *handled = 0;
+        return NULL;
+    }
+    *handled = 1;
+    return res;
+}
+
+
+
 
 
 

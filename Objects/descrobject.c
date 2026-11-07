@@ -1711,6 +1711,14 @@ property_descr_get(PyObject *self, PyObject *obj, PyObject *type)
         return NULL;
     }
 
+    if (_Py_tree_opt_enabled) {
+        int handled = 0;
+        PyObject *fast_res = _PyEval_TryFastTreePropertyGet(gs->prop_get, obj, &handled);
+        if (handled) {
+            return fast_res;
+        }
+    }
+
     return PyObject_CallOneArg(gs->prop_get, obj);
 }
 

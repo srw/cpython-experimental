@@ -3918,6 +3918,21 @@ sys__set_pyparsing_opt(PyObject *module, PyObject *arg)
     return PyBool_FromLong(prev);
 }
 
+static PyObject *
+sys__set_tree_opt(PyObject *module, PyObject *arg)
+{
+    int prev = _Py_tree_opt_enabled;
+    int flag = PyObject_IsTrue(arg);
+    if (flag < 0) {
+        return NULL;
+    }
+    _Py_tree_opt_enabled = flag;
+#ifdef _Py_TIER2
+    _Py_Executors_InvalidateAll(_PyInterpreterState_GET(), 0);
+#endif
+    return PyBool_FromLong(prev);
+}
+
 static PyMethodDef sys_methods[] = {
     {"_set_graph_opt", sys__set_graph_opt, METH_O, NULL},
     {"_set_sym_opt", sys__set_sym_opt, METH_O, NULL},
@@ -3925,6 +3940,7 @@ static PyMethodDef sys_methods[] = {
     {"_set_mpmath_opt", sys__set_mpmath_opt, METH_O, NULL},
     {"_set_jinja_opt", sys__set_jinja_opt, METH_O, NULL},
     {"_set_pyparsing_opt", sys__set_pyparsing_opt, METH_O, NULL},
+    {"_set_tree_opt", sys__set_tree_opt, METH_O, NULL},
     /* Might as well keep this in alphabetic order */
     SYS_ADDAUDITHOOK_METHODDEF
     SYS_AUDIT_METHODDEF

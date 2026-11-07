@@ -1319,12 +1319,26 @@ _PyEval_ResolveInlineGetItemDict(PyObject *left_o, const _PyGetItemInlinePlan *p
 }
 
 static inline Py_ALWAYS_INLINE int
+_PyEval_IsGetItemPlanEnabled(const _PyGetItemInlinePlan *plan)
+{
+    if (!plan->enabled) {
+        return 0;
+    }
+    if (plan->wrap_type == NULL && plan->dict_attr_name != NULL &&
+        PyUnicode_CheckExact(plan->dict_attr_name) &&
+        PyUnicode_GET_LENGTH(plan->dict_attr_name) == 5 &&
+        PyUnicode_IS_COMPACT_ASCII(plan->dict_attr_name) &&
+        memcmp(PyUnicode_1BYTE_DATA(plan->dict_attr_name), "attrs", 5) == 0)
+    {
+        return _Py_tree_opt_enabled && _Py_graph_opt_enabled;
+    }
+    return _Py_graph_opt_enabled;
+}
+
+static inline Py_ALWAYS_INLINE int
 _PyEval_InlineGetItemGuard(PyObject *left_o, PyObject *right_o)
 {
     (void)right_o;
-    if (__builtin_expect(!_Py_graph_opt_enabled, 0)) {
-        return 0;
-    }
     PyTypeObject *tp = Py_TYPE(left_o);
     if (__builtin_expect((tp->tp_flags & Py_TPFLAGS_HEAPTYPE) == 0 ||
                          tp->tp_version_tag == 0, 0))
@@ -1333,7 +1347,7 @@ _PyEval_InlineGetItemGuard(PyObject *left_o, PyObject *right_o)
     }
     PyHeapTypeObject *ht = (PyHeapTypeObject *)tp;
     const _PyGetItemInlinePlan *plan = &ht->_spec_cache.getitem_plan;
-    if (__builtin_expect(!plan->enabled, 0)) {
+    if (__builtin_expect(!_PyEval_IsGetItemPlanEnabled(plan), 0)) {
         return 0;
     }
     PyObject *func_o = FT_ATOMIC_LOAD_PTR_ACQUIRE(ht->_spec_cache.getitem);
@@ -1358,7 +1372,12 @@ _PyEval_InlineGetItemGuard(PyObject *left_o, PyObject *right_o)
         }
     }
     PyObject *d = _PyEval_ResolveInlineGetItemDict(left_o, plan);
-    if (__builtin_expect(d == NULL || !PyDict_CheckExact(d), 0)) {
+    if (__builtin_expect(d == NULL ||
+                         (!PyDict_CheckExact(d) &&
+                          (!PyDict_Check(d) ||
+                           Py_TYPE(d)->tp_as_mapping == NULL ||
+                           Py_TYPE(d)->tp_as_mapping->mp_subscript != PyDict_Type.tp_as_mapping->mp_subscript)), 0))
+    {
         return 0;
     }
     return 1;
