@@ -2389,10 +2389,12 @@
                     !IS_PEP523_HOOKED(tstate) &&
                     ((PyFunctionObject *)callable_o)->vectorcall == _PyFunction_Vectorcall)
                 {
+                    #if TIER_ONE
                     if (_Py_lang_opt_enabled &&
                         opcode != INSTRUMENTED_CALL &&
                         !tstate->c_tracefunc && !tstate->c_profilefunc &&
-                        (total_args == 1 || total_args == 2))
+                        (total_args == 1 || total_args == 2) &&
+                        read_u32(((const _PyCallCache *)(this_instr + 1))->func_version) != 0)
                     {
                         PyObject *raw_args[2];
                         raw_args[0] = PyStackRef_AsPyObjectBorrow(arguments[0]);
@@ -2420,6 +2422,7 @@
                             _PyFrame_StackPointerInvalidate(frame);
                         }
                     }
+                    #endif
                     if (!lm_handled) {
                         int code_flags = ((PyCodeObject*)PyFunction_GET_CODE(callable_o))->co_flags;
                         PyObject *locals = code_flags & CO_OPTIMIZED ? NULL : Py_NewRef(PyFunction_GET_GLOBALS(callable_o));
@@ -8281,6 +8284,43 @@
                 }
                 #ifdef TIER_ONE
                 if (_Py_lang_opt_enabled && !_PyEval_IsJitTracing()) {
+                    if (oparg == 12 &&
+                        PyStackRef_IsNull(null_or_index) &&
+                        _PyOpcode_Deopt[this_instr[2].op.code] == TO_BOOL &&
+                        _PyOpcode_Deopt[this_instr[11].op.code] == POP_ITER &&
+                        _PyOpcode_Deopt[this_instr[14].op.code] == END_FOR)
+                    {
+                        int pj_op = _PyOpcode_Deopt[this_instr[6].op.code];
+                        int is_any = (pj_op == POP_JUMP_IF_TRUE) ? 1 :
+                        (pj_op == POP_JUMP_IF_FALSE ? 0 : -1);
+                        if (is_any >= 0) {
+                            PyObject *fused_res = NULL;
+                            _PyFrame_SetStackPointer(frame, stack_pointer);
+                            _PyFrame_StackPointerValidate(frame);
+                            int f_rc = _PyEval_TryFuseGenExpr(
+                                PyStackRef_AsPyObjectBorrow(iter),
+                                is_any ? 1 : 2, NULL, &fused_res);
+                            _PyFrame_StackPointerInvalidate(frame);
+                            if (f_rc != 0) {
+                                if (f_rc < 0) {
+                                    JUMP_TO_LABEL(error);
+                                }
+                                int matched = (fused_res == (is_any ? Py_True : Py_False));
+                                assert(stack_pointer == _PyFrame_GetStackPointer(frame));
+                                _PyFrame_StackPointerValidate(frame);
+                                Py_DECREF(fused_res);
+                                _PyFrame_StackPointerInvalidate(frame);
+                                if (matched) {
+                                    JUMPBY(9);
+                                    DISPATCH();
+                                }
+                                else {
+                                    JUMPBY(oparg + 1);
+                                    DISPATCH();
+                                }
+                            }
+                        }
+                    }
                     if (_PyOpcode_Deopt[this_instr[-2].op.code] == GET_ITER &&
                         this_instr[-3].op.code == SWAP &&
                         this_instr[-3].op.arg == 2)
@@ -8298,14 +8338,28 @@
                             DISPATCH();
                         }
                     }
+                    else {
+                        _PyFrame_SetStackPointer(frame, stack_pointer);
+                        _PyFrame_StackPointerValidate(frame);
+                        int bf_rc = _PyEval_TryBulkForLoop(
+                            tstate, frame, this_instr, oparg,
+                            &iter, &null_or_index);
+                        _PyFrame_StackPointerInvalidate(frame);
+                        if (bf_rc) {
+                            JUMPBY(oparg + 1);
+                            stack_pointer[-2] = iter;
+                            stack_pointer[-1] = null_or_index;
+                            DISPATCH();
+                        }
+                    }
                     if (PyStackRef_IsNull(null_or_index) &&
-                        next_instr->op.code == UNPACK_SEQUENCE_TWO_TUPLE &&
+                        _PyOpcode_Deopt[next_instr->op.code] == UNPACK_SEQUENCE &&
                         next_instr->op.arg == 2)
                     {
                         PyObject *u_val0 = NULL, *u_val1 = NULL;
                         stack_pointer[-2] = iter;
                         stack_pointer[-1] = null_or_index;
-                        _PyFrame_SetStackPointer(frame, stack_pointer);
+                        assert(stack_pointer == _PyFrame_GetStackPointer(frame));
                         _PyFrame_StackPointerValidate(frame);
                         int u_rc = _PyEval_TryForIterUnpack2(
                             PyStackRef_AsPyObjectBorrow(iter), &u_val0, &u_val1);
@@ -8406,6 +8460,15 @@
                     assert(_PyOpcode_Deopt[opcode] == (FOR_ITER));
                     JUMP_TO_PREDICTED(FOR_ITER);
                 }
+                #if TIER_ONE
+                if (_Py_lang_opt_enabled && oparg == 12 &&
+                    _PyOpcode_Deopt[this_instr[2].op.code] == TO_BOOL &&
+                    _PyOpcode_Deopt[this_instr[11].op.code] == POP_ITER) {
+                    UPDATE_MISS_STATS(FOR_ITER);
+                    assert(_PyOpcode_Deopt[opcode] == (FOR_ITER));
+                    JUMP_TO_PREDICTED(FOR_ITER);
+                }
+                #endif
                 if (!gen_try_set_executing((PyGenObject *)gen)) {
                     UPDATE_MISS_STATS(FOR_ITER);
                     assert(_PyOpcode_Deopt[opcode] == (FOR_ITER));
@@ -8498,23 +8561,40 @@
                 assert(Py_TYPE(list_o) == &PyList_Type);
                 STAT_INC(FOR_ITER, hit);
                 if (_Py_lang_opt_enabled &&
-                    PyStackRef_UntagInt(null_or_index) == 0 &&
                     !_PyEval_IsJitTracing() &&
-                    _PyOpcode_Deopt[this_instr[-2].op.code] == GET_ITER &&
-                    this_instr[-3].op.code == SWAP &&
-                    this_instr[-3].op.arg == 2)
+                    (size_t)PyStackRef_UntagInt(null_or_index) < (size_t)PyList_GET_SIZE(list_o))
                 {
-                    _PyFrame_SetStackPointer(frame, stack_pointer);
-                    _PyFrame_StackPointerValidate(frame);
-                    int bc_rc = _PyEval_TryBulkComprehension(
-                        tstate, frame, this_instr, oparg,
-                        &iter, &null_or_index);
-                    _PyFrame_StackPointerInvalidate(frame);
-                    if (bc_rc) {
-                        JUMPBY(oparg + 1);
-                        stack_pointer[-2] = iter;
-                        stack_pointer[-1] = null_or_index;
-                        DISPATCH();
+                    if (PyStackRef_UntagInt(null_or_index) == 0 &&
+                        _PyOpcode_Deopt[this_instr[-2].op.code] == GET_ITER &&
+                        this_instr[-3].op.code == SWAP &&
+                        this_instr[-3].op.arg == 2)
+                    {
+                        _PyFrame_SetStackPointer(frame, stack_pointer);
+                        _PyFrame_StackPointerValidate(frame);
+                        int bc_rc = _PyEval_TryBulkComprehension(
+                            tstate, frame, this_instr, oparg,
+                            &iter, &null_or_index);
+                        _PyFrame_StackPointerInvalidate(frame);
+                        if (bc_rc) {
+                            JUMPBY(oparg + 1);
+                            stack_pointer[-2] = iter;
+                            stack_pointer[-1] = null_or_index;
+                            DISPATCH();
+                        }
+                    }
+                    else {
+                        _PyFrame_SetStackPointer(frame, stack_pointer);
+                        _PyFrame_StackPointerValidate(frame);
+                        int bf_rc = _PyEval_TryBulkForLoop(
+                            tstate, frame, this_instr, oparg,
+                            &iter, &null_or_index);
+                        _PyFrame_StackPointerInvalidate(frame);
+                        if (bf_rc) {
+                            JUMPBY(oparg + 1);
+                            stack_pointer[-2] = iter;
+                            stack_pointer[-1] = null_or_index;
+                            DISPATCH();
+                        }
                     }
                 }
                 if ((size_t)PyStackRef_UntagInt(null_or_index) >= (size_t)PyList_GET_SIZE(list_o)) {
@@ -8628,22 +8708,38 @@
                 STAT_INC(FOR_ITER, hit);
                 if (_Py_lang_opt_enabled &&
                     r->len > 0 &&
-                    !_PyEval_IsJitTracing() &&
-                    _PyOpcode_Deopt[this_instr[-2].op.code] == GET_ITER &&
-                    this_instr[-3].op.code == SWAP &&
-                    this_instr[-3].op.arg == 2)
+                    !_PyEval_IsJitTracing())
                 {
-                    _PyFrame_SetStackPointer(frame, stack_pointer);
-                    _PyFrame_StackPointerValidate(frame);
-                    int bc_rc = _PyEval_TryBulkComprehension(
-                        tstate, frame, this_instr, oparg,
-                        &iter, &null_or_index);
-                    _PyFrame_StackPointerInvalidate(frame);
-                    if (bc_rc) {
-                        JUMPBY(oparg + 1);
-                        stack_pointer[-2] = iter;
-                        stack_pointer[-1] = null_or_index;
-                        DISPATCH();
+                    if (_PyOpcode_Deopt[this_instr[-2].op.code] == GET_ITER &&
+                        this_instr[-3].op.code == SWAP &&
+                        this_instr[-3].op.arg == 2)
+                    {
+                        _PyFrame_SetStackPointer(frame, stack_pointer);
+                        _PyFrame_StackPointerValidate(frame);
+                        int bc_rc = _PyEval_TryBulkComprehension(
+                            tstate, frame, this_instr, oparg,
+                            &iter, &null_or_index);
+                        _PyFrame_StackPointerInvalidate(frame);
+                        if (bc_rc) {
+                            JUMPBY(oparg + 1);
+                            stack_pointer[-2] = iter;
+                            stack_pointer[-1] = null_or_index;
+                            DISPATCH();
+                        }
+                    }
+                    else {
+                        _PyFrame_SetStackPointer(frame, stack_pointer);
+                        _PyFrame_StackPointerValidate(frame);
+                        int bf_rc = _PyEval_TryBulkForLoop(
+                            tstate, frame, this_instr, oparg,
+                            &iter, &null_or_index);
+                        _PyFrame_StackPointerInvalidate(frame);
+                        if (bf_rc) {
+                            JUMPBY(oparg + 1);
+                            stack_pointer[-2] = iter;
+                            stack_pointer[-1] = null_or_index;
+                            DISPATCH();
+                        }
                     }
                 }
                 if (__builtin_expect(
@@ -8719,23 +8815,40 @@
                 assert(Py_TYPE(tuple_o) == &PyTuple_Type);
                 STAT_INC(FOR_ITER, hit);
                 if (_Py_lang_opt_enabled &&
-                    PyStackRef_UntagInt(null_or_index) == 0 &&
                     !_PyEval_IsJitTracing() &&
-                    _PyOpcode_Deopt[this_instr[-2].op.code] == GET_ITER &&
-                    this_instr[-3].op.code == SWAP &&
-                    this_instr[-3].op.arg == 2)
+                    (size_t)PyStackRef_UntagInt(null_or_index) < (size_t)PyTuple_GET_SIZE(tuple_o))
                 {
-                    _PyFrame_SetStackPointer(frame, stack_pointer);
-                    _PyFrame_StackPointerValidate(frame);
-                    int bc_rc = _PyEval_TryBulkComprehension(
-                        tstate, frame, this_instr, oparg,
-                        &iter, &null_or_index);
-                    _PyFrame_StackPointerInvalidate(frame);
-                    if (bc_rc) {
-                        JUMPBY(oparg + 1);
-                        stack_pointer[-2] = iter;
-                        stack_pointer[-1] = null_or_index;
-                        DISPATCH();
+                    if (PyStackRef_UntagInt(null_or_index) == 0 &&
+                        _PyOpcode_Deopt[this_instr[-2].op.code] == GET_ITER &&
+                        this_instr[-3].op.code == SWAP &&
+                        this_instr[-3].op.arg == 2)
+                    {
+                        _PyFrame_SetStackPointer(frame, stack_pointer);
+                        _PyFrame_StackPointerValidate(frame);
+                        int bc_rc = _PyEval_TryBulkComprehension(
+                            tstate, frame, this_instr, oparg,
+                            &iter, &null_or_index);
+                        _PyFrame_StackPointerInvalidate(frame);
+                        if (bc_rc) {
+                            JUMPBY(oparg + 1);
+                            stack_pointer[-2] = iter;
+                            stack_pointer[-1] = null_or_index;
+                            DISPATCH();
+                        }
+                    }
+                    else {
+                        _PyFrame_SetStackPointer(frame, stack_pointer);
+                        _PyFrame_StackPointerValidate(frame);
+                        int bf_rc = _PyEval_TryBulkForLoop(
+                            tstate, frame, this_instr, oparg,
+                            &iter, &null_or_index);
+                        _PyFrame_StackPointerInvalidate(frame);
+                        if (bf_rc) {
+                            JUMPBY(oparg + 1);
+                            stack_pointer[-2] = iter;
+                            stack_pointer[-1] = null_or_index;
+                            DISPATCH();
+                        }
                     }
                 }
                 if ((size_t)PyStackRef_UntagInt(null_or_index) >= (size_t)PyTuple_GET_SIZE(tuple_o)) {
@@ -9296,10 +9409,12 @@
                     !IS_PEP523_HOOKED(tstate) &&
                     ((PyFunctionObject *)callable_o)->vectorcall == _PyFunction_Vectorcall)
                 {
+                    #if TIER_ONE
                     if (_Py_lang_opt_enabled &&
                         opcode != INSTRUMENTED_CALL &&
                         !tstate->c_tracefunc && !tstate->c_profilefunc &&
-                        (total_args == 1 || total_args == 2))
+                        (total_args == 1 || total_args == 2) &&
+                        read_u32(((const _PyCallCache *)(this_instr + 1))->func_version) != 0)
                     {
                         PyObject *raw_args[2];
                         raw_args[0] = PyStackRef_AsPyObjectBorrow(arguments[0]);
@@ -9325,6 +9440,7 @@
                             _PyFrame_StackPointerInvalidate(frame);
                         }
                     }
+                    #endif
                     if (!lm_handled) {
                         int code_flags = ((PyCodeObject*)PyFunction_GET_CODE(callable_o))->co_flags;
                         PyObject *locals = code_flags & CO_OPTIMIZED ? NULL : Py_NewRef(PyFunction_GET_GLOBALS(callable_o));

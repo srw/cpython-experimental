@@ -3860,6 +3860,9 @@ builtin_sum_impl(PyObject *module, PyObject *iterable, PyObject *start)
                                      ? ((_PyTupleIterObject *)iter)->it_index
                                      : ((_PyListIterObject *)iter)->it_index;
                     Py_ssize_t n = is_tuple ? PyTuple_GET_SIZE(seq) : PyList_GET_SIZE(seq);
+                    if (idx < 0) {
+                        idx = n;
+                    }
                     PyObject *const *items = is_tuple
                                              ? _PyTuple_ITEMS(seq)
                                              : (PyObject *const *)((PyListObject *)seq)->ob_item;
@@ -3904,15 +3907,23 @@ builtin_sum_impl(PyObject *module, PyObject *iterable, PyObject *start)
                         }
                         break;
                     }
+                    if (idx == n) {
+                        if (is_tuple) {
+                            ((_PyTupleIterObject *)iter)->it_index = idx;
+                            Py_CLEAR(((_PyTupleIterObject *)iter)->it_seq);
+                        }
+                        else {
+                            ((_PyListIterObject *)iter)->it_index = -1;
+                            Py_CLEAR(((_PyListIterObject *)iter)->it_seq);
+                        }
+                        Py_DECREF(iter);
+                        return PyLong_FromSsize_t(i_result);
+                    }
                     if (is_tuple) {
                         ((_PyTupleIterObject *)iter)->it_index = idx;
                     }
                     else {
                         ((_PyListIterObject *)iter)->it_index = idx;
-                    }
-                    if (idx == n) {
-                        Py_DECREF(iter);
-                        return PyLong_FromSsize_t(i_result);
                     }
                 }
             }
@@ -3975,6 +3986,9 @@ builtin_sum_impl(PyObject *module, PyObject *iterable, PyObject *start)
                                  ? ((_PyTupleIterObject *)iter)->it_index
                                  : ((_PyListIterObject *)iter)->it_index;
                 Py_ssize_t n = is_tuple ? PyTuple_GET_SIZE(seq) : PyList_GET_SIZE(seq);
+                if (idx < 0) {
+                    idx = n;
+                }
                 PyObject *const *items = is_tuple
                                          ? _PyTuple_ITEMS(seq)
                                          : (PyObject *const *)((PyListObject *)seq)->ob_item;
@@ -4006,15 +4020,23 @@ builtin_sum_impl(PyObject *module, PyObject *iterable, PyObject *start)
                     }
                     break;
                 }
+                if (idx == n) {
+                    if (is_tuple) {
+                        ((_PyTupleIterObject *)iter)->it_index = idx;
+                        Py_CLEAR(((_PyTupleIterObject *)iter)->it_seq);
+                    }
+                    else {
+                        ((_PyListIterObject *)iter)->it_index = -1;
+                        Py_CLEAR(((_PyListIterObject *)iter)->it_seq);
+                    }
+                    Py_DECREF(iter);
+                    return PyFloat_FromDouble(cs_to_double(re_sum));
+                }
                 if (is_tuple) {
                     ((_PyTupleIterObject *)iter)->it_index = idx;
                 }
                 else {
                     ((_PyListIterObject *)iter)->it_index = idx;
-                }
-                if (idx == n) {
-                    Py_DECREF(iter);
-                    return PyFloat_FromDouble(cs_to_double(re_sum));
                 }
             }
         }

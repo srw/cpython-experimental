@@ -3208,6 +3208,42 @@ unsafe_tuple_compare(PyObject *v, PyObject *w, MergeState *ms)
     vlen = Py_SIZE(vt);
     wlen = Py_SIZE(wt);
 
+    if (_Py_lang_opt_enabled &&
+        ms->tuple_elem_compare == unsafe_long_compare &&
+        vlen >= 1 && wlen >= 1)
+    {
+        PyObject *v0 = vt->ob_item[0];
+        PyObject *w0 = wt->ob_item[0];
+        if (PyLong_CheckExact(v0) && _PyLong_IsCompact((PyLongObject *)v0) &&
+            PyLong_CheckExact(w0) && _PyLong_IsCompact((PyLongObject *)w0))
+        {
+            Py_ssize_t sv0 = _PyLong_CompactValue((PyLongObject *)v0);
+            Py_ssize_t sw0 = _PyLong_CompactValue((PyLongObject *)w0);
+            if (sv0 != sw0) {
+                return sv0 < sw0;
+            }
+            if (vlen >= 2 && wlen >= 2) {
+                PyObject *v1 = vt->ob_item[1];
+                PyObject *w1 = wt->ob_item[1];
+                if (PyLong_CheckExact(v1) && _PyLong_IsCompact((PyLongObject *)v1) &&
+                    PyLong_CheckExact(w1) && _PyLong_IsCompact((PyLongObject *)w1))
+                {
+                    Py_ssize_t sv1 = _PyLong_CompactValue((PyLongObject *)v1);
+                    Py_ssize_t sw1 = _PyLong_CompactValue((PyLongObject *)w1);
+                    if (sv1 != sw1) {
+                        return sv1 < sw1;
+                    }
+                    if (vlen == 2 && wlen == 2) {
+                        return 0;
+                    }
+                }
+            }
+            else {
+                return vlen < wlen;
+            }
+        }
+    }
+
     for (i = 0; i < vlen && i < wlen; i++) {
         k = PyObject_RichCompareBool(vt->ob_item[i], wt->ob_item[i], Py_EQ);
         if (k < 0)

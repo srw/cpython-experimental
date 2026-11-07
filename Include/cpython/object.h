@@ -458,6 +458,8 @@ PyAPI_FUNC(int) _PyEval_TryFuseGenExpr(PyObject *gen_obj, int consumer_kind, PyO
 PyAPI_FUNC(int) _PyEval_TryFuseMapSum(PyObject *map_obj, PyObject *start_val, PyObject **out_res);
 struct _PyInterpreterFrame;
 PyAPI_FUNC(int) _PyEval_TryBulkComprehension(PyThreadState *tstate, struct _PyInterpreterFrame *frame, const void *this_instr, int oparg, void *iter_p, void *null_or_index_p);
+PyAPI_FUNC(int) _PyEval_TryBulkForLoop(PyThreadState *tstate, struct _PyInterpreterFrame *frame, const void *this_instr, int oparg, void *iter_p, void *null_or_index_p);
+PyAPI_FUNC(int) _PyEval_CanBulkForIter(PyCodeObject *code, Py_ssize_t for_iter_bc, int oparg);
 PyAPI_FUNC(int) _PyEval_TryForIterUnpack2(PyObject *iter_o, PyObject **out_v0, PyObject **out_v1);
 PyAPI_FUNC(PyObject *) _PyEval_TryPolymorphicLoadAttr(PyObject *owner, PyObject *name, PyCodeObject *code, int instr_offset, int oparg, PyObject **out_self_or_null, int *handled);
 

@@ -285,7 +285,6 @@ const uint32_t _PyUop_Flags[MAX_UOP_ID+1] = {
     [_ITER_CHECK_RANGE] = HAS_ARG_FLAG | HAS_EXIT_FLAG,
     [_GUARD_NOT_EXHAUSTED_RANGE] = HAS_ARG_FLAG | HAS_EXIT_FLAG,
     [_ITER_NEXT_RANGE] = HAS_ERROR_FLAG,
-    [_FOR_ITER_GEN_FRAME] = HAS_ARG_FLAG | HAS_EXIT_FLAG,
     [_INSERT_NULL] = 0,
     [_LOAD_SPECIAL] = HAS_ARG_FLAG | HAS_ERROR_FLAG | HAS_ERROR_NO_POP_FLAG | HAS_ESCAPES_FLAG,
     [_WITH_EXCEPT_START] = HAS_ERROR_FLAG | HAS_ESCAPES_FLAG,
@@ -2701,15 +2700,6 @@ const _PyUopCachingInfo _PyUop_Caching[MAX_UOP_ID+1] = {
             { -1, -1, -1 },
         },
     },
-    [_FOR_ITER_GEN_FRAME] = {
-        .best = { 0, 1, 2, 2 },
-        .entries = {
-            { 3, 0, _FOR_ITER_GEN_FRAME_r03 },
-            { 3, 1, _FOR_ITER_GEN_FRAME_r13 },
-            { 3, 2, _FOR_ITER_GEN_FRAME_r23 },
-            { -1, -1, -1 },
-        },
-    },
     [_INSERT_NULL] = {
         .best = { 1, 1, 1, 1 },
         .entries = {
@@ -4558,9 +4548,6 @@ const uint16_t _PyUop_Uncached[MAX_UOP_REGS_ID+1] = {
     [_ITER_NEXT_RANGE_r03] = _ITER_NEXT_RANGE,
     [_ITER_NEXT_RANGE_r13] = _ITER_NEXT_RANGE,
     [_ITER_NEXT_RANGE_r23] = _ITER_NEXT_RANGE,
-    [_FOR_ITER_GEN_FRAME_r03] = _FOR_ITER_GEN_FRAME,
-    [_FOR_ITER_GEN_FRAME_r13] = _FOR_ITER_GEN_FRAME,
-    [_FOR_ITER_GEN_FRAME_r23] = _FOR_ITER_GEN_FRAME,
     [_INSERT_NULL_r10] = _INSERT_NULL,
     [_LOAD_SPECIAL_r00] = _LOAD_SPECIAL,
     [_WITH_EXCEPT_START_r33] = _WITH_EXCEPT_START,
@@ -5259,10 +5246,6 @@ const char *const _PyOpcode_uop_name[MAX_UOP_REGS_ID+1] = {
     [_FORMAT_SIMPLE_r11] = "_FORMAT_SIMPLE_r11",
     [_FORMAT_WITH_SPEC] = "_FORMAT_WITH_SPEC",
     [_FORMAT_WITH_SPEC_r21] = "_FORMAT_WITH_SPEC_r21",
-    [_FOR_ITER_GEN_FRAME] = "_FOR_ITER_GEN_FRAME",
-    [_FOR_ITER_GEN_FRAME_r03] = "_FOR_ITER_GEN_FRAME_r03",
-    [_FOR_ITER_GEN_FRAME_r13] = "_FOR_ITER_GEN_FRAME_r13",
-    [_FOR_ITER_GEN_FRAME_r23] = "_FOR_ITER_GEN_FRAME_r23",
     [_FOR_ITER_TIER_TWO] = "_FOR_ITER_TIER_TWO",
     [_FOR_ITER_TIER_TWO_r23] = "_FOR_ITER_TIER_TWO_r23",
     [_FOR_ITER_VIRTUAL_TIER_TWO] = "_FOR_ITER_VIRTUAL_TIER_TWO",
@@ -6739,8 +6722,6 @@ int _PyUop_num_popped(int opcode, int oparg)
         case _GUARD_NOT_EXHAUSTED_RANGE:
             return 0;
         case _ITER_NEXT_RANGE:
-            return 0;
-        case _FOR_ITER_GEN_FRAME:
             return 0;
         case _INSERT_NULL:
             return 1;

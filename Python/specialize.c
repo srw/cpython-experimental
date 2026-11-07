@@ -1851,7 +1851,6 @@ specialize_py_call(PyFunctionObject *func, _Py_CODEUNIT *instr, int nargs,
     if (_Py_lang_opt_enabled &&
         !bound_method &&
         prev_version != 0 &&
-        prev_version != (uint32_t)version &&
         lang_call_check_polymorphic(func, nargs))
     {
         write_u32(cache->func_version, 0xFFFFFFFFU);
@@ -5413,7 +5412,10 @@ _Py_Specialize_ForIter(_PyStackRef iter, _PyStackRef null_or_index, _Py_CODEUNIT
             specialize(instr, FOR_ITER_RANGE);
             return;
         }
-        else if (tp == &PyGen_Type && oparg <= SHRT_MAX) {
+        else if (tp == &PyGen_Type && oparg <= SHRT_MAX &&
+                 !(_Py_lang_opt_enabled && oparg == 12 &&
+                   _PyOpcode_Deopt[instr[2].op.code] == TO_BOOL &&
+                   _PyOpcode_Deopt[instr[11].op.code] == POP_ITER)) {
             assert(instr[oparg + INLINE_CACHE_ENTRIES_FOR_ITER + 1].op.code == END_FOR  ||
                 instr[oparg + INLINE_CACHE_ENTRIES_FOR_ITER + 1].op.code == INSTRUMENTED_END_FOR
             );
@@ -19594,6 +19596,10 @@ typedef enum {
     LANG_PIC_NON_DESCRIPTOR = 5,
 } _LangPICSlotKind;
 
+typedef struct _LangLambdaPlan _LangLambdaPlan;
+static _LangLambdaPlan *lang_get_lambda_plan(PyFunctionObject *func, int nargs);
+static PyObject *lang_eval_lambda_1_plan(_LangLambdaPlan *lplan, PyFunctionObject *func, PyObject *arg0);
+
 typedef struct {
     uintptr_t tp_ptr;
     uint32_t tp_version;
@@ -19601,6 +19607,7 @@ typedef struct {
     int8_t guard_split_ix; /* -2: tp_dictoffset==0, -1: not in ht_cached_keys, 1: check offset */
     Py_ssize_t offset_or_index;
     PyObject *descr; /* borrowed ref valid while tp->tp_version_tag == tp_version */
+    void *plan;      /* cached _LangLambdaPlan* for LANG_PIC_PROPERTY / LANG_PIC_METHOD */
 } _LangPICSlot;
 
 typedef struct {
@@ -19617,6 +19624,7 @@ static _LangPICEntry _lang_pic_table[LANG_PIC_TABLE_SIZE];
 static int
 lang_pic_populate_slot(_LangPICSlot *slot, PyObject *owner, PyTypeObject *tp, PyObject *name)
 {
+    slot->plan = NULL;
     if (!PyUnicode_CheckExact(name)) {
         return 0;
     }
@@ -19654,6 +19662,10 @@ lang_pic_populate_slot(_LangPICSlot *slot, PyObject *owner, PyTypeObject *tp, Py
         case OBJECT_SLOT:
         case OTHER_SLOT:
         {
+            PyTypeObject *descr_type = PyDescr_TYPE(descr);
+            if (!PyType_IsSubtype(tp, descr_type)) {
+                break;
+            }
             PyMemberDescrObject *member = (PyMemberDescrObject *)descr;
             slot->tp_ptr = (uintptr_t)tp;
             slot->tp_version = tp_version;
@@ -19674,6 +19686,7 @@ lang_pic_populate_slot(_LangPICSlot *slot, PyObject *owner, PyTypeObject *tp, Py
                 slot->guard_split_ix = 0;
                 slot->offset_or_index = 0;
                 slot->descr = fget;
+                slot->plan = lang_get_lambda_plan((PyFunctionObject *)fget, 1);
                 Py_XDECREF(descr);
                 return 1;
             }
@@ -19684,6 +19697,13 @@ lang_pic_populate_slot(_LangPICSlot *slot, PyObject *owner, PyTypeObject *tp, Py
             if (descr == NULL) {
                 break;
             }
+            void *mplan = NULL;
+            if (PyFunction_Check(descr)) {
+                PyCodeObject *mcode = (PyCodeObject *)PyFunction_GET_CODE(descr);
+                if (mcode->co_argcount == 1 || mcode->co_argcount == 2) {
+                    mplan = lang_get_lambda_plan((PyFunctionObject *)descr, mcode->co_argcount);
+                }
+            }
             if (tp->tp_dictoffset == 0) {
                 slot->tp_ptr = (uintptr_t)tp;
                 slot->tp_version = tp_version;
@@ -19691,6 +19711,7 @@ lang_pic_populate_slot(_LangPICSlot *slot, PyObject *owner, PyTypeObject *tp, Py
                 slot->guard_split_ix = -2;
                 slot->offset_or_index = 0;
                 slot->descr = descr;
+                slot->plan = mplan;
                 Py_XDECREF(descr);
                 return 1;
             }
@@ -19707,6 +19728,7 @@ lang_pic_populate_slot(_LangPICSlot *slot, PyObject *owner, PyTypeObject *tp, Py
                     slot->guard_split_ix = -1;
                     slot->offset_or_index = 0;
                     slot->descr = descr;
+                    slot->plan = mplan;
                     Py_XDECREF(descr);
                     return 1;
                 }
@@ -19719,6 +19741,7 @@ lang_pic_populate_slot(_LangPICSlot *slot, PyObject *owner, PyTypeObject *tp, Py
                         slot->guard_split_ix = 1;
                         slot->offset_or_index = value_addr - (char *)owner;
                         slot->descr = descr;
+                        slot->plan = mplan;
                         Py_XDECREF(descr);
                         return 1;
                     }
@@ -19783,17 +19806,19 @@ lang_pic_exec_slot(const _LangPICSlot *slot, PyObject *owner, int oparg,
         }
         case LANG_PIC_PROPERTY:
             if ((oparg & 1) == 0 && slot->descr != NULL && PyFunction_Check(slot->descr)) {
-                int l_handled = 0;
-                PyObject *res = _PyEval_TryCallLambda1(slot->descr, owner, &l_handled);
-                if (l_handled) {
-                    if (out_self_or_null != NULL) {
-                        *out_self_or_null = NULL;
-                    }
-                    *handled = 1;
-                    return res;
-                }
                 PyThreadState *tstate = _PyThreadState_GET();
                 if (!tstate->c_tracefunc && !tstate->c_profilefunc) {
+                    PyFunctionObject *fget = (PyFunctionObject *)slot->descr;
+                    _LangLambdaPlan *lplan = (_LangLambdaPlan *)slot->plan;
+                    PyObject *res = lang_eval_lambda_1_plan(lplan, fget, owner);
+                    if (res != NULL) {
+                        if (out_self_or_null != NULL) {
+                            *out_self_or_null = NULL;
+                        }
+                        *handled = 1;
+                        return res;
+                    }
+                    PyErr_Clear();
                     if (out_self_or_null != NULL) {
                         *out_self_or_null = NULL;
                     }
@@ -19853,14 +19878,15 @@ lang_load_attr_check_polymorphic(PyObject *owner, _Py_CODEUNIT *instr, PyObject 
         return 0;
     }
     _LangPICEntry *entry = lang_lookup_pic_by_instr(instr, name);
+    _PyAttrCache *cache = (_PyAttrCache *)(instr + 1);
+    if (read_u32(cache->version) == 0) {
+        entry->n_slots = 0;
+    }
     PyTypeObject *tp = Py_TYPE(owner);
     uint32_t cur_ver = FT_ATOMIC_LOAD_UINT_RELAXED(tp->tp_version_tag);
-    if (cur_ver == 0) {
-        return 0;
-    }
     for (int i = 0; i < entry->n_slots; i++) {
         if (entry->slots[i].tp_ptr == (uintptr_t)tp) {
-            if (entry->slots[i].tp_version != cur_ver) {
+            if (cur_ver == 0 || entry->slots[i].tp_version != cur_ver) {
                 lang_pic_populate_slot(&entry->slots[i], owner, tp, name);
             }
             return (entry->n_slots >= 2);
@@ -19886,28 +19912,29 @@ _PyEval_TryPolymorphicLoadAttr(PyObject *owner, PyObject *name,
         return NULL;
     }
     const _Py_CODEUNIT *instr = &_PyCode_CODE(code)[instr_offset];
+    if (read_u32(((const _PyAttrCache *)(instr + 1))->version) == 0) {
+        return NULL;
+    }
     PyTypeObject *tp = Py_TYPE(owner);
     uint32_t cur_ver = FT_ATOMIC_LOAD_UINT_RELAXED(tp->tp_version_tag);
     _LangPICEntry *entry = lang_lookup_pic_by_instr(instr, name);
 
-    if (cur_ver != 0) {
-        for (int i = 0; i < entry->n_slots; i++) {
-            _LangPICSlot *s = &entry->slots[i];
-            if (s->tp_ptr == (uintptr_t)tp) {
-                if (s->tp_version == cur_ver) {
-                    PyObject *res = lang_pic_exec_slot(s, owner, oparg, out_self_or_null, handled);
-                    if (*handled) {
-                        return res;
-                    }
+    for (int i = 0; i < entry->n_slots; i++) {
+        _LangPICSlot *s = &entry->slots[i];
+        if (s->tp_ptr == (uintptr_t)tp) {
+            if (cur_ver != 0 && s->tp_version == cur_ver) {
+                PyObject *res = lang_pic_exec_slot(s, owner, oparg, out_self_or_null, handled);
+                if (*handled) {
+                    return res;
                 }
-                if (lang_pic_populate_slot(s, owner, tp, name)) {
-                    PyObject *res = lang_pic_exec_slot(s, owner, oparg, out_self_or_null, handled);
-                    if (*handled) {
-                        return res;
-                    }
-                }
-                return NULL;
             }
+            if (lang_pic_populate_slot(s, owner, tp, name)) {
+                PyObject *res = lang_pic_exec_slot(s, owner, oparg, out_self_or_null, handled);
+                if (*handled) {
+                    return res;
+                }
+            }
+            return NULL;
         }
     }
 
@@ -19933,23 +19960,21 @@ lang_fast_getattr_inline(_LangPICSlot *slots, uint8_t *n_slots_p,
     uint32_t cur_ver = FT_ATOMIC_LOAD_UINT_RELAXED(tp->tp_version_tag);
     uint8_t n = *n_slots_p;
     int handled = 0;
-    if (cur_ver != 0) {
-        for (uint8_t i = 0; i < n; i++) {
-            if (slots[i].tp_ptr == (uintptr_t)tp) {
-                if (slots[i].tp_version == cur_ver) {
-                    PyObject *res = lang_pic_exec_slot(&slots[i], owner, oparg, out_self_or_null, &handled);
-                    if (handled) {
-                        return res;
-                    }
+    for (uint8_t i = 0; i < n; i++) {
+        if (slots[i].tp_ptr == (uintptr_t)tp) {
+            if (cur_ver != 0 && slots[i].tp_version == cur_ver) {
+                PyObject *res = lang_pic_exec_slot(&slots[i], owner, oparg, out_self_or_null, &handled);
+                if (handled) {
+                    return res;
                 }
-                if (lang_pic_populate_slot(&slots[i], owner, tp, name)) {
-                    PyObject *res = lang_pic_exec_slot(&slots[i], owner, oparg, out_self_or_null, &handled);
-                    if (handled) {
-                        return res;
-                    }
-                }
-                break;
             }
+            if (lang_pic_populate_slot(&slots[i], owner, tp, name)) {
+                PyObject *res = lang_pic_exec_slot(&slots[i], owner, oparg, out_self_or_null, &handled);
+                if (handled) {
+                    return res;
+                }
+            }
+            goto slow_fallback;
         }
     }
     if (n < LANG_PIC_MAX_SLOTS) {
@@ -19961,6 +19986,7 @@ lang_fast_getattr_inline(_LangPICSlot *slots, uint8_t *n_slots_p,
             }
         }
     }
+slow_fallback:
     if ((oparg & 1) != 0 && out_self_or_null != NULL) {
         PyObject *descr = _PyType_Lookup(tp, name);
         if (descr != NULL && _PyType_HasFeature(Py_TYPE(descr), Py_TPFLAGS_METHOD_DESCRIPTOR)) {
@@ -20049,6 +20075,10 @@ typedef enum {
     LFAST_ATTR_OP_ATTR = 18, /* x.a <op> x.b */
     LFAST_ATTR_OP_ATTR_OP_ATTR = 19, /* (x.a <op1> x.b) <op2> x.c */
     LFAST_ATTR_LINEAR_ATTR = 20, /* x.a * c + x.b */
+    LFAST_TUPLE2_ATTR_ATTR = 21, /* (x.a, x.b) or (x.a, -x.b) */
+    LFAST_CMP_INT_AND_MASK = 22, /* x <cmp0> c0 and (x & c1) <cmp1> c2 */
+    LFAST_SCALAR_RPN = 23,       /* unboxed int/float RPN on arg0, attrs, consts */
+    LFAST_CALL_METHOD0 = 24,     /* x.method() */
 } _LangFastKind;
 
 typedef enum {
@@ -20418,6 +20448,23 @@ lang_eval_call_op(PyObject *callable, PyObject *self_or_null,
         return NULL;
     }
     else if (total_args == 2) {
+        PyInterpreterState *interp = _PyInterpreterState_GET();
+        if (callable == interp->callable_cache.isinstance) {
+            PyObject *inst = call_args[0];
+            PyObject *cls = call_args[1];
+            if (PyType_CheckExact(cls)) {
+                PyTypeObject *tp = Py_TYPE(inst);
+                int r = (tp == (PyTypeObject *)cls ||
+                         tp->tp_base == (PyTypeObject *)cls ||
+                         PyType_IsSubtype(tp, (PyTypeObject *)cls));
+                return Py_NewRef(r ? Py_True : Py_False);
+            }
+            int r = PyObject_IsInstance(inst, cls);
+            if (r < 0) {
+                return NULL;
+            }
+            return Py_NewRef(r ? Py_True : Py_False);
+        }
         if (PyFunction_Check(callable)) {
             int h = 0;
             PyObject *res = _PyEval_TryCallLambdaN(callable, call_args, 2, &h);
@@ -20611,6 +20658,34 @@ lang_detect_fast_kernel(_LangMicroProg *prog)
         return;
     }
 
+    /* Match `lambda x: x <cmp0> c0 and (x & c1) <cmp1> c2` before the no-jumps check */
+    if (!prog->has_filter && (rem == 12 || rem == 13) &&
+        body[0].op == MOP_LOAD_ARG0 &&
+        body[1].op == MOP_LOAD_CONST && _PyLong_CheckExactAndCompact(body[1].obj) &&
+        body[2].op == MOP_COMPARE_OP &&
+        body[3].op == MOP_COPY && body[3].arg == 1)
+    {
+        int jb_idx = (rem == 13 && body[4].op == MOP_TO_BOOL) ? 5 : 4;
+        if (rem == jb_idx + 8 &&
+            body[jb_idx].op == MOP_JUMP_IF_FALSE && body[jb_idx].jump_target == pc + rem - 1 &&
+            body[jb_idx + 1].op == MOP_POP_TOP &&
+            body[jb_idx + 2].op == MOP_LOAD_ARG0 &&
+            body[jb_idx + 3].op == MOP_LOAD_CONST && _PyLong_CheckExactAndCompact(body[jb_idx + 3].obj) &&
+            body[jb_idx + 4].op == MOP_BINARY_OP && body[jb_idx + 4].arg == NB_AND &&
+            body[jb_idx + 5].op == MOP_LOAD_CONST && _PyLong_CheckExactAndCompact(body[jb_idx + 5].obj) &&
+            body[jb_idx + 6].op == MOP_COMPARE_OP &&
+            body[jb_idx + 7].op == MOP_RETURN_VALUE)
+        {
+            prog->fast_kind = LFAST_CMP_INT_AND_MASK;
+            prog->c_a = _PyLong_CompactValue((PyLongObject *)body[1].obj);
+            prog->expr_cmp_op = (uint8_t)(body[2].arg >> 5);
+            prog->filt_m = _PyLong_CompactValue((PyLongObject *)body[jb_idx + 3].obj);
+            prog->filt_c = _PyLong_CompactValue((PyLongObject *)body[jb_idx + 5].obj);
+            prog->filt_cmp_op = (uint8_t)(body[jb_idx + 6].arg >> 5);
+            return;
+        }
+    }
+
     /* Check that no jumps exist in body[0..rem-2] */
     for (int i = 0; i < rem - 1; i++) {
         if (body[i].op >= MOP_JUMP_IF_FALSE && body[i].op <= MOP_SKIP_ITEM) {
@@ -20629,6 +20704,26 @@ lang_detect_fast_kernel(_LangMicroProg *prog)
     {
         prog->fast_kind = LFAST_ATTR;
         prog->const_obj = body[1].obj;
+    }
+    else if (rem == 4 && body[0].op == MOP_LOAD_ARG0 &&
+             body[1].op == MOP_LOAD_ATTR && (body[1].flags & 1) == 1 &&
+             body[2].op == MOP_CALL && body[2].arg == 0)
+    {
+        prog->fast_kind = LFAST_CALL_METHOD0;
+        prog->c_a = pc;
+    }
+    else if ((rem == 6 || rem == 7) &&
+             body[0].op == MOP_LOAD_ARG0 &&
+             body[1].op == MOP_LOAD_ATTR && (body[1].flags & 1) == 0 &&
+             body[2].op == MOP_LOAD_ARG0 &&
+             body[3].op == MOP_LOAD_ATTR && (body[3].flags & 1) == 0 &&
+             ((rem == 6 && body[4].op == MOP_BUILD_TUPLE && body[4].arg == 2) ||
+              (rem == 7 && body[4].op == MOP_UNARY_NEG &&
+               body[5].op == MOP_BUILD_TUPLE && body[5].arg == 2)))
+    {
+        prog->fast_kind = LFAST_TUPLE2_ATTR_ATTR;
+        prog->c_a = pc;
+        prog->c_b = (rem == 7) ? 1 : 0;
     }
     else if (rem == 6 &&
              body[0].op == MOP_LOAD_ARG0 &&
@@ -20779,6 +20874,66 @@ lang_detect_fast_kernel(_LangMicroProg *prog)
         prog->fast_kind = LFAST_LINEAR_INT;
         prog->c_a = a;
         prog->c_b = (body[4].arg == NB_SUBTRACT) ? -b : b;
+    }
+
+    if (prog->fast_kind == LFAST_GENERAL && !prog->has_filter && rem >= 2 && rem <= 16) {
+        int rpn_ok = 1;
+        int sp = 0;
+        for (int i = 0; i < rem - 1; i++) {
+            uint8_t op = body[i].op;
+            if (op == MOP_LOAD_ARG0 || op == MOP_LOAD_ARG1) {
+                if (i + 1 < rem - 1 && body[i + 1].op == MOP_LOAD_ATTR) {
+                    if ((body[i + 1].flags & 1) != 0) {
+                        rpn_ok = 0;
+                        break;
+                    }
+                    i++;
+                }
+                if (++sp > 8) {
+                    rpn_ok = 0;
+                    break;
+                }
+            }
+            else if (op == MOP_LOAD_CONST) {
+                if (!(_PyLong_CheckExactAndCompact(body[i].obj) || PyFloat_CheckExact(body[i].obj))) {
+                    rpn_ok = 0;
+                    break;
+                }
+                if (++sp > 8) {
+                    rpn_ok = 0;
+                    break;
+                }
+            }
+            else if (op == MOP_UNARY_NEG) {
+                if (sp < 1) {
+                    rpn_ok = 0;
+                    break;
+                }
+            }
+            else if (op == MOP_BINARY_OP) {
+                int nb = body[i].arg;
+                if (sp < 2 ||
+                    !(nb == NB_ADD || nb == NB_SUBTRACT || nb == NB_MULTIPLY ||
+                      nb == NB_TRUE_DIVIDE || nb == NB_FLOOR_DIVIDE || nb == NB_REMAINDER ||
+                      nb == NB_AND || nb == NB_OR || nb == NB_XOR ||
+                      nb == NB_INPLACE_ADD || nb == NB_INPLACE_SUBTRACT || nb == NB_INPLACE_MULTIPLY ||
+                      nb == NB_INPLACE_TRUE_DIVIDE || nb == NB_INPLACE_FLOOR_DIVIDE || nb == NB_INPLACE_REMAINDER ||
+                      nb == NB_INPLACE_AND || nb == NB_INPLACE_OR || nb == NB_INPLACE_XOR))
+                {
+                    rpn_ok = 0;
+                    break;
+                }
+                sp--;
+            }
+            else {
+                rpn_ok = 0;
+                break;
+            }
+        }
+        if (rpn_ok && sp == 1) {
+            prog->fast_kind = LFAST_SCALAR_RPN;
+            prog->c_a = pc;
+        }
     }
 }
 
@@ -21256,34 +21411,52 @@ lang_mop_getattr_borrowed(_LangMicroProg *prog, const _LangMicroOp *m, PyObject 
     uint32_t ver = tp->tp_version_tag;
     _LangPICSlot *slots = prog->pics[m->pic_idx];
     int n = prog->pic_n_slots[m->pic_idx];
-    for (int i = 0; i < n; i++) {
-        _LangPICSlot *s = &slots[i];
-        if (s->tp_ptr == tp_ptr && s->tp_version == ver) {
-            if (s->kind == LANG_PIC_MEMBER_SLOT && s->guard_split_ix == 1) {
-                PyMemberDef *dmem = (PyMemberDef *)s->offset_or_index;
-                return *(PyObject *const *)((const char *)owner + dmem->offset);
+    _LangPICSlot *same_tp = NULL;
+    if (ver != 0) {
+        for (int i = 0; i < n; i++) {
+            _LangPICSlot *s = &slots[i];
+            if (s->tp_ptr == tp_ptr) {
+                if (s->tp_version == ver) {
+                    if (s->kind == LANG_PIC_MEMBER_SLOT && s->guard_split_ix == 1) {
+                        PyMemberDef *dmem = (PyMemberDef *)s->offset_or_index;
+                        return *(PyObject *const *)((const char *)owner + dmem->offset);
+                    }
+                    if (s->kind == LANG_PIC_INLINE_VALUE &&
+                        _PyObject_InlineValues(owner)->valid)
+                    {
+                        return *(PyObject *const *)((const char *)owner + s->offset_or_index);
+                    }
+                    return NULL;
+                }
+                same_tp = s;
+                break;
             }
-            if (s->kind == LANG_PIC_INLINE_VALUE &&
-                _PyObject_InlineValues(owner)->valid)
-            {
-                return *(PyObject *const *)((const char *)owner + s->offset_or_index);
-            }
-            return NULL;
         }
     }
-    if (ver != 0 && n < LANG_PIC_MAX_SLOTS) {
-        _LangPICSlot *s = &slots[n];
-        if (lang_pic_populate_slot(s, owner, tp, m->obj)) {
+    else {
+        for (int i = 0; i < n; i++) {
+            if (slots[i].tp_ptr == tp_ptr) {
+                same_tp = &slots[i];
+                break;
+            }
+        }
+    }
+    _LangPICSlot *target = same_tp;
+    if (target == NULL && n < LANG_PIC_MAX_SLOTS) {
+        target = &slots[n];
+    }
+    if (target != NULL && lang_pic_populate_slot(target, owner, tp, m->obj)) {
+        if (same_tp == NULL) {
             prog->pic_n_slots[m->pic_idx] = (uint8_t)(n + 1);
-            if (s->kind == LANG_PIC_MEMBER_SLOT && s->guard_split_ix == 1) {
-                PyMemberDef *dmem = (PyMemberDef *)s->offset_or_index;
-                return *(PyObject *const *)((const char *)owner + dmem->offset);
-            }
-            if (s->kind == LANG_PIC_INLINE_VALUE &&
-                _PyObject_InlineValues(owner)->valid)
-            {
-                return *(PyObject *const *)((const char *)owner + s->offset_or_index);
-            }
+        }
+        if (target->kind == LANG_PIC_MEMBER_SLOT && target->guard_split_ix == 1) {
+            PyMemberDef *dmem = (PyMemberDef *)target->offset_or_index;
+            return *(PyObject *const *)((const char *)owner + dmem->offset);
+        }
+        if (target->kind == LANG_PIC_INLINE_VALUE &&
+            _PyObject_InlineValues(owner)->valid)
+        {
+            return *(PyObject *const *)((const char *)owner + target->offset_or_index);
         }
     }
     return NULL;
@@ -21295,6 +21468,420 @@ lang_apply_int128_binop(int nb_op, __int128 a, __int128 b)
     if (nb_op == NB_ADD) return a + b;
     if (nb_op == NB_SUBTRACT) return a - b;
     return a * b;
+}
+
+static inline int
+lang_check_attr_cmp_int_borrowed(_LangMicroProg *prog, PyObject *arg0)
+{
+    PyObject *fval = lang_mop_getattr_borrowed(prog, &prog->ops[1], arg0);
+    if (fval == NULL) {
+        return -1;
+    }
+    if (_PyLong_CheckExactAndCompact(fval)) {
+        Py_ssize_t fx = _PyLong_CompactValue((PyLongObject *)fval);
+        return lang_cmp_int_scalar(fx, prog->filt_c, prog->filt_cmp_op);
+    }
+    if (PyFloat_CheckExact(fval)) {
+        double fx = PyFloat_AS_DOUBLE(fval);
+        double fc = (double)prog->filt_c;
+        switch (prog->filt_cmp_op) {
+            case Py_LT: return fx < fc;
+            case Py_LE: return fx <= fc;
+            case Py_EQ: return fx == fc;
+            case Py_NE: return fx != fc;
+            case Py_GT: return fx > fc;
+            case Py_GE: return fx >= fc;
+            default: return 0;
+        }
+    }
+    return -1;
+}
+
+/* Evaluates an unboxed RPN scalar micro-program on {int64_t / double}.
+ * Returns 1 on success, 0 if fallback is required. */
+static inline int
+lang_try_eval_scalar_rpn(_LangMicroProg *prog, PyObject *arg0, PyObject *arg1,
+                         int *out_is_float, int64_t *out_i, double *out_f)
+{
+    uint8_t fk = prog->fast_kind;
+    if (prog->has_filter) {
+        return 0;
+    }
+    if (fk == LFAST_ATTR_OP_ATTR) {
+        const _LangMicroOp *body = &prog->ops[prog->c_a];
+        PyObject *v0 = lang_mop_getattr_borrowed(prog, &body[1], arg0);
+        PyObject *v1 = lang_mop_getattr_borrowed(prog, &body[3], arg0);
+        if (v0 == NULL || v1 == NULL) {
+            return 0;
+        }
+        int f0 = PyFloat_CheckExact(v0);
+        int f1 = PyFloat_CheckExact(v1);
+        if (f0 || f1) {
+            double a = f0 ? PyFloat_AS_DOUBLE(v0)
+                          : (_PyLong_CheckExactAndCompact(v0) ? (double)_PyLong_CompactValue((PyLongObject *)v0) : 0.0);
+            if (!f0 && !_PyLong_CheckExactAndCompact(v0)) return 0;
+            double b = f1 ? PyFloat_AS_DOUBLE(v1)
+                          : (_PyLong_CheckExactAndCompact(v1) ? (double)_PyLong_CompactValue((PyLongObject *)v1) : 0.0);
+            if (!f1 && !_PyLong_CheckExactAndCompact(v1)) return 0;
+            *out_is_float = 1;
+            int nb = prog->expr_cmp_op;
+            *out_f = (nb == NB_ADD) ? (a + b) : (nb == NB_SUBTRACT) ? (a - b) : (a * b);
+            return 1;
+        }
+        if (_PyLong_CheckExactAndCompact(v0) && _PyLong_CheckExactAndCompact(v1)) {
+            __int128 r = lang_apply_int128_binop(
+                prog->expr_cmp_op,
+                _PyLong_CompactValue((PyLongObject *)v0),
+                _PyLong_CompactValue((PyLongObject *)v1));
+            if (r >= (__int128)PY_SSIZE_T_MIN && r <= (__int128)PY_SSIZE_T_MAX) {
+                *out_is_float = 0;
+                *out_i = (int64_t)r;
+                return 1;
+            }
+        }
+        return 0;
+    }
+    if (fk == LFAST_ATTR_OP_ATTR_OP_ATTR) {
+        const _LangMicroOp *body = &prog->ops[prog->c_a];
+        PyObject *v0 = lang_mop_getattr_borrowed(prog, &body[1], arg0);
+        PyObject *v1 = lang_mop_getattr_borrowed(prog, &body[3], arg0);
+        PyObject *v2 = lang_mop_getattr_borrowed(prog, &body[6], arg0);
+        if (v0 == NULL || v1 == NULL || v2 == NULL) {
+            return 0;
+        }
+        int f0 = PyFloat_CheckExact(v0);
+        int f1 = PyFloat_CheckExact(v1);
+        int f2 = PyFloat_CheckExact(v2);
+        if (f0 || f1 || f2) {
+            if (!f0 && !_PyLong_CheckExactAndCompact(v0)) return 0;
+            if (!f1 && !_PyLong_CheckExactAndCompact(v1)) return 0;
+            if (!f2 && !_PyLong_CheckExactAndCompact(v2)) return 0;
+            double a = f0 ? PyFloat_AS_DOUBLE(v0) : (double)_PyLong_CompactValue((PyLongObject *)v0);
+            double b = f1 ? PyFloat_AS_DOUBLE(v1) : (double)_PyLong_CompactValue((PyLongObject *)v1);
+            double c = f2 ? PyFloat_AS_DOUBLE(v2) : (double)_PyLong_CompactValue((PyLongObject *)v2);
+            int nb1 = prog->expr_cmp_op;
+            int nb2 = (int)prog->c_b;
+            double ab = (nb1 == NB_ADD) ? (a + b) : (nb1 == NB_SUBTRACT) ? (a - b) : (a * b);
+            *out_is_float = 1;
+            *out_f = (nb2 == NB_ADD) ? (ab + c) : (nb2 == NB_SUBTRACT) ? (ab - c) : (ab * c);
+            return 1;
+        }
+        if (_PyLong_CheckExactAndCompact(v0) &&
+            _PyLong_CheckExactAndCompact(v1) &&
+            _PyLong_CheckExactAndCompact(v2))
+        {
+            __int128 ab = lang_apply_int128_binop(
+                prog->expr_cmp_op,
+                _PyLong_CompactValue((PyLongObject *)v0),
+                _PyLong_CompactValue((PyLongObject *)v1));
+            __int128 r = lang_apply_int128_binop(
+                (int)prog->c_b, ab, _PyLong_CompactValue((PyLongObject *)v2));
+            if (r >= (__int128)PY_SSIZE_T_MIN && r <= (__int128)PY_SSIZE_T_MAX) {
+                *out_is_float = 0;
+                *out_i = (int64_t)r;
+                return 1;
+            }
+        }
+        return 0;
+    }
+    if (!(fk == LFAST_SCALAR_RPN ||
+          fk == LFAST_ATTR_LINEAR_ATTR ||
+          fk == LFAST_IDENTITY ||
+          fk == LFAST_NEG ||
+          (fk >= LFAST_ADD_INT && fk <= LFAST_QUAD_INT) ||
+          fk == LFAST_ATTR))
+    {
+        return 0;
+    }
+    if (fk == LFAST_SCALAR_RPN) {
+        const _LangMicroOp *body = &prog->ops[prog->c_a];
+        int rem = prog->n_ops - (int)prog->c_a;
+        /* Pattern 1: CONST * self.a * self.b (e.g. Circle.area, Triangle.area) */
+        if (rem == 8 &&
+            body[0].op == MOP_LOAD_CONST && PyFloat_CheckExact(body[0].obj) &&
+            body[1].op == MOP_LOAD_ARG0 && body[2].op == MOP_LOAD_ATTR &&
+            body[3].op == MOP_BINARY_OP && body[3].arg == NB_MULTIPLY &&
+            body[4].op == MOP_LOAD_ARG0 && body[5].op == MOP_LOAD_ATTR &&
+            body[6].op == MOP_BINARY_OP && body[6].arg == NB_MULTIPLY)
+        {
+            double c = PyFloat_AS_DOUBLE(body[0].obj);
+            PyObject *v0 = lang_mop_getattr_borrowed(prog, &body[2], arg0);
+            if (v0 == NULL) return 0;
+            double a = PyFloat_CheckExact(v0) ? PyFloat_AS_DOUBLE(v0)
+                     : (_PyLong_CheckExactAndCompact(v0) ? (double)_PyLong_CompactValue((PyLongObject *)v0) : 0.0);
+            if (!PyFloat_CheckExact(v0) && !_PyLong_CheckExactAndCompact(v0)) return 0;
+            double b;
+            if (body[2].obj == body[5].obj) {
+                b = a;
+            }
+            else {
+                PyObject *v1 = lang_mop_getattr_borrowed(prog, &body[5], arg0);
+                if (v1 == NULL) return 0;
+                b = PyFloat_CheckExact(v1) ? PyFloat_AS_DOUBLE(v1)
+                  : (_PyLong_CheckExactAndCompact(v1) ? (double)_PyLong_CompactValue((PyLongObject *)v1) : 0.0);
+                if (!PyFloat_CheckExact(v1) && !_PyLong_CheckExactAndCompact(v1)) return 0;
+            }
+            *out_is_float = 1;
+            *out_f = (c * a) * b;
+            return 1;
+        }
+        /* Pattern 2: self.a * CONST + self.b (e.g. Circle.scale) */
+        if (rem == 8 &&
+            body[0].op == MOP_LOAD_ARG0 && body[1].op == MOP_LOAD_ATTR &&
+            body[2].op == MOP_LOAD_CONST && PyFloat_CheckExact(body[2].obj) &&
+            body[3].op == MOP_BINARY_OP && body[3].arg == NB_MULTIPLY &&
+            body[4].op == MOP_LOAD_ARG0 && body[5].op == MOP_LOAD_ATTR &&
+            body[6].op == MOP_BINARY_OP && (body[6].arg == NB_ADD || body[6].arg == NB_SUBTRACT))
+        {
+            PyObject *v0 = lang_mop_getattr_borrowed(prog, &body[1], arg0);
+            PyObject *v1 = lang_mop_getattr_borrowed(prog, &body[5], arg0);
+            if (v0 == NULL || v1 == NULL) return 0;
+            double a = PyFloat_CheckExact(v0) ? PyFloat_AS_DOUBLE(v0)
+                     : (_PyLong_CheckExactAndCompact(v0) ? (double)_PyLong_CompactValue((PyLongObject *)v0) : 0.0);
+            double b = PyFloat_CheckExact(v1) ? PyFloat_AS_DOUBLE(v1)
+                     : (_PyLong_CheckExactAndCompact(v1) ? (double)_PyLong_CompactValue((PyLongObject *)v1) : 0.0);
+            if ((!PyFloat_CheckExact(v0) && !_PyLong_CheckExactAndCompact(v0)) ||
+                (!PyFloat_CheckExact(v1) && !_PyLong_CheckExactAndCompact(v1)))
+            {
+                return 0;
+            }
+            double c = PyFloat_AS_DOUBLE(body[2].obj);
+            *out_is_float = 1;
+            *out_f = (body[6].arg == NB_ADD) ? (a * c + b) : (a * c - b);
+            return 1;
+        }
+        /* Pattern 3: (self.a + self.b) * CONST + self.c (e.g. Triangle.scale) */
+        if (rem == 11 &&
+            body[0].op == MOP_LOAD_ARG0 && body[1].op == MOP_LOAD_ATTR &&
+            body[2].op == MOP_LOAD_ARG0 && body[3].op == MOP_LOAD_ATTR &&
+            body[4].op == MOP_BINARY_OP && body[4].arg == NB_ADD &&
+            body[5].op == MOP_LOAD_CONST && PyFloat_CheckExact(body[5].obj) &&
+            body[6].op == MOP_BINARY_OP && body[6].arg == NB_MULTIPLY &&
+            body[7].op == MOP_LOAD_ARG0 && body[8].op == MOP_LOAD_ATTR &&
+            body[9].op == MOP_BINARY_OP && body[9].arg == NB_ADD)
+        {
+            PyObject *v0 = lang_mop_getattr_borrowed(prog, &body[1], arg0);
+            PyObject *v1 = lang_mop_getattr_borrowed(prog, &body[3], arg0);
+            PyObject *v2 = lang_mop_getattr_borrowed(prog, &body[8], arg0);
+            if (v0 == NULL || v1 == NULL || v2 == NULL) return 0;
+            double a = PyFloat_CheckExact(v0) ? PyFloat_AS_DOUBLE(v0)
+                     : (_PyLong_CheckExactAndCompact(v0) ? (double)_PyLong_CompactValue((PyLongObject *)v0) : 0.0);
+            double b = PyFloat_CheckExact(v1) ? PyFloat_AS_DOUBLE(v1)
+                     : (_PyLong_CheckExactAndCompact(v1) ? (double)_PyLong_CompactValue((PyLongObject *)v1) : 0.0);
+            double d = PyFloat_CheckExact(v2) ? PyFloat_AS_DOUBLE(v2)
+                     : (_PyLong_CheckExactAndCompact(v2) ? (double)_PyLong_CompactValue((PyLongObject *)v2) : 0.0);
+            if ((!PyFloat_CheckExact(v0) && !_PyLong_CheckExactAndCompact(v0)) ||
+                (!PyFloat_CheckExact(v1) && !_PyLong_CheckExactAndCompact(v1)) ||
+                (!PyFloat_CheckExact(v2) && !_PyLong_CheckExactAndCompact(v2)))
+            {
+                return 0;
+            }
+            double c = PyFloat_AS_DOUBLE(body[5].obj);
+            *out_is_float = 1;
+            *out_f = (a + b) * c + d;
+            return 1;
+        }
+    }
+    struct {
+        int is_float;
+        int64_t i;
+        double f;
+    } stk[8];
+    int sp = 0;
+    int n_ops = prog->n_ops;
+
+    for (int pc = 0; pc < n_ops; pc++) {
+        const _LangMicroOp *m = &prog->ops[pc];
+        switch (m->op) {
+            case MOP_LOAD_ARG0:
+            case MOP_LOAD_ARG1:
+            {
+                PyObject *src = (m->op == MOP_LOAD_ARG0) ? arg0 : arg1;
+                if (src == NULL || sp >= 8) {
+                    return 0;
+                }
+                if (pc + 1 < n_ops && prog->ops[pc + 1].op == MOP_LOAD_ATTR) {
+                    const _LangMicroOp *ma = &prog->ops[++pc];
+                    if ((ma->flags & 1) != 0) {
+                        return 0;
+                    }
+                    src = lang_mop_getattr_borrowed(prog, ma, src);
+                    if (src == NULL) {
+                        return 0;
+                    }
+                }
+                if (PyFloat_CheckExact(src)) {
+                    stk[sp].is_float = 1;
+                    stk[sp].f = PyFloat_AS_DOUBLE(src);
+                    sp++;
+                }
+                else if (_PyLong_CheckExactAndCompact(src)) {
+                    stk[sp].is_float = 0;
+                    stk[sp].i = (int64_t)_PyLong_CompactValue((PyLongObject *)src);
+                    sp++;
+                }
+                else {
+                    return 0;
+                }
+                break;
+            }
+            case MOP_LOAD_CONST:
+            {
+                if (sp >= 8) {
+                    return 0;
+                }
+                PyObject *c = m->obj;
+                if (PyFloat_CheckExact(c)) {
+                    stk[sp].is_float = 1;
+                    stk[sp].f = PyFloat_AS_DOUBLE(c);
+                    sp++;
+                }
+                else if (_PyLong_CheckExactAndCompact(c)) {
+                    stk[sp].is_float = 0;
+                    stk[sp].i = (int64_t)_PyLong_CompactValue((PyLongObject *)c);
+                    sp++;
+                }
+                else {
+                    return 0;
+                }
+                break;
+            }
+            case MOP_UNARY_NEG:
+                if (sp < 1) {
+                    return 0;
+                }
+                if (stk[sp - 1].is_float) {
+                    stk[sp - 1].f = -stk[sp - 1].f;
+                }
+                else {
+                    if (stk[sp - 1].i == INT64_MIN) {
+                        return 0;
+                    }
+                    stk[sp - 1].i = -stk[sp - 1].i;
+                }
+                break;
+            case MOP_BINARY_OP:
+            {
+                if (sp < 2) {
+                    return 0;
+                }
+                sp--;
+                int nb = m->arg;
+                if (!stk[sp - 1].is_float && !stk[sp].is_float &&
+                    nb != NB_TRUE_DIVIDE && nb != NB_INPLACE_TRUE_DIVIDE)
+                {
+                    int64_t a = stk[sp - 1].i;
+                    int64_t b = stk[sp].i;
+                    __int128 r128;
+                    switch (nb) {
+                        case NB_ADD:
+                        case NB_INPLACE_ADD:
+                            r128 = (__int128)a + (__int128)b;
+                            break;
+                        case NB_SUBTRACT:
+                        case NB_INPLACE_SUBTRACT:
+                            r128 = (__int128)a - (__int128)b;
+                            break;
+                        case NB_MULTIPLY:
+                        case NB_INPLACE_MULTIPLY:
+                            r128 = (__int128)a * (__int128)b;
+                            break;
+                        case NB_FLOOR_DIVIDE:
+                        case NB_INPLACE_FLOOR_DIVIDE:
+                            if (b == 0 || (a == INT64_MIN && b == -1)) {
+                                return 0;
+                            }
+                            {
+                                int64_t q = a / b;
+                                int64_t rem = a % b;
+                                if (rem != 0 && ((a < 0) ^ (b < 0))) {
+                                    q--;
+                                }
+                                r128 = q;
+                            }
+                            break;
+                        case NB_REMAINDER:
+                        case NB_INPLACE_REMAINDER:
+                            if (b == 0 || (a == INT64_MIN && b == -1)) {
+                                return 0;
+                            }
+                            {
+                                int64_t rem = a % b;
+                                if (rem != 0 && ((a < 0) ^ (b < 0))) {
+                                    rem += b;
+                                }
+                                r128 = rem;
+                            }
+                            break;
+                        case NB_AND:
+                        case NB_INPLACE_AND:
+                            r128 = a & b;
+                            break;
+                        case NB_OR:
+                        case NB_INPLACE_OR:
+                            r128 = a | b;
+                            break;
+                        case NB_XOR:
+                        case NB_INPLACE_XOR:
+                            r128 = a ^ b;
+                            break;
+                        default:
+                            return 0;
+                    }
+                    if (r128 < (__int128)PY_SSIZE_T_MIN || r128 > (__int128)PY_SSIZE_T_MAX) {
+                        return 0;
+                    }
+                    stk[sp - 1].i = (int64_t)r128;
+                }
+                else {
+                    double da = stk[sp - 1].is_float ? stk[sp - 1].f : (double)stk[sp - 1].i;
+                    double db = stk[sp].is_float ? stk[sp].f : (double)stk[sp].i;
+                    double dr;
+                    switch (nb) {
+                        case NB_ADD:
+                        case NB_INPLACE_ADD:
+                            dr = da + db;
+                            break;
+                        case NB_SUBTRACT:
+                        case NB_INPLACE_SUBTRACT:
+                            dr = da - db;
+                            break;
+                        case NB_MULTIPLY:
+                        case NB_INPLACE_MULTIPLY:
+                            dr = da * db;
+                            break;
+                        case NB_TRUE_DIVIDE:
+                        case NB_INPLACE_TRUE_DIVIDE:
+                            if (db == 0.0) {
+                                return 0;
+                            }
+                            dr = da / db;
+                            break;
+                        default:
+                            return 0;
+                    }
+                    stk[sp - 1].is_float = 1;
+                    stk[sp - 1].f = dr;
+                }
+                break;
+            }
+            case MOP_RETURN_VALUE:
+                if (sp != 1) {
+                    return 0;
+                }
+                *out_is_float = stk[0].is_float;
+                if (stk[0].is_float) {
+                    *out_f = stk[0].f;
+                }
+                else {
+                    *out_i = stk[0].i;
+                }
+                return 1;
+            default:
+                return 0;
+        }
+    }
+    return 0;
 }
 
 /* Returns 1 if evaluated into *out_val, 0 if filtered out (skip), -1 if fallback needed */
@@ -21309,13 +21896,9 @@ lang_try_eval_obj_int_scalar(_LangMicroProg *prog, PyObject *arg0, __int128 *out
         if (prog->filt_kind != LFILT_ATTR_CMP_INT) {
             return -1;
         }
-        PyObject *fval = lang_mop_getattr_borrowed(prog, &prog->ops[1], arg0);
-        if (fval == NULL || !_PyLong_CheckExactAndCompact(fval)) {
-            return -1;
-        }
-        Py_ssize_t fx = _PyLong_CompactValue((PyLongObject *)fval);
-        if (!lang_cmp_int_scalar(fx, prog->filt_c, prog->filt_cmp_op)) {
-            return 0;
+        int f_ok = lang_check_attr_cmp_int_borrowed(prog, arg0);
+        if (f_ok <= 0) {
+            return f_ok;
         }
     }
     const _LangMicroOp *body = &prog->ops[prog->c_a];
@@ -21366,10 +21949,102 @@ lang_try_eval_obj_int_scalar(_LangMicroProg *prog, PyObject *arg0, __int128 *out
     return -1;
 }
 
+#define LANG_LAMBDA_CACHE_SIZE 512
+
+struct _LangLambdaPlan {
+    uintptr_t code_ptr;
+    uint32_t func_version;
+    int8_t status; /* 0: empty, 1: compiled, -1: unsupported */
+    uint8_t argcount;
+    _LangMicroProg prog;
+};
+
+static _LangLambdaPlan _lang_lambda_cache[LANG_LAMBDA_CACHE_SIZE];
+
+static inline int
+lang_mop_call_method0_scalar(_LangMicroProg *prog, const _LangMicroOp *m,
+                             PyObject *owner, int *out_is_float,
+                             int64_t *out_i, double *out_f)
+{
+    PyTypeObject *tp = Py_TYPE(owner);
+    uintptr_t tp_ptr = (uintptr_t)tp;
+    uint32_t ver = tp->tp_version_tag;
+    _LangPICSlot *slots = prog->pics[m->pic_idx];
+    int n = prog->pic_n_slots[m->pic_idx];
+    _LangPICSlot *hit = NULL;
+    _LangPICSlot *same_tp = NULL;
+    for (int i = 0; i < n; i++) {
+        if (slots[i].tp_ptr == tp_ptr) {
+            if (ver != 0 && slots[i].tp_version == ver) {
+                hit = &slots[i];
+            }
+            else {
+                same_tp = &slots[i];
+            }
+            break;
+        }
+    }
+    if (hit == NULL) {
+        _LangPICSlot *target = same_tp;
+        if (target == NULL && n < LANG_PIC_MAX_SLOTS) {
+            target = &slots[n];
+        }
+        if (target != NULL && lang_pic_populate_slot(target, owner, tp, m->obj)) {
+            hit = target;
+            if (same_tp == NULL) {
+                prog->pic_n_slots[m->pic_idx] = (uint8_t)(n + 1);
+            }
+        }
+    }
+    if (hit != NULL && hit->kind == LANG_PIC_METHOD && hit->descr != NULL) {
+        if (hit->guard_split_ix == -2 ||
+            (_PyObject_GetManagedDict(owner) == NULL &&
+             _PyObject_InlineValues(owner)->valid &&
+             (hit->guard_split_ix == -1 ||
+              *(PyObject **)(((char *)owner) + hit->offset_or_index) == NULL)))
+        {
+            _LangLambdaPlan *mplan = (_LangLambdaPlan *)hit->plan;
+            if (mplan == NULL || mplan->status != 1 ||
+                mplan->code_ptr != (uintptr_t)PyFunction_GET_CODE(hit->descr))
+            {
+                mplan = lang_get_lambda_plan((PyFunctionObject *)hit->descr, 1);
+                hit->plan = mplan;
+            }
+            if (mplan != NULL) {
+                return lang_try_eval_scalar_rpn(&mplan->prog, owner, NULL,
+                                                out_is_float, out_i, out_f);
+            }
+        }
+    }
+    return 0;
+}
+
+static int _lang_micro_depth = 0;
+
+static PyObject *
+lang_eval_micro_prog_inner(_LangMicroProg *prog, PyObject *arg0, PyObject *arg1,
+                           PyObject *globals, PyObject *builtins,
+                           PyObject *closure_tuple, _PyStackRef *frame_localsplus);
+
 static PyObject *
 lang_eval_micro_prog(_LangMicroProg *prog, PyObject *arg0, PyObject *arg1,
                      PyObject *globals, PyObject *builtins,
                      PyObject *closure_tuple, _PyStackRef *frame_localsplus)
+{
+    if (_lang_micro_depth >= 2) {
+        return NULL;
+    }
+    _lang_micro_depth++;
+    PyObject *res = lang_eval_micro_prog_inner(
+        prog, arg0, arg1, globals, builtins, closure_tuple, frame_localsplus);
+    _lang_micro_depth--;
+    return res;
+}
+
+static PyObject *
+lang_eval_micro_prog_inner(_LangMicroProg *prog, PyObject *arg0, PyObject *arg1,
+                           PyObject *globals, PyObject *builtins,
+                           PyObject *closure_tuple, _PyStackRef *frame_localsplus)
 {
     /* Ultra-fast scalar path when no filter or simple integer/attribute filter */
     if (prog->fast_kind != LFAST_GENERAL) {
@@ -21386,35 +22061,55 @@ lang_eval_micro_prog(_LangMicroProg *prog, PyObject *arg0, PyObject *arg1,
                     return long_from_stwodigits_fast((stwodigits)oval);
                 }
             }
+            if (!prog->has_filter) {
+                int is_f = 0;
+                int64_t ival = 0;
+                double fval = 0.0;
+                if (lang_try_eval_scalar_rpn(prog, arg0, arg1, &is_f, &ival, &fval)) {
+                    return is_f ? float_from_double_fast(fval)
+                                : long_from_stwodigits_fast((stwodigits)ival);
+                }
+            }
             goto general_eval;
         }
         if (prog->filt_kind != LFILT_NONE) {
-            if (!_PyLong_CheckExactAndCompact(arg0)) {
-                goto general_eval;
-            }
-            Py_ssize_t x = _PyLong_CompactValue((PyLongObject *)arg0);
-            if (prog->filt_kind == LFILT_CMP_INT) {
-                if (!lang_cmp_int_scalar(x, prog->filt_c, prog->filt_cmp_op)) {
-                    return LANG_MICRO_SKIP;
+            if (prog->filt_kind == LFILT_ATTR_CMP_INT) {
+                int f_ok = lang_check_attr_cmp_int_borrowed(prog, arg0);
+                if (f_ok < 0) {
+                    goto general_eval;
                 }
-            }
-            else if (prog->filt_kind == LFILT_MOD_CMP_INT) {
-                Py_ssize_t m = prog->filt_m;
-                Py_ssize_t r = x % m;
-                if (r != 0 && ((x < 0) ^ (m < 0))) {
-                    r += m;
-                }
-                if (!lang_cmp_int_scalar(r, prog->filt_c, prog->filt_cmp_op)) {
-                    return LANG_MICRO_SKIP;
-                }
-            }
-            else if (prog->filt_kind == LFILT_AND_CMP_INT) {
-                if (!lang_cmp_int_scalar(x & prog->filt_m, prog->filt_c, prog->filt_cmp_op)) {
+                if (f_ok == 0) {
                     return LANG_MICRO_SKIP;
                 }
             }
             else {
-                goto general_eval;
+                if (!_PyLong_CheckExactAndCompact(arg0)) {
+                    goto general_eval;
+                }
+                Py_ssize_t x = _PyLong_CompactValue((PyLongObject *)arg0);
+                if (prog->filt_kind == LFILT_CMP_INT) {
+                    if (!lang_cmp_int_scalar(x, prog->filt_c, prog->filt_cmp_op)) {
+                        return LANG_MICRO_SKIP;
+                    }
+                }
+                else if (prog->filt_kind == LFILT_MOD_CMP_INT) {
+                    Py_ssize_t m = prog->filt_m;
+                    Py_ssize_t r = x % m;
+                    if (r != 0 && ((x < 0) ^ (m < 0))) {
+                        r += m;
+                    }
+                    if (!lang_cmp_int_scalar(r, prog->filt_c, prog->filt_cmp_op)) {
+                        return LANG_MICRO_SKIP;
+                    }
+                }
+                else if (prog->filt_kind == LFILT_AND_CMP_INT) {
+                    if (!lang_cmp_int_scalar(x & prog->filt_m, prog->filt_c, prog->filt_cmp_op)) {
+                        return LANG_MICRO_SKIP;
+                    }
+                }
+                else {
+                    goto general_eval;
+                }
             }
         }
         switch (prog->fast_kind) {
@@ -21548,6 +22243,68 @@ lang_eval_micro_prog(_LangMicroProg *prog, PyObject *arg0, PyObject *arg1,
                     return Py_NewRef(r ? Py_True : Py_False);
                 }
                 break;
+            case LFAST_CMP_INT_AND_MASK:
+                if (_PyLong_CheckExactAndCompact(arg0)) {
+                    Py_ssize_t x = _PyLong_CompactValue((PyLongObject *)arg0);
+                    int r = lang_cmp_int_scalar(x, prog->c_a, prog->expr_cmp_op) &&
+                            lang_cmp_int_scalar(x & prog->filt_m, prog->filt_c, prog->filt_cmp_op);
+                    return Py_NewRef(r ? Py_True : Py_False);
+                }
+                break;
+            case LFAST_TUPLE2_ATTR_ATTR:
+            {
+                const _LangMicroOp *b = &prog->ops[prog->c_a];
+                PyObject *v0 = lang_mop_getattr_borrowed(prog, &b[1], arg0);
+                PyObject *v1 = lang_mop_getattr_borrowed(prog, &b[3], arg0);
+                if (v0 != NULL && v1 != NULL) {
+                    PyObject *e1;
+                    if (prog->c_b) {
+                        if (!_PyLong_CheckExactAndCompact(v1)) {
+                            break;
+                        }
+                        e1 = long_from_stwodigits_fast(
+                            -(stwodigits)_PyLong_CompactValue((PyLongObject *)v1));
+                        if (e1 == NULL) {
+                            return NULL;
+                        }
+                    }
+                    else {
+                        e1 = Py_NewRef(v1);
+                    }
+                    PyObject *tup = PyTuple_New(2);
+                    if (tup == NULL) {
+                        Py_DECREF(e1);
+                        return NULL;
+                    }
+                    PyTuple_SET_ITEM(tup, 0, Py_NewRef(v0));
+                    PyTuple_SET_ITEM(tup, 1, e1);
+                    return tup;
+                }
+                break;
+            }
+            case LFAST_SCALAR_RPN:
+            {
+                int is_f = 0;
+                int64_t ival = 0;
+                double fval = 0.0;
+                if (lang_try_eval_scalar_rpn(prog, arg0, arg1, &is_f, &ival, &fval)) {
+                    return is_f ? float_from_double_fast(fval)
+                                : long_from_stwodigits_fast((stwodigits)ival);
+                }
+                break;
+            }
+            case LFAST_CALL_METHOD0:
+            {
+                const _LangMicroOp *b = &prog->ops[prog->c_a];
+                int is_f = 0;
+                int64_t ival = 0;
+                double fval = 0.0;
+                if (lang_mop_call_method0_scalar(prog, &b[1], arg0, &is_f, &ival, &fval)) {
+                    return is_f ? float_from_double_fast(fval)
+                                : long_from_stwodigits_fast((stwodigits)ival);
+                }
+                break;
+            }
             default:
                 break;
         }
@@ -21989,18 +22746,6 @@ error:
  * Multiplier 1: _LambdaPlan Cache & Higher-Order Builtin Entrypoints
  * ========================================================================= */
 
-#define LANG_LAMBDA_CACHE_SIZE 256
-
-typedef struct {
-    uintptr_t code_ptr;
-    uint32_t func_version;
-    int8_t status; /* 0: empty, 1: compiled, -1: unsupported */
-    uint8_t argcount;
-    _LangMicroProg prog;
-} _LangLambdaPlan;
-
-static _LangLambdaPlan _lang_lambda_cache[LANG_LAMBDA_CACHE_SIZE];
-
 static _LangLambdaPlan *
 lang_get_lambda_plan(PyFunctionObject *func, int nargs)
 {
@@ -22015,12 +22760,26 @@ lang_get_lambda_plan(PyFunctionObject *func, int nargs)
     }
 
     uintptr_t code_ptr = (uintptr_t)code;
-    uint32_t fver = func->func_version;
+    uint32_t fver = (func->func_defaults == NULL && func->func_kwdefaults == NULL)
+        ? code->co_version
+        : func->func_version;
     uint32_t h = (uint32_t)((code_ptr >> 4) ^ (fver * 2654435761U) ^ (uint32_t)nargs);
-    _LangLambdaPlan *entry = &_lang_lambda_cache[h & (LANG_LAMBDA_CACHE_SIZE - 1)];
-
-    if (entry->code_ptr == code_ptr && entry->func_version == fver && entry->argcount == nargs) {
-        return (entry->status == 1) ? entry : NULL;
+    _LangLambdaPlan *entry = NULL;
+    for (uint32_t probe = 0; probe < 4; probe++) {
+        _LangLambdaPlan *cand = &_lang_lambda_cache[(h + probe) & (LANG_LAMBDA_CACHE_SIZE - 1)];
+        if (cand->code_ptr == code_ptr && cand->func_version == fver && cand->argcount == nargs) {
+            return (cand->status == 1) ? cand : NULL;
+        }
+        if (cand->status == 0 && entry == NULL) {
+            entry = cand;
+        }
+        else if (cand->code_ptr == code_ptr) {
+            entry = cand;
+            break;
+        }
+    }
+    if (entry == NULL) {
+        entry = &_lang_lambda_cache[h & (LANG_LAMBDA_CACHE_SIZE - 1)];
     }
 
     entry->code_ptr = code_ptr;
@@ -22071,7 +22830,6 @@ _PyEval_TryCallLambda1(PyObject *func_obj, PyObject *arg, int *handled)
                                          func->func_closure, NULL);
     if (res == NULL) {
         PyErr_Clear();
-        plan->status = -1;
         *handled = 0;
         return NULL;
     }
@@ -22103,7 +22861,6 @@ _PyEval_TryCallLambdaN(PyObject *func_obj, PyObject *const *args,
                                          func->func_closure, NULL);
     if (res == NULL) {
         PyErr_Clear();
-        plan->status = -1;
         *handled = 0;
         return NULL;
     }
@@ -22129,10 +22886,18 @@ _PyEval_TryCallLambdaBool1(PyObject *func_obj, PyObject *arg, int *handled)
         *handled = 0;
         return -1;
     }
-    if (plan->prog.fast_kind == LFAST_CMP_INT && _PyLong_CheckExactAndCompact(arg)) {
-        *handled = 1;
-        Py_ssize_t x = _PyLong_CompactValue((PyLongObject *)arg);
-        return lang_cmp_int_scalar(x, plan->prog.c_a, plan->prog.expr_cmp_op);
+    if (_PyLong_CheckExactAndCompact(arg)) {
+        if (plan->prog.fast_kind == LFAST_CMP_INT) {
+            *handled = 1;
+            Py_ssize_t x = _PyLong_CompactValue((PyLongObject *)arg);
+            return lang_cmp_int_scalar(x, plan->prog.c_a, plan->prog.expr_cmp_op);
+        }
+        if (plan->prog.fast_kind == LFAST_CMP_INT_AND_MASK) {
+            *handled = 1;
+            Py_ssize_t x = _PyLong_CompactValue((PyLongObject *)arg);
+            return lang_cmp_int_scalar(x, plan->prog.c_a, plan->prog.expr_cmp_op) &&
+                   lang_cmp_int_scalar(x & plan->prog.filt_m, plan->prog.filt_c, plan->prog.filt_cmp_op);
+        }
     }
     PyObject *res = lang_eval_micro_prog(&plan->prog, arg, NULL,
                                          func->func_globals, func->func_builtins,
@@ -22163,6 +22928,96 @@ _PyEval_TryCallLambdaBool1(PyObject *func_obj, PyObject *arg, int *handled)
     return is_true;
 }
 
+static inline PyObject *
+lang_box_int128(__int128 val)
+{
+    if (val >= (stwodigits)PY_SSIZE_T_MIN && val <= (stwodigits)PY_SSIZE_T_MAX) {
+        return long_from_stwodigits_fast((stwodigits)val);
+    }
+    int neg = val < 0;
+    unsigned __int128 u = neg ? (unsigned __int128)(-val) : (unsigned __int128)val;
+    unsigned char buf[16];
+    for (int i = 0; i < 16; i++) {
+        buf[i] = (unsigned char)(u & 0xFF);
+        u >>= 8;
+    }
+    PyObject *mag = _PyLong_FromByteArray(buf, 16, 1, 0);
+    if (mag == NULL || !neg) {
+        return mag;
+    }
+    PyObject *res = PyNumber_Negative(mag);
+    Py_DECREF(mag);
+    return res;
+}
+
+static inline int
+lang_is_int_fast_kind(uint8_t fk)
+{
+    return (fk >= LFAST_IDENTITY && fk <= LFAST_QUAD_INT && fk != LFAST_ABS);
+}
+
+static inline __int128
+lang_eval_int_fast_scalar(const _LangMicroProg *prog, Py_ssize_t x)
+{
+    switch (prog->fast_kind) {
+        case LFAST_IDENTITY:
+            return (__int128)x;
+        case LFAST_NEG:
+            return -(__int128)x;
+        case LFAST_ADD_INT:
+            return (__int128)x + (__int128)prog->c_b;
+        case LFAST_SUB_INT:
+            return (__int128)x - (__int128)prog->c_b;
+        case LFAST_MUL_INT:
+            return (__int128)x * (__int128)prog->c_a;
+        case LFAST_LINEAR_INT:
+            return (__int128)x * (__int128)prog->c_a + (__int128)prog->c_b;
+        case LFAST_SQUARE:
+            return (__int128)x * (__int128)x;
+        case LFAST_SQUARE_ADD:
+            return (__int128)x * (__int128)x + (__int128)prog->c_b;
+        case LFAST_QUAD_INT:
+            return (__int128)x * (__int128)x + (__int128)x * (__int128)prog->c_a + (__int128)prog->c_b;
+        case LFAST_FLOORDIV_INT:
+        {
+            Py_ssize_t b = prog->c_a;
+            Py_ssize_t q = x / b;
+            Py_ssize_t r = x % b;
+            if (r != 0 && ((x < 0) ^ (b < 0))) {
+                q--;
+            }
+            return (__int128)q;
+        }
+        case LFAST_MOD_INT:
+        {
+            Py_ssize_t b = prog->c_a;
+            Py_ssize_t r = x % b;
+            if (r != 0 && ((x < 0) ^ (b < 0))) {
+                r += b;
+            }
+            return (__int128)r;
+        }
+        default:
+            return 0;
+    }
+}
+
+static PyObject *
+lang_eval_lambda_1_plan(_LangLambdaPlan *lplan, PyFunctionObject *func, PyObject *arg0)
+{
+    if (lplan == NULL || lplan->status != 1 ||
+        lplan->code_ptr != (uintptr_t)PyFunction_GET_CODE(func))
+    {
+        lplan = lang_get_lambda_plan(func, 1);
+        if (lplan == NULL) {
+            return NULL;
+        }
+    }
+    return lang_eval_micro_prog(&lplan->prog, arg0, NULL,
+                                func->func_globals, func->func_builtins,
+                                func->func_closure, NULL);
+}
+
 int
 _PyEval_EvalLambdaArray(PyObject *func_obj, PyObject *const *items,
                         Py_ssize_t n, PyObject **out_keys)
@@ -22179,22 +23034,122 @@ _PyEval_EvalLambdaArray(PyObject *func_obj, PyObject *const *items,
     if (plan == NULL) {
         return 0;
     }
+    _LangMicroProg *prog = &plan->prog;
+    if (!prog->has_filter) {
+        if (lang_is_int_fast_kind(prog->fast_kind)) {
+            Py_ssize_t i = 0;
+            for (; i < n; i++) {
+                PyObject *it = items[i];
+                if (!_PyLong_CheckExactAndCompact(it)) {
+                    break;
+                }
+                __int128 v = lang_eval_int_fast_scalar(prog, _PyLong_CompactValue((PyLongObject *)it));
+                PyObject *boxed = lang_box_int128(v);
+                if (boxed == NULL) {
+                    goto fail_clean;
+                }
+                out_keys[i] = boxed;
+            }
+            if (i == n) {
+                return 1;
+            }
+            for (Py_ssize_t j = i - 1; j >= 0; j--) {
+                Py_DECREF(out_keys[j]);
+            }
+        }
+        else if (prog->fast_kind >= LFAST_ATTR_OP_ATTR &&
+                 prog->fast_kind <= LFAST_ATTR_LINEAR_ATTR)
+        {
+            Py_ssize_t i = 0;
+            for (; i < n; i++) {
+                __int128 oval;
+                if (lang_try_eval_obj_int_scalar(prog, items[i], &oval) != 1 ||
+                    oval < (stwodigits)PY_SSIZE_T_MIN || oval > (stwodigits)PY_SSIZE_T_MAX)
+                {
+                    break;
+                }
+                PyObject *boxed = long_from_stwodigits_fast((stwodigits)oval);
+                if (boxed == NULL) {
+                    for (Py_ssize_t j = i - 1; j >= 0; j--) {
+                        Py_DECREF(out_keys[j]);
+                    }
+                    goto fail_clean;
+                }
+                out_keys[i] = boxed;
+            }
+            if (i == n) {
+                return 1;
+            }
+            for (Py_ssize_t j = i - 1; j >= 0; j--) {
+                Py_DECREF(out_keys[j]);
+            }
+        }
+        else if (prog->fast_kind == LFAST_TUPLE2_ATTR_ATTR) {
+            const _LangMicroOp *b = &prog->ops[prog->c_a];
+            int neg1 = (int)prog->c_b;
+            Py_ssize_t i = 0;
+            for (; i < n; i++) {
+                PyObject *arg0 = items[i];
+                PyObject *v0 = lang_mop_getattr_borrowed(prog, &b[1], arg0);
+                PyObject *v1 = lang_mop_getattr_borrowed(prog, &b[3], arg0);
+                if (v0 == NULL || v1 == NULL) {
+                    break;
+                }
+                PyObject *e1;
+                if (neg1) {
+                    if (!_PyLong_CheckExactAndCompact(v1)) {
+                        break;
+                    }
+                    e1 = long_from_stwodigits_fast(
+                        -(stwodigits)_PyLong_CompactValue((PyLongObject *)v1));
+                    if (e1 == NULL) {
+                        for (Py_ssize_t j = i - 1; j >= 0; j--) {
+                            Py_DECREF(out_keys[j]);
+                        }
+                        goto fail_clean;
+                    }
+                }
+                else {
+                    e1 = Py_NewRef(v1);
+                }
+                PyObject *tup = PyTuple_New(2);
+                if (tup == NULL) {
+                    Py_DECREF(e1);
+                    for (Py_ssize_t j = i - 1; j >= 0; j--) {
+                        Py_DECREF(out_keys[j]);
+                    }
+                    goto fail_clean;
+                }
+                PyTuple_SET_ITEM(tup, 0, Py_NewRef(v0));
+                PyTuple_SET_ITEM(tup, 1, e1);
+                out_keys[i] = tup;
+            }
+            if (i == n) {
+                return 1;
+            }
+            for (Py_ssize_t j = i - 1; j >= 0; j--) {
+                Py_DECREF(out_keys[j]);
+            }
+        }
+    }
     PyObject *globals = func->func_globals;
     PyObject *builtins = func->func_builtins;
     PyObject *closure = func->func_closure;
     for (Py_ssize_t i = 0; i < n; i++) {
-        PyObject *val = lang_eval_micro_prog(&plan->prog, items[i], NULL,
+        PyObject *val = lang_eval_micro_prog(prog, items[i], NULL,
                                              globals, builtins, closure, NULL);
         if (val == NULL) {
             for (Py_ssize_t j = i - 1; j >= 0; j--) {
                 Py_DECREF(out_keys[j]);
             }
-            PyErr_Clear();
-            return 0;
+            goto fail_clean;
         }
         out_keys[i] = val;
     }
     return 1;
+fail_clean:
+    PyErr_Clear();
+    return 0;
 }
 
 PyObject *
@@ -22212,51 +23167,101 @@ _PyEval_EvalFilterArray(PyObject *func_obj, PyObject *const *items, Py_ssize_t n
     if (plan == NULL) {
         return NULL;
     }
-    PyObject *res_list = PyList_New(0);
+    PyObject *res_list = PyList_New(n);
     if (res_list == NULL) {
         return NULL;
     }
+    PyObject **dst = ((PyListObject *)res_list)->ob_item;
+    Py_ssize_t out_idx = 0;
+    _LangMicroProg *prog = &plan->prog;
+
+    if (prog->fast_kind == LFAST_CMP_INT_AND_MASK) {
+        Py_ssize_t c_a = prog->c_a;
+        int cmp0 = prog->expr_cmp_op;
+        Py_ssize_t fm = prog->filt_m;
+        Py_ssize_t fc = prog->filt_c;
+        int cmp1 = prog->filt_cmp_op;
+        Py_ssize_t i = 0;
+        for (; i < n; i++) {
+            PyObject *item = items[i];
+            if (!_PyLong_CheckExactAndCompact(item)) {
+                break;
+            }
+            Py_ssize_t x = _PyLong_CompactValue((PyLongObject *)item);
+            if (lang_cmp_int_scalar(x, c_a, cmp0) &&
+                lang_cmp_int_scalar(x & fm, fc, cmp1))
+            {
+                dst[out_idx++] = Py_NewRef(item);
+            }
+        }
+        if (i == n) {
+            Py_SET_SIZE(res_list, out_idx);
+            return res_list;
+        }
+        for (Py_ssize_t j = 0; j < out_idx; j++) {
+            Py_DECREF(dst[j]);
+        }
+        out_idx = 0;
+    }
+    else if (prog->fast_kind == LFAST_CMP_INT) {
+        Py_ssize_t c_a = prog->c_a;
+        int cmp0 = prog->expr_cmp_op;
+        Py_ssize_t i = 0;
+        for (; i < n; i++) {
+            PyObject *item = items[i];
+            if (!_PyLong_CheckExactAndCompact(item)) {
+                break;
+            }
+            Py_ssize_t x = _PyLong_CompactValue((PyLongObject *)item);
+            if (lang_cmp_int_scalar(x, c_a, cmp0)) {
+                dst[out_idx++] = Py_NewRef(item);
+            }
+        }
+        if (i == n) {
+            Py_SET_SIZE(res_list, out_idx);
+            return res_list;
+        }
+        for (Py_ssize_t j = 0; j < out_idx; j++) {
+            Py_DECREF(dst[j]);
+        }
+        out_idx = 0;
+    }
+
     PyObject *globals = func->func_globals;
     PyObject *builtins = func->func_builtins;
     PyObject *closure = func->func_closure;
     for (Py_ssize_t i = 0; i < n; i++) {
         PyObject *item = items[i];
+        PyObject *val = lang_eval_micro_prog(prog, item, NULL,
+                                             globals, builtins, closure, NULL);
+        if (val == NULL) {
+            Py_SET_SIZE(res_list, out_idx);
+            Py_DECREF(res_list);
+            PyErr_Clear();
+            return NULL;
+        }
         int keep;
-        if (plan->prog.fast_kind == LFAST_CMP_INT && _PyLong_CheckExactAndCompact(item)) {
-            Py_ssize_t x = _PyLong_CompactValue((PyLongObject *)item);
-            keep = lang_cmp_int_scalar(x, plan->prog.c_a, plan->prog.expr_cmp_op);
+        if (val == Py_True) {
+            keep = 1;
+        }
+        else if (val == Py_False) {
+            keep = 0;
         }
         else {
-            PyObject *val = lang_eval_micro_prog(&plan->prog, item, NULL,
-                                                 globals, builtins, closure, NULL);
-            if (val == NULL) {
-                Py_DECREF(res_list);
-                PyErr_Clear();
-                return NULL;
-            }
-            if (val == Py_True) {
-                keep = 1;
-            }
-            else if (val == Py_False) {
-                keep = 0;
-            }
-            else {
-                keep = PyObject_IsTrue(val);
-            }
-            Py_DECREF(val);
-            if (keep < 0) {
-                Py_DECREF(res_list);
-                PyErr_Clear();
-                return NULL;
-            }
+            keep = PyObject_IsTrue(val);
+        }
+        Py_DECREF(val);
+        if (keep < 0) {
+            Py_SET_SIZE(res_list, out_idx);
+            Py_DECREF(res_list);
+            PyErr_Clear();
+            return NULL;
         }
         if (keep) {
-            if (_PyList_AppendTakeRef((PyListObject *)res_list, Py_NewRef(item)) < 0) {
-                Py_DECREF(res_list);
-                return NULL;
-            }
+            dst[out_idx++] = Py_NewRef(item);
         }
     }
+    Py_SET_SIZE(res_list, out_idx);
     return res_list;
 }
 
@@ -22331,6 +23336,10 @@ _PyEval_EvalFilterRange(PyObject *func_obj, long start, long step, long len)
         int keep;
         if (plan->prog.fast_kind == LFAST_CMP_INT) {
             keep = lang_cmp_int_scalar(cur, plan->prog.c_a, plan->prog.expr_cmp_op);
+        }
+        else if (plan->prog.fast_kind == LFAST_CMP_INT_AND_MASK) {
+            keep = lang_cmp_int_scalar(cur, plan->prog.c_a, plan->prog.expr_cmp_op) &&
+                   lang_cmp_int_scalar(cur & plan->prog.filt_m, plan->prog.filt_c, plan->prog.filt_cmp_op);
         }
         else {
             PyObject *arg = compactlong_from_ssize_t(cur);
@@ -22470,79 +23479,6 @@ _PyEval_TryMinMaxKeyFast(PyObject *const *items, Py_ssize_t n,
     Py_DECREF(maxval);
     *handled = 1;
     return maxitem;
-}
-static inline PyObject *
-lang_box_int128(__int128 val)
-{
-    if (val >= (stwodigits)PY_SSIZE_T_MIN && val <= (stwodigits)PY_SSIZE_T_MAX) {
-        return long_from_stwodigits_fast((stwodigits)val);
-    }
-    int neg = val < 0;
-    unsigned __int128 u = neg ? (unsigned __int128)(-val) : (unsigned __int128)val;
-    unsigned char buf[16];
-    for (int i = 0; i < 16; i++) {
-        buf[i] = (unsigned char)(u & 0xFF);
-        u >>= 8;
-    }
-    PyObject *mag = _PyLong_FromByteArray(buf, 16, 1, 0);
-    if (mag == NULL || !neg) {
-        return mag;
-    }
-    PyObject *res = PyNumber_Negative(mag);
-    Py_DECREF(mag);
-    return res;
-}
-
-static inline int
-lang_is_int_fast_kind(uint8_t fk)
-{
-    return (fk >= LFAST_IDENTITY && fk <= LFAST_QUAD_INT && fk != LFAST_ABS);
-}
-
-static inline __int128
-lang_eval_int_fast_scalar(const _LangMicroProg *prog, Py_ssize_t x)
-{
-    switch (prog->fast_kind) {
-        case LFAST_IDENTITY:
-            return (__int128)x;
-        case LFAST_NEG:
-            return -(__int128)x;
-        case LFAST_ADD_INT:
-            return (__int128)x + (__int128)prog->c_b;
-        case LFAST_SUB_INT:
-            return (__int128)x - (__int128)prog->c_b;
-        case LFAST_MUL_INT:
-            return (__int128)x * (__int128)prog->c_a;
-        case LFAST_LINEAR_INT:
-            return (__int128)x * (__int128)prog->c_a + (__int128)prog->c_b;
-        case LFAST_SQUARE:
-            return (__int128)x * (__int128)x;
-        case LFAST_SQUARE_ADD:
-            return (__int128)x * (__int128)x + (__int128)prog->c_b;
-        case LFAST_QUAD_INT:
-            return (__int128)x * (__int128)x + (__int128)x * (__int128)prog->c_a + (__int128)prog->c_b;
-        case LFAST_FLOORDIV_INT:
-        {
-            Py_ssize_t b = prog->c_a;
-            Py_ssize_t q = x / b;
-            Py_ssize_t r = x % b;
-            if (r != 0 && ((x < 0) ^ (b < 0))) {
-                q--;
-            }
-            return (__int128)q;
-        }
-        case LFAST_MOD_INT:
-        {
-            Py_ssize_t b = prog->c_a;
-            Py_ssize_t r = x % b;
-            if (r != 0 && ((x < 0) ^ (b < 0))) {
-                r += b;
-            }
-            return (__int128)r;
-        }
-        default:
-            return 0;
-    }
 }
 
 static inline int
@@ -22765,6 +23701,10 @@ _PyEval_TryFuseMapSum(PyObject *map_obj, PyObject *start_val, PyObject **out_res
             return (*out_res != NULL) ? 1 : -1;
         }
         Py_ssize_t idx = is_list ? lit->it_index : tit->it_index;
+        if (idx < 0) {
+            *out_res = lang_box_int128(acc);
+            return (*out_res != NULL) ? 1 : -1;
+        }
         Py_ssize_t n = Py_SIZE(seq);
         PyObject **items = is_list ? ((PyListObject *)seq)->ob_item : ((PyTupleObject *)seq)->ob_item;
         for (Py_ssize_t i = idx; i < n; i++) {
@@ -22777,7 +23717,7 @@ _PyEval_TryFuseMapSum(PyObject *map_obj, PyObject *start_val, PyObject **out_res
             acc += lang_eval_int_fast_scalar(&plan->prog, x);
         }
         if (is_list) {
-            lit->it_index = n;
+            lit->it_index = -1;
             Py_CLEAR(lit->it_seq);
         }
         else {
@@ -22789,6 +23729,32 @@ _PyEval_TryFuseMapSum(PyObject *map_obj, PyObject *start_val, PyObject **out_res
     }
     return 0;
 }
+
+typedef struct {
+    PyObject_HEAD
+    Py_ssize_t en_index;
+    PyObject *en_sit;
+    PyObject *en_result;
+    PyObject *en_longindex;
+    PyObject *one;
+} _LangEnumObject;
+
+typedef struct {
+    PyObject_HEAD
+    PyDictObject *di_dict;
+    Py_ssize_t di_used;
+    Py_ssize_t di_pos;
+    PyObject *di_result;
+    Py_ssize_t len;
+} _LangDictIterObject;
+
+typedef struct {
+    PyObject_HEAD
+    Py_ssize_t tuplesize;
+    PyObject *ittuple;
+    PyObject *result;
+    int strict;
+} _LangZipObject;
 
 int
 _PyEval_TryFuseGenExpr(PyObject *gen_obj, int consumer_kind,
@@ -22833,6 +23799,8 @@ _PyEval_TryFuseGenExpr(PyObject *gen_obj, int consumer_kind,
     _PyListIterObject *lit = NULL;
     _PyTupleIterObject *tit = NULL;
     _PyRangeIterObject *rit = NULL;
+    _LangDictIterObject *dit = NULL;
+    PyObject *dict_items_buf[1024];
     int is_range = 0;
 
     if (PyStackRef_IsTaggedInt(idx_sref)) {
@@ -22853,7 +23821,7 @@ _PyEval_TryFuseGenExpr(PyObject *gen_obj, int consumer_kind,
     }
     else if (Py_IS_TYPE(iter_obj, &PyListIter_Type)) {
         lit = (_PyListIterObject *)iter_obj;
-        if (lit->it_seq != NULL) {
+        if (lit->it_seq != NULL && lit->it_index >= 0) {
             seq_owner = (PyObject *)lit->it_seq;
             items = lit->it_seq->ob_item;
             start_idx = lit->it_index;
@@ -22875,6 +23843,32 @@ _PyEval_TryFuseGenExpr(PyObject *gen_obj, int consumer_kind,
         start_idx = 0;
         total_len = rit->len;
     }
+    else if (Py_IS_TYPE(iter_obj, &PyDictIterValue_Type) ||
+             Py_IS_TYPE(iter_obj, &PyDictIterKey_Type))
+    {
+        dit = (_LangDictIterObject *)iter_obj;
+        PyDictObject *d = dit->di_dict;
+        if (d == NULL) {
+            items = dict_items_buf;
+            start_idx = 0;
+            total_len = 0;
+        }
+        else if (dit->di_used == d->ma_used && dit->len >= 0 && dit->len <= 1024) {
+            int is_val = Py_IS_TYPE(iter_obj, &PyDictIterValue_Type);
+            Py_ssize_t pos = dit->di_pos;
+            PyObject *k, *v;
+            Py_ssize_t count = 0;
+            while (count < dit->len && _PyDict_Next((PyObject *)d, &pos, &k, &v, NULL)) {
+                dict_items_buf[count++] = is_val ? v : k;
+            }
+            items = dict_items_buf;
+            start_idx = 0;
+            total_len = count;
+        }
+        else {
+            return 0;
+        }
+    }
     else {
         return 0;
     }
@@ -22883,7 +23877,7 @@ _PyEval_TryFuseGenExpr(PyObject *gen_obj, int consumer_kind,
     PyObject *globals = gen_func->func_globals;
     PyObject *builtins = gen_func->func_builtins;
 
-    /* Fast Unboxed Integer Sum Path */
+    /* Fast Unboxed Integer Sum / Min / Max / Any / All Path */
     if (consumer_kind == _PY_FUSE_SUM &&
         (start_val == NULL || _PyLong_CheckExactAndCompact(start_val)) &&
         lang_is_int_fast_kind(plan->prog.fast_kind) &&
@@ -22922,18 +23916,129 @@ _PyEval_TryFuseGenExpr(PyObject *gen_obj, int consumer_kind,
                     }
                 }
                 if (lit != NULL) {
-                    lit->it_index = total_len;
+                    lit->it_index = -1;
                     Py_CLEAR(lit->it_seq);
                 }
                 else if (tit != NULL) {
                     tit->it_index = total_len;
                     Py_CLEAR(tit->it_seq);
                 }
+                else if (dit != NULL) {
+                    dit->len = 0;
+                    Py_CLEAR(dit->di_dict);
+                }
                 _PyFrame_ClearExceptCode(gen_frame);
                 gen->gi_frame_state = FRAME_CLEARED;
                 *out_res = lang_box_int128(acc);
                 return (*out_res != NULL) ? 1 : -1;
             }
+        }
+    }
+    else if ((consumer_kind == _PY_FUSE_MIN || consumer_kind == _PY_FUSE_MAX) &&
+             !is_range &&
+             lang_is_int_fast_kind(plan->prog.fast_kind) &&
+             (plan->prog.filt_kind != LFILT_NONE || !plan->prog.has_filter))
+    {
+        int all_compact_int = 1;
+        for (Py_ssize_t i = start_idx; i < total_len; i++) {
+            if (!_PyLong_CheckExactAndCompact(items[i])) {
+                all_compact_int = 0;
+                break;
+            }
+        }
+        if (all_compact_int) {
+            int has_best = 0;
+            __int128 best_v = 0;
+            int is_max = (consumer_kind == _PY_FUSE_MAX);
+            for (Py_ssize_t i = start_idx; i < total_len; i++) {
+                Py_ssize_t x = _PyLong_CompactValue((PyLongObject *)items[i]);
+                if (lang_check_int_filter_scalar(&plan->prog, x)) {
+                    __int128 v = lang_eval_int_fast_scalar(&plan->prog, x);
+                    if (!has_best || (is_max ? (v > best_v) : (v < best_v))) {
+                        best_v = v;
+                        has_best = 1;
+                    }
+                }
+            }
+            if (lit != NULL) {
+                lit->it_index = -1;
+                Py_CLEAR(lit->it_seq);
+            }
+            else if (tit != NULL) {
+                tit->it_index = total_len;
+                Py_CLEAR(tit->it_seq);
+            }
+            else if (dit != NULL) {
+                dit->len = 0;
+                Py_CLEAR(dit->di_dict);
+            }
+            _PyFrame_ClearExceptCode(gen_frame);
+            gen->gi_frame_state = FRAME_CLEARED;
+            if (!has_best) {
+                *out_res = NULL;
+                return 1;
+            }
+            *out_res = lang_box_int128(best_v);
+            return (*out_res != NULL) ? 1 : -1;
+        }
+    }
+    else if ((consumer_kind == _PY_FUSE_ANY || consumer_kind == _PY_FUSE_ALL) &&
+             !is_range &&
+             plan->prog.fast_kind == LFAST_CMP_INT &&
+             !plan->prog.has_filter)
+    {
+        int is_any = (consumer_kind == _PY_FUSE_ANY);
+        Py_ssize_t c_a = plan->prog.c_a;
+        int cmp_op = plan->prog.expr_cmp_op;
+        Py_ssize_t i = start_idx;
+        for (; i < total_len; i++) {
+            PyObject *it_obj = items[i];
+            if (!_PyLong_CheckExactAndCompact(it_obj)) {
+                break;
+            }
+            Py_ssize_t x = _PyLong_CompactValue((PyLongObject *)it_obj);
+            int r = lang_cmp_int_scalar(x, c_a, cmp_op);
+            if ((is_any && r) || (!is_any && !r)) {
+                if (lit != NULL) {
+                    lit->it_index = i + 1;
+                }
+                else if (tit != NULL) {
+                    tit->it_index = i + 1;
+                }
+                else if (dit != NULL && dit->di_dict != NULL) {
+                    Py_ssize_t pos = dit->di_pos;
+                    PyObject *k, *v;
+                    for (Py_ssize_t step = 0; step <= i; step++) {
+                        if (!_PyDict_Next((PyObject *)dit->di_dict, &pos, &k, &v, NULL)) {
+                            break;
+                        }
+                    }
+                    dit->di_pos = pos;
+                    dit->len -= (i + 1);
+                }
+                _PyFrame_ClearExceptCode(gen_frame);
+                gen->gi_frame_state = FRAME_CLEARED;
+                *out_res = Py_NewRef(is_any ? Py_True : Py_False);
+                return 1;
+            }
+        }
+        if (i == total_len) {
+            if (lit != NULL) {
+                lit->it_index = -1;
+                Py_CLEAR(lit->it_seq);
+            }
+            else if (tit != NULL) {
+                tit->it_index = total_len;
+                Py_CLEAR(tit->it_seq);
+            }
+            else if (dit != NULL) {
+                dit->len = 0;
+                Py_CLEAR(dit->di_dict);
+            }
+            _PyFrame_ClearExceptCode(gen_frame);
+            gen->gi_frame_state = FRAME_CLEARED;
+            *out_res = Py_NewRef(is_any ? Py_False : Py_True);
+            return 1;
         }
     }
     else if (consumer_kind == _PY_FUSE_SUM && !is_range &&
@@ -22957,12 +24062,16 @@ _PyEval_TryFuseGenExpr(PyObject *gen_obj, int consumer_kind,
         }
         if (ok) {
             if (lit != NULL) {
-                lit->it_index = total_len;
+                lit->it_index = -1;
                 Py_CLEAR(lit->it_seq);
             }
             else if (tit != NULL) {
                 tit->it_index = total_len;
                 Py_CLEAR(tit->it_seq);
+            }
+            else if (dit != NULL) {
+                dit->len = 0;
+                Py_CLEAR(dit->di_dict);
             }
             _PyFrame_ClearExceptCode(gen_frame);
             gen->gi_frame_state = FRAME_CLEARED;
@@ -23147,6 +24256,17 @@ _PyEval_TryFuseGenExpr(PyObject *gen_obj, int consumer_kind,
                         rit->start = r_cur;
                         rit->len = total_len - (i + 1);
                     }
+                    else if (dit != NULL && dit->di_dict != NULL) {
+                        Py_ssize_t pos = dit->di_pos;
+                        PyObject *k, *v;
+                        for (Py_ssize_t step = 0; step <= i; step++) {
+                            if (!_PyDict_Next((PyObject *)dit->di_dict, &pos, &k, &v, NULL)) {
+                                break;
+                            }
+                        }
+                        dit->di_pos = pos;
+                        dit->len -= (i + 1);
+                    }
                     _PyFrame_ClearExceptCode(gen_frame);
                     gen->gi_frame_state = FRAME_CLEARED;
                     *out_res = Py_NewRef(is_true ? Py_True : Py_False);
@@ -23209,6 +24329,17 @@ _PyEval_TryFuseGenExpr(PyObject *gen_obj, int consumer_kind,
             rit->start = r_cur;
             rit->len = total_len - (i + 1);
         }
+        else if (dit != NULL && dit->di_dict != NULL) {
+            Py_ssize_t pos = dit->di_pos;
+            PyObject *k, *v;
+            for (Py_ssize_t step = 0; step <= i; step++) {
+                if (!_PyDict_Next((PyObject *)dit->di_dict, &pos, &k, &v, NULL)) {
+                    break;
+                }
+            }
+            dit->di_pos = pos;
+            dit->len -= (i + 1);
+        }
         _PyFrame_ClearExceptCode(gen_frame);
         gen->gi_frame_state = FRAME_CLEARED;
         *out_res = NULL;
@@ -23216,7 +24347,7 @@ _PyEval_TryFuseGenExpr(PyObject *gen_obj, int consumer_kind,
     }
 
     if (lit != NULL) {
-        lit->it_index = total_len;
+        lit->it_index = -1;
         Py_CLEAR(lit->it_seq);
     }
     else if (tit != NULL) {
@@ -23226,6 +24357,10 @@ _PyEval_TryFuseGenExpr(PyObject *gen_obj, int consumer_kind,
     else if (rit != NULL) {
         rit->start = r_cur;
         rit->len = 0;
+    }
+    else if (dit != NULL) {
+        dit->len = 0;
+        Py_CLEAR(dit->di_dict);
     }
     _PyFrame_ClearExceptCode(gen_frame);
     gen->gi_frame_state = FRAME_CLEARED;
@@ -23460,7 +24595,7 @@ _PyEval_TryBulkComprehension(PyThreadState *tstate, _PyInterpreterFrame *frame,
     }
     else if (Py_IS_TYPE(iter_obj, &PyListIter_Type)) {
         lit = (_PyListIterObject *)iter_obj;
-        if (lit->it_seq != NULL) {
+        if (lit->it_seq != NULL && lit->it_index >= 0) {
             seq_owner = (PyObject *)lit->it_seq;
             items = lit->it_seq->ob_item;
             start_idx = lit->it_index;
@@ -23629,7 +24764,7 @@ _PyEval_TryBulkComprehension(PyThreadState *tstate, _PyInterpreterFrame *frame,
         *null_or_index_p = PyStackRef_TagInt(-1);
     }
     else if (lit != NULL) {
-        lit->it_index = total_len;
+        lit->it_index = -1;
         Py_CLEAR(lit->it_seq);
     }
     else if (tit != NULL) {
@@ -23647,44 +24782,19 @@ _PyEval_TryBulkComprehension(PyThreadState *tstate, _PyInterpreterFrame *frame,
  * Multiplier 4: Fused FOR_ITER + UNPACK_SEQUENCE 2 (enumerate, dict.items, zip)
  * ========================================================================= */
 
-typedef struct {
-    PyObject_HEAD
-    Py_ssize_t en_index;
-    PyObject *en_sit;
-    PyObject *en_result;
-    PyObject *en_longindex;
-    PyObject *one;
-} _LangEnumObject;
-
-typedef struct {
-    PyObject_HEAD
-    PyDictObject *di_dict;
-    Py_ssize_t di_used;
-    Py_ssize_t di_pos;
-    PyObject *di_result;
-    Py_ssize_t len;
-} _LangDictIterObject;
-
-typedef struct {
-    PyObject_HEAD
-    Py_ssize_t tuplesize;
-    PyObject *ittuple;
-    PyObject *result;
-    int strict;
-} _LangZipObject;
-
 static inline PyObject *
 lang_step_inner_iter(PyObject *it)
 {
     if (Py_IS_TYPE(it, &PyListIter_Type)) {
         _PyListIterObject *lit = (_PyListIterObject *)it;
         PyListObject *seq = lit->it_seq;
-        if (seq == NULL) {
+        if (seq == NULL || lit->it_index < 0) {
             return NULL;
         }
         if (lit->it_index < PyList_GET_SIZE(seq)) {
             return Py_NewRef(PyList_GET_ITEM(seq, lit->it_index++));
         }
+        lit->it_index = -1;
         Py_CLEAR(lit->it_seq);
         return NULL;
     }
@@ -23876,6 +24986,1457 @@ _PyEval_TryForIterUnpack2(PyObject *iter_o, PyObject **out_val0, PyObject **out_
 
     return -2;
 }
+
+/* =========================================================================
+ * General Unboxed Loop Vectorizer (_PyEval_TryBulkForLoop)
+ * ========================================================================= */
+
+#define LANG_FOR_CACHE_SIZE 128
+#define LANG_MAX_FOR_OPS 48
+#define LANG_MAX_FOR_PICS 4
+
+typedef enum {
+    LFOR_LOAD_FAST = 1,
+    LFOR_STORE_FAST = 2,
+    LFOR_LOAD_CONST_INT = 3,
+    LFOR_LOAD_CONST_FLOAT = 4,
+    LFOR_BINARY_OP = 5,
+    LFOR_UNARY_NEG = 6,
+    LFOR_COMPARE_OP = 7,
+    LFOR_JUMP_IF_FALSE = 8,
+    LFOR_JUMP_IF_TRUE = 9,
+    LFOR_JUMP = 10,
+    LFOR_NEXT_ITER = 11,
+    LFOR_ATTR_OR_PROP = 12,
+    LFOR_METHOD0 = 13,
+} _LangForOpCode;
+
+typedef struct {
+    uint8_t op;
+    int8_t pic_idx;
+    int16_t arg;
+    int16_t jump_target;
+    int64_t c_int;
+    double c_float;
+    PyObject *obj;
+} _LangForOp;
+
+typedef enum {
+    LFOR_KERNEL_GENERAL = 0,
+    LFOR_KERNEL_ACC_ADD_V1 = 1,       /* acc += v1 */
+    LFOR_KERNEL_ACC_V0_OP_V1 = 2,     /* acc += v0 <op> v1 */
+} _LangForKernelKind;
+
+typedef struct {
+    uintptr_t code_ptr;
+    uint32_t co_version;
+    int32_t for_iter_bc;
+    int8_t status;       /* 0: empty, 1: compiled, -1: unsupported */
+    uint8_t unpack_count;/* 1 or 2 */
+    uint8_t var0_used;
+    uint8_t kernel_kind;
+    uint8_t kernel_op;
+    int8_t acc_slot;
+    uint8_t n_ops;
+    uint8_t n_pics;
+    int16_t var0_slot;
+    int16_t var1_slot;
+    uint32_t used_locals_mask;
+    uint32_t written_locals_mask;
+    _LangForOp ops[LANG_MAX_FOR_OPS];
+    uint8_t pic_n_slots[LANG_MAX_FOR_PICS];
+    _LangPICSlot pics[LANG_MAX_FOR_PICS][LANG_PIC_MAX_SLOTS];
+} _LangForLoopPlan;
+
+static _LangForLoopPlan _lang_for_loop_cache[LANG_FOR_CACHE_SIZE];
+
+static _LangForLoopPlan *
+lang_get_for_loop_plan(PyCodeObject *code, Py_ssize_t for_iter_bc, int for_iter_oparg)
+{
+    if (code->co_nlocalsplus > 16 || code->co_ncellvars != 0)
+    {
+        return NULL;
+    }
+    uintptr_t code_ptr = (uintptr_t)code;
+    uint32_t cver = code->co_version;
+    uint32_t h = (uint32_t)((code_ptr >> 4) ^ (cver * 2246822519U) ^ ((uint32_t)for_iter_bc * 2654435761U));
+    _LangForLoopPlan *entry = &_lang_for_loop_cache[h & (LANG_FOR_CACHE_SIZE - 1)];
+    if (entry->code_ptr == code_ptr && entry->co_version == cver && entry->for_iter_bc == (int32_t)for_iter_bc) {
+        return (entry->status == 1) ? entry : NULL;
+    }
+
+    memset(entry, 0, sizeof(*entry));
+    entry->code_ptr = code_ptr;
+    entry->co_version = cver;
+    entry->for_iter_bc = (int32_t)for_iter_bc;
+    entry->status = -1;
+
+    const _Py_CODEUNIT *instrs = _PyCode_CODE(code);
+    Py_ssize_t code_len = Py_SIZE(code);
+    Py_ssize_t body_start_bc = for_iter_bc + 1 + _PyOpcode_Caches[FOR_ITER];
+    Py_ssize_t end_for_bc = body_start_bc + for_iter_oparg;
+
+    if (end_for_bc + 1 >= code_len || end_for_bc - body_start_bc > 192) {
+        return NULL;
+    }
+    if (_PyOpcode_Deopt[instrs[end_for_bc].op.code] != END_FOR ||
+        _PyOpcode_Deopt[instrs[end_for_bc + 1].op.code] != POP_ITER)
+    {
+        return NULL;
+    }
+    /* Do not claim PEP 709 list comprehensions */
+    if (for_iter_bc >= 3 &&
+        _PyOpcode_Deopt[instrs[for_iter_bc - 2].op.code] == GET_ITER &&
+        _PyOpcode_Deopt[instrs[for_iter_bc - 3].op.code] == SWAP &&
+        instrs[for_iter_bc - 3].op.arg == 2)
+    {
+        return NULL;
+    }
+
+    int unpack_count = 0;
+    int var0_slot = -1;
+    int var1_slot = -1;
+    Py_ssize_t scan_start_bc = -1;
+
+    int first_op = _PyOpcode_Deopt[instrs[body_start_bc].op.code];
+    int first_arg = instrs[body_start_bc].op.arg;
+    if (first_op == STORE_FAST) {
+        unpack_count = 1;
+        var0_slot = first_arg;
+        scan_start_bc = body_start_bc + 1;
+    }
+    else if (first_op == UNPACK_SEQUENCE && first_arg == 2) {
+        Py_ssize_t after_u = body_start_bc + 1 + _PyOpcode_Caches[UNPACK_SEQUENCE];
+        if (after_u >= end_for_bc) {
+            return NULL;
+        }
+        int uop = _PyOpcode_Deopt[instrs[after_u].op.code];
+        int uarg = instrs[after_u].op.arg;
+        if (uop == STORE_FAST_STORE_FAST) {
+            unpack_count = 2;
+            var0_slot = uarg >> 4;
+            var1_slot = uarg & 15;
+            scan_start_bc = after_u + 1;
+        }
+        else if (uop == STORE_FAST && after_u + 1 < end_for_bc &&
+                 _PyOpcode_Deopt[instrs[after_u + 1].op.code] == STORE_FAST)
+        {
+            unpack_count = 2;
+            var0_slot = uarg;
+            var1_slot = instrs[after_u + 1].op.arg;
+            scan_start_bc = after_u + 2;
+        }
+        else {
+            return NULL;
+        }
+        if (var0_slot == var1_slot) {
+            return NULL;
+        }
+    }
+    else {
+        return NULL;
+    }
+
+    if (var0_slot < 0 || var0_slot >= 16 || (unpack_count == 2 && (var1_slot < 0 || var1_slot >= 16))) {
+        return NULL;
+    }
+
+    int16_t bc_to_fop[193];
+    for (int i = 0; i <= 192; i++) {
+        bc_to_fop[i] = -1;
+    }
+
+    int n_ops = 0;
+    int n_pics = 0;
+    uint32_t used_mask = 0;
+    uint32_t written_mask = (1U << var0_slot) | ((unpack_count == 2) ? (1U << var1_slot) : 0U);
+    int var0_used = 0;
+    Py_ssize_t idx = scan_start_bc;
+    int ext_arg = 0;
+
+    while (idx < end_for_bc) {
+        bc_to_fop[idx - scan_start_bc] = (int16_t)n_ops;
+        int op = _PyOpcode_Deopt[instrs[idx].op.code];
+        int oparg = (ext_arg << 8) | instrs[idx].op.arg;
+        if (op == EXTENDED_ARG) {
+            ext_arg = oparg;
+            idx += 1;
+            continue;
+        }
+        ext_arg = 0;
+        Py_ssize_t next_idx = idx + 1 + _PyOpcode_Caches[op];
+
+        if (op == NOP || op == NOT_TAKEN) {
+            idx = next_idx;
+            continue;
+        }
+        if (n_ops >= LANG_MAX_FOR_OPS) {
+            return NULL;
+        }
+
+        _LangForOp *fop = &entry->ops[n_ops];
+        memset(fop, 0, sizeof(*fop));
+        fop->pic_idx = -1;
+        fop->jump_target = -1;
+
+        switch (op) {
+            case LOAD_FAST:
+            case LOAD_FAST_BORROW:
+                if (oparg < 0 || oparg >= 16) return NULL;
+                fop->op = LFOR_LOAD_FAST;
+                fop->arg = (int16_t)oparg;
+                used_mask |= (1U << oparg);
+                if (oparg == var0_slot) var0_used = 1;
+                n_ops++;
+                break;
+
+            case LOAD_FAST_LOAD_FAST:
+            case LOAD_FAST_BORROW_LOAD_FAST_BORROW:
+            {
+                if (n_ops + 2 > LANG_MAX_FOR_OPS) return NULL;
+                int s0 = oparg >> 4;
+                int s1 = oparg & 15;
+                fop->op = LFOR_LOAD_FAST;
+                fop->arg = (int16_t)s0;
+                n_ops++;
+                _LangForOp *fop2 = &entry->ops[n_ops++];
+                memset(fop2, 0, sizeof(*fop2));
+                fop2->op = LFOR_LOAD_FAST;
+                fop2->arg = (int16_t)s1;
+                fop2->pic_idx = -1;
+                fop2->jump_target = -1;
+                used_mask |= (1U << s0) | (1U << s1);
+                if (s0 == var0_slot || s1 == var0_slot) var0_used = 1;
+                break;
+            }
+
+            case STORE_FAST:
+                if (oparg < 0 || oparg >= 16 || oparg == var0_slot || oparg == var1_slot) {
+                    return NULL;
+                }
+                fop->op = LFOR_STORE_FAST;
+                fop->arg = (int16_t)oparg;
+                written_mask |= (1U << oparg);
+                n_ops++;
+                break;
+
+            case STORE_FAST_LOAD_FAST:
+            {
+                if (n_ops + 2 > LANG_MAX_FOR_OPS) return NULL;
+                int st = oparg >> 4;
+                int ld = oparg & 15;
+                if (st == var0_slot || st == var1_slot) return NULL;
+                fop->op = LFOR_STORE_FAST;
+                fop->arg = (int16_t)st;
+                written_mask |= (1U << st);
+                n_ops++;
+                _LangForOp *fop2 = &entry->ops[n_ops++];
+                memset(fop2, 0, sizeof(*fop2));
+                fop2->op = LFOR_LOAD_FAST;
+                fop2->arg = (int16_t)ld;
+                fop2->pic_idx = -1;
+                fop2->jump_target = -1;
+                used_mask |= (1U << ld);
+                if (ld == var0_slot) var0_used = 1;
+                break;
+            }
+
+            case LOAD_SMALL_INT:
+                fop->op = LFOR_LOAD_CONST_INT;
+                fop->c_int = oparg;
+                n_ops++;
+                break;
+
+            case LOAD_CONST:
+            {
+                if (oparg < 0 || oparg >= PyTuple_GET_SIZE(code->co_consts)) return NULL;
+                PyObject *c = PyTuple_GET_ITEM(code->co_consts, oparg);
+                if (_PyLong_CheckExactAndCompact(c)) {
+                    fop->op = LFOR_LOAD_CONST_INT;
+                    fop->c_int = (int64_t)_PyLong_CompactValue((PyLongObject *)c);
+                }
+                else if (PyFloat_CheckExact(c)) {
+                    fop->op = LFOR_LOAD_CONST_FLOAT;
+                    fop->c_float = PyFloat_AS_DOUBLE(c);
+                }
+                else {
+                    return NULL;
+                }
+                n_ops++;
+                break;
+            }
+
+            case UNARY_NEGATIVE:
+                fop->op = LFOR_UNARY_NEG;
+                n_ops++;
+                break;
+
+            case BINARY_OP:
+            {
+                if (!(oparg == NB_ADD || oparg == NB_SUBTRACT || oparg == NB_MULTIPLY ||
+                      oparg == NB_TRUE_DIVIDE || oparg == NB_FLOOR_DIVIDE || oparg == NB_REMAINDER ||
+                      oparg == NB_AND || oparg == NB_OR || oparg == NB_XOR ||
+                      oparg == NB_INPLACE_ADD || oparg == NB_INPLACE_SUBTRACT || oparg == NB_INPLACE_MULTIPLY ||
+                      oparg == NB_INPLACE_TRUE_DIVIDE || oparg == NB_INPLACE_FLOOR_DIVIDE || oparg == NB_INPLACE_REMAINDER ||
+                      oparg == NB_INPLACE_AND || oparg == NB_INPLACE_OR || oparg == NB_INPLACE_XOR))
+                {
+                    return NULL;
+                }
+                fop->op = LFOR_BINARY_OP;
+                fop->arg = (int16_t)oparg;
+                n_ops++;
+                break;
+            }
+
+            case COMPARE_OP:
+                fop->op = LFOR_COMPARE_OP;
+                fop->arg = (int16_t)(oparg >> 5);
+                n_ops++;
+                break;
+
+            case LOAD_ATTR:
+            {
+                int name_idx = oparg >> 1;
+                if (name_idx < 0 || name_idx >= PyTuple_GET_SIZE(code->co_names) ||
+                    n_pics >= LANG_MAX_FOR_PICS)
+                {
+                    return NULL;
+                }
+                PyObject *name_obj = PyTuple_GET_ITEM(code->co_names, name_idx);
+                if ((oparg & 1) == 0) {
+                    fop->op = LFOR_ATTR_OR_PROP;
+                    fop->pic_idx = (int8_t)(n_pics++);
+                    fop->obj = name_obj;
+                    n_ops++;
+                }
+                else {
+                    /* Must be immediately followed by CALL 0 */
+                    if (next_idx >= end_for_bc ||
+                        _PyOpcode_Deopt[instrs[next_idx].op.code] != CALL ||
+                        instrs[next_idx].op.arg != 0)
+                    {
+                        return NULL;
+                    }
+                    fop->op = LFOR_METHOD0;
+                    fop->pic_idx = (int8_t)(n_pics++);
+                    fop->obj = name_obj;
+                    n_ops++;
+                    next_idx = next_idx + 1 + _PyOpcode_Caches[CALL];
+                }
+                break;
+            }
+
+            case POP_JUMP_IF_FALSE:
+            case POP_JUMP_IF_TRUE:
+            case JUMP_FORWARD:
+            {
+                Py_ssize_t target_bc = next_idx + oparg;
+                if (target_bc <= idx || target_bc >= end_for_bc) {
+                    return NULL;
+                }
+                fop->op = (op == POP_JUMP_IF_FALSE) ? LFOR_JUMP_IF_FALSE
+                        : (op == POP_JUMP_IF_TRUE) ? LFOR_JUMP_IF_TRUE
+                        : LFOR_JUMP;
+                fop->jump_target = (int16_t)(target_bc - scan_start_bc);
+                n_ops++;
+                break;
+            }
+
+            case JUMP_BACKWARD:
+            case JUMP_BACKWARD_NO_INTERRUPT:
+            {
+                Py_ssize_t target_bc = next_idx - oparg;
+                if (target_bc != for_iter_bc) {
+                    return NULL;
+                }
+                fop->op = LFOR_NEXT_ITER;
+                n_ops++;
+                break;
+            }
+
+            default:
+                return NULL;
+        }
+        idx = next_idx;
+    }
+
+    if (n_ops == 0 || entry->ops[n_ops - 1].op != LFOR_NEXT_ITER) {
+        return NULL;
+    }
+
+    for (int i = 0; i < n_ops; i++) {
+        if (entry->ops[i].jump_target >= 0) {
+            int rel = entry->ops[i].jump_target;
+            if (rel > (int)(end_for_bc - scan_start_bc) || bc_to_fop[rel] < 0) {
+                return NULL;
+            }
+            entry->ops[i].jump_target = bc_to_fop[rel];
+        }
+    }
+
+    entry->unpack_count = (uint8_t)unpack_count;
+    entry->var0_used = (uint8_t)var0_used;
+    entry->var0_slot = (int16_t)var0_slot;
+    entry->var1_slot = (int16_t)var1_slot;
+    entry->used_locals_mask = used_mask;
+    entry->written_locals_mask = written_mask;
+    entry->n_ops = (uint8_t)n_ops;
+    entry->n_pics = (uint8_t)n_pics;
+    entry->kernel_kind = LFOR_KERNEL_GENERAL;
+    entry->acc_slot = -1;
+
+    if (unpack_count == 2) {
+        if (n_ops == 5 &&
+            entry->ops[0].op == LFOR_LOAD_FAST &&
+            entry->ops[1].op == LFOR_LOAD_FAST && entry->ops[1].arg == var1_slot &&
+            entry->ops[2].op == LFOR_BINARY_OP &&
+            (entry->ops[2].arg == NB_ADD || entry->ops[2].arg == NB_INPLACE_ADD) &&
+            entry->ops[3].op == LFOR_STORE_FAST && entry->ops[3].arg == entry->ops[0].arg &&
+            entry->ops[4].op == LFOR_NEXT_ITER)
+        {
+            entry->kernel_kind = LFOR_KERNEL_ACC_ADD_V1;
+            entry->acc_slot = (int8_t)entry->ops[0].arg;
+        }
+        else if (n_ops == 7 &&
+                 entry->ops[0].op == LFOR_LOAD_FAST &&
+                 entry->ops[1].op == LFOR_LOAD_FAST && entry->ops[1].arg == var0_slot &&
+                 entry->ops[2].op == LFOR_LOAD_FAST && entry->ops[2].arg == var1_slot &&
+                 entry->ops[3].op == LFOR_BINARY_OP &&
+                 (entry->ops[3].arg == NB_ADD || entry->ops[3].arg == NB_SUBTRACT || entry->ops[3].arg == NB_MULTIPLY) &&
+                 entry->ops[4].op == LFOR_BINARY_OP &&
+                 (entry->ops[4].arg == NB_ADD || entry->ops[4].arg == NB_INPLACE_ADD) &&
+                 entry->ops[5].op == LFOR_STORE_FAST && entry->ops[5].arg == entry->ops[0].arg &&
+                 entry->ops[6].op == LFOR_NEXT_ITER)
+        {
+            entry->kernel_kind = LFOR_KERNEL_ACC_V0_OP_V1;
+            entry->kernel_op = (uint8_t)entry->ops[3].arg;
+            entry->acc_slot = (int8_t)entry->ops[0].arg;
+        }
+    }
+
+    entry->status = 1;
+    return entry;
+}
+
+typedef enum {
+    LVAL_UNINIT = 0,
+    LVAL_INT = 1,
+    LVAL_FLOAT = 2,
+    LVAL_OBJ = 3,
+} _LangValKind;
+
+typedef struct {
+    uint8_t kind;
+    uint8_t dirty;
+    int64_t i;
+    double f;
+    PyObject *obj;
+} _LangVal;
+
+static inline void
+lang_val_from_obj(_LangVal *v, PyObject *o, uint8_t dirty)
+{
+    v->dirty = dirty;
+    v->obj = o;
+    if (_PyLong_CheckExactAndCompact(o)) {
+        v->kind = LVAL_INT;
+        v->i = (int64_t)_PyLong_CompactValue((PyLongObject *)o);
+    }
+    else if (PyFloat_CheckExact(o)) {
+        v->kind = LVAL_FLOAT;
+        v->f = PyFloat_AS_DOUBLE(o);
+    }
+    else {
+        v->kind = LVAL_OBJ;
+    }
+}
+
+static inline int
+lang_for_eval_pic_scalar(_LangForLoopPlan *plan, const _LangForOp *fop,
+                         PyObject *owner, _LangVal *out_val)
+{
+    PyTypeObject *tp = Py_TYPE(owner);
+    uintptr_t tp_ptr = (uintptr_t)tp;
+    uint32_t ver = tp->tp_version_tag;
+    _LangPICSlot *slots = plan->pics[fop->pic_idx];
+    int n = plan->pic_n_slots[fop->pic_idx];
+    _LangPICSlot *hit = NULL;
+    for (int i = 0; i < n; i++) {
+        if (slots[i].tp_ptr == tp_ptr && slots[i].tp_version == ver) {
+            hit = &slots[i];
+            break;
+        }
+    }
+    if (hit == NULL && ver != 0 && n < LANG_PIC_MAX_SLOTS) {
+        if (lang_pic_populate_slot(&slots[n], owner, tp, fop->obj)) {
+            hit = &slots[n];
+            plan->pic_n_slots[fop->pic_idx] = (uint8_t)(n + 1);
+        }
+    }
+    if (hit == NULL) {
+        return 0;
+    }
+    if (fop->op == LFOR_ATTR_OR_PROP) {
+        if (hit->kind == LANG_PIC_INLINE_VALUE && _PyObject_InlineValues(owner)->valid) {
+            PyObject *res = *(PyObject *const *)((const char *)owner + hit->offset_or_index);
+            if (res == NULL) {
+                return 0;
+            }
+            lang_val_from_obj(out_val, res, 0);
+            return 1;
+        }
+        if (hit->kind == LANG_PIC_MEMBER_SLOT && hit->guard_split_ix == 1) {
+            PyMemberDef *dmem = (PyMemberDef *)hit->offset_or_index;
+            PyObject *res = *(PyObject *const *)((const char *)owner + dmem->offset);
+            if (res == NULL) {
+                return 0;
+            }
+            lang_val_from_obj(out_val, res, 0);
+            return 1;
+        }
+        if (hit->kind == LANG_PIC_PROPERTY && hit->plan != NULL) {
+            _LangLambdaPlan *lplan = (_LangLambdaPlan *)hit->plan;
+            int is_f = 0;
+            int64_t ival = 0;
+            double fval = 0.0;
+            if (lang_try_eval_scalar_rpn(&lplan->prog, owner, NULL, &is_f, &ival, &fval)) {
+                out_val->kind = is_f ? LVAL_FLOAT : LVAL_INT;
+                out_val->dirty = 1;
+                out_val->i = ival;
+                out_val->f = fval;
+                out_val->obj = NULL;
+                return 1;
+            }
+        }
+        return 0;
+    }
+    if (fop->op == LFOR_METHOD0) {
+        if (hit->kind == LANG_PIC_METHOD && hit->plan != NULL) {
+            if (hit->guard_split_ix == -2 ||
+                (_PyObject_GetManagedDict(owner) == NULL &&
+                 _PyObject_InlineValues(owner)->valid &&
+                 (hit->guard_split_ix == -1 ||
+                  *(PyObject *const *)((const char *)owner + hit->offset_or_index) == NULL)))
+            {
+                _LangLambdaPlan *lplan = (_LangLambdaPlan *)hit->plan;
+                int is_f = 0;
+                int64_t ival = 0;
+                double fval = 0.0;
+                if (lang_try_eval_scalar_rpn(&lplan->prog, owner, NULL, &is_f, &ival, &fval)) {
+                    out_val->kind = is_f ? LVAL_FLOAT : LVAL_INT;
+                    out_val->dirty = 1;
+                    out_val->i = ival;
+                    out_val->f = fval;
+                    out_val->obj = NULL;
+                    return 1;
+                }
+            }
+        }
+        return 0;
+    }
+    return 0;
+}
+
+static inline int
+lang_for_exec_body(_LangForLoopPlan *plan, _LangVal *regs)
+{
+    _LangVal stk[8];
+    int sp = 0;
+    int pc = 0;
+    int n_ops = plan->n_ops;
+    int undo_slots[4];
+    _LangVal undo_vals[4];
+    int n_undo = 0;
+
+    while (pc < n_ops) {
+        const _LangForOp *fop = &plan->ops[pc++];
+        switch (fop->op) {
+            case LFOR_LOAD_FAST:
+                if (sp >= 8 || regs[fop->arg].kind == LVAL_UNINIT) {
+                    goto fail_undo;
+                }
+                stk[sp++] = regs[fop->arg];
+                break;
+
+            case LFOR_STORE_FAST:
+                if (sp < 1) {
+                    goto fail_undo;
+                }
+                if (n_undo < 4) {
+                    undo_slots[n_undo] = fop->arg;
+                    undo_vals[n_undo] = regs[fop->arg];
+                    n_undo++;
+                }
+                regs[fop->arg] = stk[--sp];
+                regs[fop->arg].dirty = 1;
+                break;
+
+            case LFOR_LOAD_CONST_INT:
+                if (sp >= 8) {
+                    goto fail_undo;
+                }
+                stk[sp].kind = LVAL_INT;
+                stk[sp].dirty = 1;
+                stk[sp].i = fop->c_int;
+                stk[sp].obj = NULL;
+                sp++;
+                break;
+
+            case LFOR_LOAD_CONST_FLOAT:
+                if (sp >= 8) {
+                    goto fail_undo;
+                }
+                stk[sp].kind = LVAL_FLOAT;
+                stk[sp].dirty = 1;
+                stk[sp].f = fop->c_float;
+                stk[sp].obj = NULL;
+                sp++;
+                break;
+
+            case LFOR_UNARY_NEG:
+                if (sp < 1) {
+                    goto fail_undo;
+                }
+                if (stk[sp - 1].kind == LVAL_INT) {
+                    if (stk[sp - 1].i == INT64_MIN) {
+                        goto fail_undo;
+                    }
+                    stk[sp - 1].i = -stk[sp - 1].i;
+                    stk[sp - 1].obj = NULL;
+                }
+                else if (stk[sp - 1].kind == LVAL_FLOAT) {
+                    stk[sp - 1].f = -stk[sp - 1].f;
+                    stk[sp - 1].obj = NULL;
+                }
+                else {
+                    goto fail_undo;
+                }
+                break;
+
+            case LFOR_ATTR_OR_PROP:
+            case LFOR_METHOD0:
+            {
+                if (sp < 1 || stk[sp - 1].obj == NULL) {
+                    goto fail_undo;
+                }
+                PyObject *owner = stk[sp - 1].obj;
+                if (!lang_for_eval_pic_scalar(plan, fop, owner, &stk[sp - 1])) {
+                    goto fail_undo;
+                }
+                break;
+            }
+
+            case LFOR_BINARY_OP:
+            {
+                if (sp < 2) {
+                    goto fail_undo;
+                }
+                sp--;
+                _LangVal *lhs = &stk[sp - 1];
+                _LangVal *rhs = &stk[sp];
+                int nb = fop->arg;
+                if (lhs->kind == LVAL_INT && rhs->kind == LVAL_INT &&
+                    nb != NB_TRUE_DIVIDE && nb != NB_INPLACE_TRUE_DIVIDE)
+                {
+                    int64_t a = lhs->i;
+                    int64_t b = rhs->i;
+                    __int128 r128;
+                    switch (nb) {
+                        case NB_ADD:
+                        case NB_INPLACE_ADD:
+                            r128 = (__int128)a + (__int128)b;
+                            break;
+                        case NB_SUBTRACT:
+                        case NB_INPLACE_SUBTRACT:
+                            r128 = (__int128)a - (__int128)b;
+                            break;
+                        case NB_MULTIPLY:
+                        case NB_INPLACE_MULTIPLY:
+                            r128 = (__int128)a * (__int128)b;
+                            break;
+                        case NB_FLOOR_DIVIDE:
+                        case NB_INPLACE_FLOOR_DIVIDE:
+                            if (b == 0 || (a == INT64_MIN && b == -1)) {
+                                goto fail_undo;
+                            }
+                            {
+                                int64_t q = a / b;
+                                int64_t rem = a % b;
+                                if (rem != 0 && ((a < 0) ^ (b < 0))) {
+                                    q--;
+                                }
+                                r128 = q;
+                            }
+                            break;
+                        case NB_REMAINDER:
+                        case NB_INPLACE_REMAINDER:
+                            if (b == 0 || (a == INT64_MIN && b == -1)) {
+                                goto fail_undo;
+                            }
+                            {
+                                int64_t rem = a % b;
+                                if (rem != 0 && ((a < 0) ^ (b < 0))) {
+                                    rem += b;
+                                }
+                                r128 = rem;
+                            }
+                            break;
+                        case NB_AND:
+                        case NB_INPLACE_AND:
+                            r128 = a & b;
+                            break;
+                        case NB_OR:
+                        case NB_INPLACE_OR:
+                            r128 = a | b;
+                            break;
+                        case NB_XOR:
+                        case NB_INPLACE_XOR:
+                            r128 = a ^ b;
+                            break;
+                        default:
+                            goto fail_undo;
+                    }
+                    if (r128 < (__int128)PY_SSIZE_T_MIN || r128 > (__int128)PY_SSIZE_T_MAX) {
+                        goto fail_undo;
+                    }
+                    lhs->i = (int64_t)r128;
+                    lhs->obj = NULL;
+                }
+                else if ((lhs->kind == LVAL_INT || lhs->kind == LVAL_FLOAT) &&
+                         (rhs->kind == LVAL_INT || rhs->kind == LVAL_FLOAT))
+                {
+                    double da = (lhs->kind == LVAL_FLOAT) ? lhs->f : (double)lhs->i;
+                    double db = (rhs->kind == LVAL_FLOAT) ? rhs->f : (double)rhs->i;
+                    double dr;
+                    switch (nb) {
+                        case NB_ADD:
+                        case NB_INPLACE_ADD:
+                            dr = da + db;
+                            break;
+                        case NB_SUBTRACT:
+                        case NB_INPLACE_SUBTRACT:
+                            dr = da - db;
+                            break;
+                        case NB_MULTIPLY:
+                        case NB_INPLACE_MULTIPLY:
+                            dr = da * db;
+                            break;
+                        case NB_TRUE_DIVIDE:
+                        case NB_INPLACE_TRUE_DIVIDE:
+                            if (db == 0.0) {
+                                goto fail_undo;
+                            }
+                            dr = da / db;
+                            break;
+                        default:
+                            goto fail_undo;
+                    }
+                    lhs->kind = LVAL_FLOAT;
+                    lhs->f = dr;
+                    lhs->obj = NULL;
+                }
+                else {
+                    goto fail_undo;
+                }
+                break;
+            }
+
+            case LFOR_COMPARE_OP:
+            {
+                if (sp < 2) {
+                    goto fail_undo;
+                }
+                sp--;
+                _LangVal *lhs = &stk[sp - 1];
+                _LangVal *rhs = &stk[sp];
+                int cmp_op = fop->arg;
+                int r;
+                if (lhs->kind == LVAL_INT && rhs->kind == LVAL_INT) {
+                    r = lang_cmp_int_scalar((Py_ssize_t)lhs->i, (Py_ssize_t)rhs->i, cmp_op);
+                }
+                else if ((lhs->kind == LVAL_INT || lhs->kind == LVAL_FLOAT) &&
+                         (rhs->kind == LVAL_INT || rhs->kind == LVAL_FLOAT))
+                {
+                    double da = (lhs->kind == LVAL_FLOAT) ? lhs->f : (double)lhs->i;
+                    double db = (rhs->kind == LVAL_FLOAT) ? rhs->f : (double)rhs->i;
+                    switch (cmp_op) {
+                        case Py_LT: r = da < db; break;
+                        case Py_LE: r = da <= db; break;
+                        case Py_EQ: r = da == db; break;
+                        case Py_NE: r = da != db; break;
+                        case Py_GT: r = da > db; break;
+                        case Py_GE: r = da >= db; break;
+                        default: goto fail_undo;
+                    }
+                }
+                else {
+                    goto fail_undo;
+                }
+                lhs->kind = LVAL_INT;
+                lhs->i = r;
+                lhs->obj = NULL;
+                break;
+            }
+
+            case LFOR_JUMP_IF_FALSE:
+            case LFOR_JUMP_IF_TRUE:
+            {
+                if (sp < 1 || stk[sp - 1].kind != LVAL_INT) {
+                    goto fail_undo;
+                }
+                int cond = (stk[--sp].i != 0);
+                if ((fop->op == LFOR_JUMP_IF_TRUE) ? cond : !cond) {
+                    pc = fop->jump_target;
+                }
+                break;
+            }
+
+            case LFOR_JUMP:
+                pc = fop->jump_target;
+                break;
+
+            case LFOR_NEXT_ITER:
+                if (sp == 0) {
+                    return 1;
+                }
+                goto fail_undo;
+
+            default:
+                goto fail_undo;
+        }
+    }
+fail_undo:
+    for (int u = n_undo - 1; u >= 0; u--) {
+        regs[undo_slots[u]] = undo_vals[u];
+    }
+    return 0;
+}
+
+static inline int
+lang_for_commit_regs(_PyInterpreterFrame *frame, int nlocals, const _LangVal *regs)
+{
+    for (int r = 0; r < nlocals; r++) {
+        if (!regs[r].dirty) {
+            continue;
+        }
+        PyObject *boxed = NULL;
+        if (regs[r].obj != NULL) {
+            boxed = Py_NewRef(regs[r].obj);
+        }
+        else if (regs[r].kind == LVAL_INT) {
+            boxed = long_from_stwodigits_fast((stwodigits)regs[r].i);
+        }
+        else if (regs[r].kind == LVAL_FLOAT) {
+            boxed = float_from_double_fast(regs[r].f);
+        }
+        if (boxed == NULL) {
+            PyErr_Clear();
+            return 0;
+        }
+        _PyStackRef old_ref = frame->localsplus[r];
+        frame->localsplus[r] = PyStackRef_FromPyObjectSteal(boxed);
+        PyStackRef_XCLOSE(old_ref);
+    }
+    return 1;
+}
+
+int
+_PyEval_CanBulkForIter(PyCodeObject *code, Py_ssize_t for_iter_bc, int oparg)
+{
+    if (!_Py_lang_opt_enabled || code == NULL || for_iter_bc < 0 || for_iter_bc >= Py_SIZE(code)) {
+        return 0;
+    }
+    const _Py_CODEUNIT *instrs = _PyCode_CODE(code);
+    if (for_iter_bc >= 4 &&
+        _PyOpcode_Deopt[instrs[for_iter_bc - 2].op.code] == GET_ITER &&
+        _PyOpcode_Deopt[instrs[for_iter_bc - 3].op.code] == SWAP &&
+        instrs[for_iter_bc - 3].op.arg == 2 &&
+        _PyOpcode_Deopt[instrs[for_iter_bc - 4].op.code] == BUILD_LIST)
+    {
+        return 1;
+    }
+    if (oparg == 12 && for_iter_bc + 14 < Py_SIZE(code) &&
+        _PyOpcode_Deopt[instrs[for_iter_bc + 2].op.code] == TO_BOOL &&
+        _PyOpcode_Deopt[instrs[for_iter_bc + 11].op.code] == POP_ITER &&
+        _PyOpcode_Deopt[instrs[for_iter_bc + 14].op.code] == END_FOR)
+    {
+        return 1;
+    }
+    return lang_get_for_loop_plan(code, for_iter_bc, oparg) != NULL;
+}
+
+int
+_PyEval_TryBulkForLoop(PyThreadState *tstate, _PyInterpreterFrame *frame,
+                       const void *this_instr_v, int oparg,
+                       void *iter_p_v, void *null_or_index_p_v)
+{
+    if (!_Py_lang_opt_enabled || tstate->c_tracefunc || tstate->c_profilefunc) {
+        return 0;
+    }
+    const _Py_CODEUNIT *this_instr = (const _Py_CODEUNIT *)this_instr_v;
+    _PyStackRef *iter_p = (_PyStackRef *)iter_p_v;
+    _PyStackRef *null_or_index_p = (_PyStackRef *)null_or_index_p_v;
+
+    PyCodeObject *code = _PyFrame_GetCode(frame);
+    Py_ssize_t for_iter_bc = this_instr - _PyCode_CODE(code);
+    if (for_iter_bc < 0 || for_iter_bc >= Py_SIZE(code)) {
+        return 0;
+    }
+
+    _LangForLoopPlan *plan = lang_get_for_loop_plan(code, for_iter_bc, oparg);
+    if (plan == NULL) {
+        return 0;
+    }
+
+    int nlocals = code->co_nlocalsplus;
+    _LangVal regs[16];
+    for (int r = 0; r < nlocals; r++) {
+        _PyStackRef sref = frame->localsplus[r];
+        if (PyStackRef_IsNull(sref)) {
+            regs[r].kind = LVAL_UNINIT;
+            regs[r].dirty = 0;
+            regs[r].obj = NULL;
+        }
+        else {
+            PyObject *o = PyStackRef_AsPyObjectBorrow(sref);
+            lang_val_from_obj(&regs[r], o, 0);
+            if (r != plan->var0_slot && r != plan->var1_slot &&
+                (plan->written_locals_mask & (1U << r)) &&
+                regs[r].kind == LVAL_OBJ)
+            {
+                return 0;
+            }
+        }
+    }
+
+    PyObject *iter_obj = PyStackRef_AsPyObjectBorrow(*iter_p);
+    _PyStackRef idx_sref = *null_or_index_p;
+    int v0 = plan->var0_slot;
+    int v1 = plan->var1_slot;
+
+    if (plan->unpack_count == 1) {
+        PyObject **items = NULL;
+        Py_ssize_t start_idx = 0;
+        Py_ssize_t total_len = 0;
+        _PyListIterObject *lit = NULL;
+        _PyTupleIterObject *tit = NULL;
+        _PyRangeIterObject *rit = NULL;
+        int is_range = 0;
+        int is_virtual = 0;
+
+        if (PyStackRef_IsTaggedInt(idx_sref)) {
+            is_virtual = 1;
+            start_idx = PyStackRef_UntagInt(idx_sref);
+            if (PyList_CheckExact(iter_obj)) {
+                items = ((PyListObject *)iter_obj)->ob_item;
+                total_len = PyList_GET_SIZE(iter_obj);
+            }
+            else if (PyTuple_CheckExact(iter_obj)) {
+                items = ((PyTupleObject *)iter_obj)->ob_item;
+                total_len = PyTuple_GET_SIZE(iter_obj);
+            }
+            else {
+                return 0;
+            }
+        }
+        else if (Py_IS_TYPE(iter_obj, &PyListIter_Type)) {
+            lit = (_PyListIterObject *)iter_obj;
+            if (lit->it_seq != NULL && lit->it_index >= 0) {
+                items = lit->it_seq->ob_item;
+                start_idx = lit->it_index;
+                total_len = PyList_GET_SIZE(lit->it_seq);
+            }
+        }
+        else if (Py_IS_TYPE(iter_obj, &PyTupleIter_Type)) {
+            tit = (_PyTupleIterObject *)iter_obj;
+            if (tit->it_seq != NULL) {
+                items = tit->it_seq->ob_item;
+                start_idx = tit->it_index;
+                total_len = PyTuple_GET_SIZE(tit->it_seq);
+            }
+        }
+        else if (Py_IS_TYPE(iter_obj, &PyRangeIter_Type)) {
+            rit = (_PyRangeIterObject *)iter_obj;
+            is_range = 1;
+            start_idx = 0;
+            total_len = rit->len;
+        }
+        else {
+            return 0;
+        }
+
+        if (total_len <= start_idx) {
+            return 0;
+        }
+
+        long r_cur = is_range ? rit->start : 0;
+        long r_step = is_range ? rit->step : 0;
+
+        for (Py_ssize_t i = start_idx; i < total_len; i++) {
+            _LangVal prev_v0 = regs[v0];
+            if (is_range) {
+                regs[v0].kind = LVAL_INT;
+                regs[v0].dirty = 1;
+                regs[v0].i = r_cur;
+                regs[v0].obj = NULL;
+            }
+            else {
+                lang_val_from_obj(&regs[v0], items[i], 1);
+            }
+
+            if (!lang_for_exec_body(plan, regs)) {
+                regs[v0] = prev_v0;
+                if (i > start_idx) {
+                    lang_for_commit_regs(frame, nlocals, regs);
+                    if (is_virtual) *null_or_index_p = PyStackRef_TagInt(i);
+                    else if (lit != NULL) lit->it_index = i;
+                    else if (tit != NULL) tit->it_index = i;
+                    else if (rit != NULL) {
+                        rit->start = r_cur;
+                        rit->len = total_len - i;
+                    }
+                }
+                return 0;
+            }
+            if (is_range) {
+                r_cur += r_step;
+            }
+        }
+
+        if (!lang_for_commit_regs(frame, nlocals, regs)) {
+            return 0;
+        }
+        if (is_virtual) {
+            *null_or_index_p = PyStackRef_TagInt(-1);
+        }
+        else if (lit != NULL) {
+            lit->it_index = -1;
+            Py_CLEAR(lit->it_seq);
+        }
+        else if (tit != NULL) {
+            tit->it_index = total_len;
+            Py_CLEAR(tit->it_seq);
+        }
+        else if (rit != NULL) {
+            rit->start = r_cur;
+            rit->len = 0;
+        }
+        return 1;
+    }
+
+    /* unpack_count == 2 */
+    if (!PyStackRef_IsNull(idx_sref)) {
+        return 0;
+    }
+
+    PyTypeObject *tp = Py_TYPE(iter_obj);
+    if (tp == &PyEnum_Type) {
+        _LangEnumObject *en = (_LangEnumObject *)iter_obj;
+        PyObject *sit = en->en_sit;
+        if (sit == NULL || en->en_index < 0 || en->en_index > PY_SSIZE_T_MAX - 1000000) {
+            return 0;
+        }
+        PyObject **items = NULL;
+        Py_ssize_t start_idx = 0;
+        Py_ssize_t total_len = 0;
+        _PyListIterObject *lit = NULL;
+        _PyTupleIterObject *tit = NULL;
+        _PyRangeIterObject *rit = NULL;
+        int is_range = 0;
+
+        if (Py_IS_TYPE(sit, &PyListIter_Type)) {
+            lit = (_PyListIterObject *)sit;
+            if (lit->it_seq != NULL && lit->it_index >= 0) {
+                items = lit->it_seq->ob_item;
+                start_idx = lit->it_index;
+                total_len = PyList_GET_SIZE(lit->it_seq);
+            }
+        }
+        else if (Py_IS_TYPE(sit, &PyTupleIter_Type)) {
+            tit = (_PyTupleIterObject *)sit;
+            if (tit->it_seq != NULL) {
+                items = tit->it_seq->ob_item;
+                start_idx = tit->it_index;
+                total_len = PyTuple_GET_SIZE(tit->it_seq);
+            }
+        }
+        else if (Py_IS_TYPE(sit, &PyRangeIter_Type)) {
+            rit = (_PyRangeIterObject *)sit;
+            is_range = 1;
+            start_idx = 0;
+            total_len = rit->len;
+        }
+        else {
+            return 0;
+        }
+
+        Py_ssize_t rem_len = total_len - start_idx;
+        if (rem_len <= 0) {
+            return 0;
+        }
+        long r_cur = is_range ? rit->start : 0;
+        long r_step = is_range ? rit->step : 0;
+        Py_ssize_t en_cur = en->en_index;
+
+        if (!is_range && plan->kernel_kind == LFOR_KERNEL_ACC_V0_OP_V1 &&
+            regs[plan->acc_slot].kind == LVAL_INT)
+        {
+            __int128 acc = regs[plan->acc_slot].i;
+            uint8_t kop = plan->kernel_op;
+            int all_ok = 1;
+            for (Py_ssize_t step = 0; step < rem_len; step++) {
+                PyObject *it_o = items[start_idx + step];
+                if (!_PyLong_CheckExactAndCompact(it_o)) {
+                    all_ok = 0;
+                    break;
+                }
+                __int128 a = (__int128)(en_cur + step);
+                __int128 b = _PyLong_CompactValue((PyLongObject *)it_o);
+                acc += (kop == NB_ADD) ? (a + b) : (kop == NB_SUBTRACT) ? (a - b) : (a * b);
+            }
+            if (all_ok && acc >= (__int128)PY_SSIZE_T_MIN && acc <= (__int128)PY_SSIZE_T_MAX) {
+                regs[v0].kind = LVAL_INT;
+                regs[v0].dirty = 1;
+                regs[v0].i = (int64_t)(en_cur + rem_len - 1);
+                regs[v0].obj = NULL;
+                lang_val_from_obj(&regs[v1], items[start_idx + rem_len - 1], 1);
+                regs[plan->acc_slot].kind = LVAL_INT;
+                regs[plan->acc_slot].dirty = 1;
+                regs[plan->acc_slot].i = (int64_t)acc;
+                regs[plan->acc_slot].obj = NULL;
+                if (!lang_for_commit_regs(frame, nlocals, regs)) {
+                    return 0;
+                }
+                en->en_index = en_cur + rem_len;
+                if (lit != NULL) {
+                    lit->it_index = -1;
+                    Py_CLEAR(lit->it_seq);
+                }
+                else if (tit != NULL) {
+                    tit->it_index = total_len;
+                    Py_CLEAR(tit->it_seq);
+                }
+                return 1;
+            }
+        }
+
+        for (Py_ssize_t step = 0; step < rem_len; step++) {
+            _LangVal prev_v0 = regs[v0];
+            _LangVal prev_v1 = regs[v1];
+
+            regs[v0].kind = LVAL_INT;
+            regs[v0].dirty = 1;
+            regs[v0].i = (int64_t)(en_cur + step);
+            regs[v0].obj = NULL;
+
+            if (is_range) {
+                regs[v1].kind = LVAL_INT;
+                regs[v1].dirty = 1;
+                regs[v1].i = r_cur;
+                regs[v1].obj = NULL;
+            }
+            else {
+                lang_val_from_obj(&regs[v1], items[start_idx + step], 1);
+            }
+
+            if (!lang_for_exec_body(plan, regs)) {
+                regs[v0] = prev_v0;
+                regs[v1] = prev_v1;
+                if (step > 0) {
+                    lang_for_commit_regs(frame, nlocals, regs);
+                    en->en_index = en_cur + step;
+                    if (lit != NULL) lit->it_index = start_idx + step;
+                    else if (tit != NULL) tit->it_index = start_idx + step;
+                    else if (rit != NULL) {
+                        rit->start = r_cur;
+                        rit->len = rem_len - step;
+                    }
+                }
+                return 0;
+            }
+            if (is_range) {
+                r_cur += r_step;
+            }
+        }
+
+        if (!lang_for_commit_regs(frame, nlocals, regs)) {
+            return 0;
+        }
+        en->en_index = en_cur + rem_len;
+        if (lit != NULL) {
+            lit->it_index = -1;
+            Py_CLEAR(lit->it_seq);
+        }
+        else if (tit != NULL) {
+            tit->it_index = total_len;
+            Py_CLEAR(tit->it_seq);
+        }
+        else if (rit != NULL) {
+            rit->start = r_cur;
+            rit->len = 0;
+        }
+        return 1;
+    }
+
+    if (tp == &PyDictIterItem_Type) {
+        _LangDictIterObject *di = (_LangDictIterObject *)iter_obj;
+        PyDictObject *d = di->di_dict;
+        if (d == NULL || di->di_used != d->ma_used || _PyDict_HasSplitTable(d) || di->len <= 0) {
+            return 0;
+        }
+        Py_ssize_t pos = di->di_pos;
+        Py_ssize_t n_entries = d->ma_keys->dk_nentries;
+        int is_unicode = DK_IS_UNICODE(d->ma_keys);
+        Py_ssize_t rem_len = di->len;
+        Py_ssize_t step = 0;
+        PyObject *last_k = NULL;
+
+        if (plan->kernel_kind == LFOR_KERNEL_ACC_ADD_V1 &&
+            regs[plan->acc_slot].kind == LVAL_INT)
+        {
+            __int128 acc = regs[plan->acc_slot].i;
+            PyObject *last_v = NULL;
+            Py_ssize_t f_pos = pos;
+            Py_ssize_t f_step = 0;
+            int all_ok = 1;
+            if (is_unicode) {
+                PyDictUnicodeEntry *ep = &DK_UNICODE_ENTRIES(d->ma_keys)[f_pos];
+                for (; f_pos < n_entries && f_step < rem_len; f_pos++, ep++) {
+                    if (ep->me_value == NULL) continue;
+                    if (!_PyLong_CheckExactAndCompact(ep->me_value)) {
+                        all_ok = 0;
+                        break;
+                    }
+                    acc += _PyLong_CompactValue((PyLongObject *)ep->me_value);
+                    last_k = ep->me_key;
+                    last_v = ep->me_value;
+                    f_step++;
+                }
+            }
+            else {
+                PyDictKeyEntry *ep = &DK_ENTRIES(d->ma_keys)[f_pos];
+                for (; f_pos < n_entries && f_step < rem_len; f_pos++, ep++) {
+                    if (ep->me_value == NULL) continue;
+                    if (!_PyLong_CheckExactAndCompact(ep->me_value)) {
+                        all_ok = 0;
+                        break;
+                    }
+                    acc += _PyLong_CompactValue((PyLongObject *)ep->me_value);
+                    last_k = ep->me_key;
+                    last_v = ep->me_value;
+                    f_step++;
+                }
+            }
+            if (all_ok && f_step == rem_len && last_k != NULL &&
+                acc >= (__int128)PY_SSIZE_T_MIN && acc <= (__int128)PY_SSIZE_T_MAX)
+            {
+                lang_val_from_obj(&regs[v0], last_k, 1);
+                lang_val_from_obj(&regs[v1], last_v, 1);
+                regs[plan->acc_slot].kind = LVAL_INT;
+                regs[plan->acc_slot].dirty = 1;
+                regs[plan->acc_slot].i = (int64_t)acc;
+                regs[plan->acc_slot].obj = NULL;
+                if (!lang_for_commit_regs(frame, nlocals, regs)) {
+                    return 0;
+                }
+                di->di_pos = f_pos;
+                di->len = 0;
+                di->di_dict = NULL;
+                Py_DECREF(d);
+                return 1;
+            }
+        }
+
+        while (step < rem_len) {
+            Py_ssize_t prev_pos = pos;
+            PyObject *key = NULL;
+            PyObject *val = NULL;
+            if (is_unicode) {
+                PyDictUnicodeEntry *ep = &DK_UNICODE_ENTRIES(d->ma_keys)[pos];
+                while (pos < n_entries && ep->me_value == NULL) {
+                    ep++;
+                    pos++;
+                }
+                if (pos >= n_entries) {
+                    break;
+                }
+                key = ep->me_key;
+                val = ep->me_value;
+            }
+            else {
+                PyDictKeyEntry *ep = &DK_ENTRIES(d->ma_keys)[pos];
+                while (pos < n_entries && ep->me_value == NULL) {
+                    ep++;
+                    pos++;
+                }
+                if (pos >= n_entries) {
+                    break;
+                }
+                key = ep->me_key;
+                val = ep->me_value;
+            }
+
+            _LangVal prev_v0 = regs[v0];
+            _LangVal prev_v1 = regs[v1];
+
+            last_k = key;
+            if (plan->var0_used) {
+                lang_val_from_obj(&regs[v0], key, 1);
+            }
+            lang_val_from_obj(&regs[v1], val, 1);
+
+            if (!lang_for_exec_body(plan, regs)) {
+                regs[v0] = prev_v0;
+                regs[v1] = prev_v1;
+                if (step > 0) {
+                    lang_for_commit_regs(frame, nlocals, regs);
+                    di->di_pos = prev_pos;
+                    di->len -= step;
+                }
+                return 0;
+            }
+            pos++;
+            step++;
+        }
+
+        if (step != rem_len || last_k == NULL) {
+            return 0;
+        }
+        if (!plan->var0_used) {
+            lang_val_from_obj(&regs[v0], last_k, 1);
+        }
+        if (!lang_for_commit_regs(frame, nlocals, regs)) {
+            return 0;
+        }
+        di->di_pos = pos;
+        di->len = 0;
+        di->di_dict = NULL;
+        Py_DECREF(d);
+        return 1;
+    }
+
+    if (tp == &PyZip_Type) {
+        _LangZipObject *lz = (_LangZipObject *)iter_obj;
+        if (lz->tuplesize != 2 || lz->strict) {
+            return 0;
+        }
+        PyObject *it0 = PyTuple_GET_ITEM(lz->ittuple, 0);
+        PyObject *it1 = PyTuple_GET_ITEM(lz->ittuple, 1);
+        if (!(Py_IS_TYPE(it0, &PyListIter_Type) || Py_IS_TYPE(it0, &PyTupleIter_Type)) ||
+            !(Py_IS_TYPE(it1, &PyListIter_Type) || Py_IS_TYPE(it1, &PyTupleIter_Type)))
+        {
+            return 0;
+        }
+        int is_list0 = Py_IS_TYPE(it0, &PyListIter_Type);
+        int is_list1 = Py_IS_TYPE(it1, &PyListIter_Type);
+        _PyListIterObject *lit0 = (_PyListIterObject *)it0;
+        _PyTupleIterObject *tit0 = (_PyTupleIterObject *)it0;
+        _PyListIterObject *lit1 = (_PyListIterObject *)it1;
+        _PyTupleIterObject *tit1 = (_PyTupleIterObject *)it1;
+        PyObject *seq0 = is_list0 ? (PyObject *)lit0->it_seq : (PyObject *)tit0->it_seq;
+        PyObject *seq1 = is_list1 ? (PyObject *)lit1->it_seq : (PyObject *)tit1->it_seq;
+        if (seq0 == NULL || seq1 == NULL ||
+            (is_list0 && lit0->it_index < 0) ||
+            (is_list1 && lit1->it_index < 0))
+        {
+            return 0;
+        }
+        Py_ssize_t start0 = is_list0 ? lit0->it_index : tit0->it_index;
+        Py_ssize_t start1 = is_list1 ? lit1->it_index : tit1->it_index;
+        Py_ssize_t len0 = Py_SIZE(seq0);
+        Py_ssize_t len1 = Py_SIZE(seq1);
+        Py_ssize_t rem0 = (len0 > start0) ? (len0 - start0) : 0;
+        Py_ssize_t rem1 = (len1 > start1) ? (len1 - start1) : 0;
+        Py_ssize_t rem_len = (rem0 < rem1) ? rem0 : rem1;
+        if (rem_len <= 0) {
+            return 0;
+        }
+        PyObject **items0 = is_list0 ? ((PyListObject *)seq0)->ob_item : ((PyTupleObject *)seq0)->ob_item;
+        PyObject **items1 = is_list1 ? ((PyListObject *)seq1)->ob_item : ((PyTupleObject *)seq1)->ob_item;
+
+        if (plan->kernel_kind == LFOR_KERNEL_ACC_V0_OP_V1 &&
+            regs[plan->acc_slot].kind == LVAL_INT)
+        {
+            __int128 acc = regs[plan->acc_slot].i;
+            uint8_t kop = plan->kernel_op;
+            int all_ok = 1;
+            for (Py_ssize_t step = 0; step < rem_len; step++) {
+                PyObject *o0 = items0[start0 + step];
+                PyObject *o1 = items1[start1 + step];
+                if (!_PyLong_CheckExactAndCompact(o0) || !_PyLong_CheckExactAndCompact(o1)) {
+                    all_ok = 0;
+                    break;
+                }
+                __int128 a = _PyLong_CompactValue((PyLongObject *)o0);
+                __int128 b = _PyLong_CompactValue((PyLongObject *)o1);
+                acc += (kop == NB_ADD) ? (a + b) : (kop == NB_SUBTRACT) ? (a - b) : (a * b);
+            }
+            if (all_ok && acc >= (__int128)PY_SSIZE_T_MIN && acc <= (__int128)PY_SSIZE_T_MAX) {
+                lang_val_from_obj(&regs[v0], items0[start0 + rem_len - 1], 1);
+                lang_val_from_obj(&regs[v1], items1[start1 + rem_len - 1], 1);
+                regs[plan->acc_slot].kind = LVAL_INT;
+                regs[plan->acc_slot].dirty = 1;
+                regs[plan->acc_slot].i = (int64_t)acc;
+                regs[plan->acc_slot].obj = NULL;
+                goto zip_finish;
+            }
+        }
+
+        for (Py_ssize_t step = 0; step < rem_len; step++) {
+            _LangVal prev_v0 = regs[v0];
+            _LangVal prev_v1 = regs[v1];
+
+            lang_val_from_obj(&regs[v0], items0[start0 + step], 1);
+            lang_val_from_obj(&regs[v1], items1[start1 + step], 1);
+
+            if (!lang_for_exec_body(plan, regs)) {
+                regs[v0] = prev_v0;
+                regs[v1] = prev_v1;
+                if (step > 0) {
+                    lang_for_commit_regs(frame, nlocals, regs);
+                    if (is_list0) lit0->it_index = start0 + step;
+                    else tit0->it_index = start0 + step;
+                    if (is_list1) lit1->it_index = start1 + step;
+                    else tit1->it_index = start1 + step;
+                }
+                return 0;
+            }
+        }
+
+    zip_finish:
+        if (!lang_for_commit_regs(frame, nlocals, regs)) {
+            return 0;
+        }
+        if (rem0 <= rem1) {
+            if (is_list0) {
+                lit0->it_index = -1;
+                Py_CLEAR(lit0->it_seq);
+            }
+            else {
+                tit0->it_index = len0;
+                Py_CLEAR(tit0->it_seq);
+            }
+            if (is_list1) lit1->it_index = start1 + rem_len;
+            else tit1->it_index = start1 + rem_len;
+        }
+        else {
+            if (is_list0) lit0->it_index = start0 + rem_len + 1;
+            else tit0->it_index = start0 + rem_len + 1;
+            if (is_list1) {
+                lit1->it_index = -1;
+                Py_CLEAR(lit1->it_seq);
+            }
+            else {
+                tit1->it_index = len1;
+                Py_CLEAR(tit1->it_seq);
+            }
+        }
+        return 1;
+    }
+
+    return 0;
+}
+
 
 
 

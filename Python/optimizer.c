@@ -933,11 +933,7 @@ _PyJit_translate_single_bytecode_to_trace(
     if (_Py_lang_opt_enabled &&
         (opcode == FOR_ITER || opcode == FOR_ITER_LIST ||
          opcode == FOR_ITER_TUPLE || opcode == FOR_ITER_RANGE) &&
-        target >= 4 &&
-        _PyOpcode_Deopt[target_instr[-2].op.code] == GET_ITER &&
-        _PyOpcode_Deopt[target_instr[-3].op.code] == SWAP &&
-        target_instr[-3].op.arg == 2 &&
-        _PyOpcode_Deopt[target_instr[-4].op.code] == BUILD_LIST)
+        _PyEval_CanBulkForIter(old_code, target, oparg))
     {
         if (uop_buffer_length(trace) <= 24) {
             goto unsupported;

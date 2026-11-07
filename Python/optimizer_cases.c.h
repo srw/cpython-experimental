@@ -4633,24 +4633,7 @@
             break;
         }
 
-        case _FOR_ITER_GEN_FRAME: {
-            JitOptRef iter;
-            JitOptRef gen_frame;
-            iter = stack_pointer[-2];
-            _Py_UOpsAbstractFrame *new_frame = frame_new_from_symbol(ctx, iter, NULL, 0);
-            if (new_frame == NULL) {
-                ctx->done = true;
-                break;
-            }
-            new_frame->stack_pointer[0] = sym_new_const(ctx, Py_None);
-            new_frame->stack_pointer++;
-            gen_frame = PyJitRef_WrapInvalid(new_frame);
-            CHECK_STACK_BOUNDS(1);
-            stack_pointer[0] = gen_frame;
-            stack_pointer += 1;
-            ASSERT_WITHIN_STACK_BOUNDS(__FILE__, __LINE__);
-            break;
-        }
+        /* _FOR_ITER_GEN_FRAME is not a viable micro-op for tier 2 */
 
         case _INSERT_NULL: {
             JitOptRef self;
