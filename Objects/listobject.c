@@ -1720,6 +1720,40 @@ _list_extend(PyListObject *self, PyObject *iterable)
         res = list_extend_dictitems(self, dict);
         Py_END_CRITICAL_SECTION2();
     }
+    else if (_Py_lang_opt_enabled && PyGen_CheckExact(iterable)) {
+        PyObject *fused = NULL;
+        int f_rc = _PyEval_TryFuseGenExpr(iterable, _PY_FUSE_LIST, NULL, &fused);
+        if (f_rc < 0) {
+            return -1;
+        }
+        if (f_rc > 0 && fused != NULL) {
+            Py_BEGIN_CRITICAL_SECTION(self);
+            if (Py_SIZE(self) == 0 && PyList_CheckExact(fused) && Py_REFCNT(fused) == 1) {
+                PyObject **old_items = self->ob_item;
+                self->ob_item = ((PyListObject *)fused)->ob_item;
+                self->allocated = ((PyListObject *)fused)->allocated;
+                Py_SET_SIZE(self, Py_SIZE(fused));
+                ((PyListObject *)fused)->ob_item = NULL;
+                ((PyListObject *)fused)->allocated = 0;
+                Py_SET_SIZE(fused, 0);
+                PyMem_Free(old_items);
+                if (Py_SIZE(self) > 0 && !_PyObject_GC_IS_TRACKED(self)) {
+                    _PyObject_GC_TRACK(self);
+                }
+                res = 0;
+            }
+            else {
+                res = list_extend_lock_held(self, fused);
+            }
+            Py_END_CRITICAL_SECTION();
+            Py_DECREF(fused);
+        }
+        else {
+            Py_BEGIN_CRITICAL_SECTION(self);
+            res = list_extend_iter_lock_held(self, iterable);
+            Py_END_CRITICAL_SECTION();
+        }
+    }
     else if (Py_IS_TYPE(iterable, &PyMap_Type) ||
              Py_IS_TYPE(iterable, &PyFilter_Type) ||
              _PyStarmap_CheckExact(iterable))
@@ -1731,7 +1765,23 @@ _list_extend(PyListObject *self, PyObject *iterable)
                : _PyStarmap_MaterializeList(iterable));
         if (mapped != NULL) {
             Py_BEGIN_CRITICAL_SECTION(self);
-            res = list_extend_lock_held(self, mapped);
+            if (Py_SIZE(self) == 0 && PyList_CheckExact(mapped) && Py_REFCNT(mapped) == 1) {
+                PyObject **old_items = self->ob_item;
+                self->ob_item = ((PyListObject *)mapped)->ob_item;
+                self->allocated = ((PyListObject *)mapped)->allocated;
+                Py_SET_SIZE(self, Py_SIZE(mapped));
+                ((PyListObject *)mapped)->ob_item = NULL;
+                ((PyListObject *)mapped)->allocated = 0;
+                Py_SET_SIZE(mapped, 0);
+                PyMem_Free(old_items);
+                if (Py_SIZE(self) > 0 && !_PyObject_GC_IS_TRACKED(self)) {
+                    _PyObject_GC_TRACK(self);
+                }
+                res = 0;
+            }
+            else {
+                res = list_extend_lock_held(self, mapped);
+            }
             Py_END_CRITICAL_SECTION();
             Py_DECREF(mapped);
         }
@@ -3269,14 +3319,27 @@ list_sort_impl(PyListObject *self, PyObject *keyfunc, int reverse)
         }
         else
 #endif
-        for (i = 0; i < saved_ob_size ; i++) {
-            keys[i] = PyObject_CallOneArg(keyfunc, saved_ob_item[i]);
-            if (keys[i] == NULL) {
-                for (i=i-1 ; i>=0 ; i--)
-                    Py_DECREF(keys[i]);
-                if (saved_ob_size >= MERGESTATE_TEMP_SIZE/2)
+        {
+            int lambda_rc = (_Py_lang_opt_enabled && saved_ob_size > 0)
+                ? _PyEval_EvalLambdaArray(keyfunc, saved_ob_item, saved_ob_size, keys)
+                : 0;
+            if (lambda_rc < 0) {
+                if (saved_ob_size >= MERGESTATE_TEMP_SIZE/2) {
                     PyMem_Free(keys);
+                }
                 goto keyfunc_fail;
+            }
+            if (lambda_rc == 0) {
+                for (i = 0; i < saved_ob_size ; i++) {
+                    keys[i] = PyObject_CallOneArg(keyfunc, saved_ob_item[i]);
+                    if (keys[i] == NULL) {
+                        for (i=i-1 ; i>=0 ; i--)
+                            Py_DECREF(keys[i]);
+                        if (saved_ob_size >= MERGESTATE_TEMP_SIZE/2)
+                            PyMem_Free(keys);
+                        goto keyfunc_fail;
+                    }
+                }
             }
         }
 

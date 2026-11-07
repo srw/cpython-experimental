@@ -501,6 +501,22 @@ dummy_func(void) {
                 sym_set_type(lhs, &PyFloat_Type);
                 lhs_float = true;
             }
+            if (_Py_lang_opt_enabled) {
+                if (lhs_float && !sym_has_type(rhs) &&
+                    sym_get_probable_type(rhs) == &PyLong_Type)
+                {
+                    ADD_OP(_GUARD_TOS_INT, 0, 0);
+                    sym_set_compact_int(rhs);
+                    rhs_int = true;
+                }
+                if (rhs_float && !sym_has_type(lhs) &&
+                    sym_get_probable_type(lhs) == &PyLong_Type)
+                {
+                    ADD_OP(_GUARD_NOS_INT, 0, 0);
+                    sym_set_compact_int(lhs);
+                    lhs_int = true;
+                }
+            }
         }
         if ((is_add || is_sub || is_mul || is_truediv) && lhs_float && rhs_float) {
             if (PyJitRef_IsUnique(lhs)) {
@@ -779,13 +795,17 @@ dummy_func(void) {
                 {
                     ADD_OP(_NOP, 0, 0);
                 }
-                sym_set_type(left, d->lhs_type);
-                sym_set_type(right, d->rhs_type);
-                if (d->lhs_type == &PyLong_Type) {
-                    sym_set_compact_int(left);
-                }
-                if (d->rhs_type == &PyLong_Type) {
-                    sym_set_compact_int(right);
+                if (!(d->result_type == &PyFloat_Type &&
+                      (d->lhs_type == &PyLong_Type || d->rhs_type == &PyLong_Type)))
+                {
+                    sym_set_type(left, d->lhs_type);
+                    sym_set_type(right, d->rhs_type);
+                    if (d->lhs_type == &PyLong_Type) {
+                        sym_set_compact_int(left);
+                    }
+                    if (d->rhs_type == &PyLong_Type) {
+                        sym_set_compact_int(right);
+                    }
                 }
             }
         }
@@ -1953,8 +1973,24 @@ dummy_func(void) {
                 uop_buffer_last(&ctx->out_buffer)->target = orig_target;
             }
             ADD_OP(_ITER_NEXT_INLINE, 0, (uintptr_t)type->tp_iternext);
+            if (_Py_lang_opt_enabled &&
+                (type == &PyEnum_Type || type == &PyDictIterItem_Type || type == &PyZip_Type))
+            {
+                next = sym_new_type(ctx, &PyTuple_Type);
+            }
+            else {
+                next = sym_new_not_null(ctx);
+            }
         }
-        next = sym_new_not_null(ctx);
+        else {
+            next = sym_new_not_null(ctx);
+        }
+    }
+
+    op(_ITER_NEXT_UNPACK_2_INLINE, (iternext_fn/4, iter, null_or_index -- iter, null_or_index, val1, val0)) {
+        (void)iternext_fn;
+        val0 = sym_new_not_null(ctx);
+        val1 = sym_new_not_null(ctx);
     }
 
     op(_GUARD_ITERATOR, (iterable -- iterable)) {
@@ -2649,11 +2685,47 @@ dummy_func(void) {
     }
 
     op(_UNPACK_SEQUENCE_TWO_TUPLE, (seq -- val1, val0)) {
-        if (PyJitRef_IsUnique(seq) && sym_tuple_length(seq) == 2) {
+        bool fused_iter = false;
+        bool fused_enum = false;
+        if (_Py_lang_opt_enabled) {
+            _PyUOpInstruction *scan = ctx->out_buffer.next - 1;
+            int steps = 0;
+            while (scan >= ctx->out_buffer.start && steps < 10 &&
+                   (scan->opcode == _NOP ||
+                    scan->opcode == _GUARD_TOS_TUPLE ||
+                    scan->opcode == _SET_IP ||
+                    scan->opcode == _CHECK_VALIDITY))
+            {
+                scan--;
+                steps++;
+            }
+            if (scan >= ctx->out_buffer.start && scan->opcode == _ITER_NEXT_INLINE) {
+                uintptr_t fn = scan->operand0;
+                if (fn == (uintptr_t)PyEnum_Type.tp_iternext ||
+                    fn == (uintptr_t)PyDictIterItem_Type.tp_iternext ||
+                    fn == (uintptr_t)PyZip_Type.tp_iternext)
+                {
+                    scan->opcode = _ITER_NEXT_UNPACK_2_INLINE;
+                    for (_PyUOpInstruction *p = scan + 1; p < ctx->out_buffer.next; p++) {
+                        p->opcode = _NOP;
+                    }
+                    ADD_OP(_NOP, 0, 0);
+                    fused_iter = true;
+                    fused_enum = (fn == (uintptr_t)PyEnum_Type.tp_iternext);
+                }
+            }
+        }
+        if (!fused_iter && PyJitRef_IsUnique(seq) && sym_tuple_length(seq) == 2) {
             ADD_OP(_UNPACK_SEQUENCE_UNIQUE_TWO_TUPLE, oparg, 0);
         }
-        val0 = sym_tuple_getitem(ctx, seq, 0);
-        val1 = sym_tuple_getitem(ctx, seq, 1);
+        if (fused_enum) {
+            val0 = sym_new_compact_int(ctx);
+            val1 = sym_new_not_null(ctx);
+        }
+        else {
+            val0 = sym_tuple_getitem(ctx, seq, 0);
+            val1 = sym_tuple_getitem(ctx, seq, 1);
+        }
     }
 
     op(_UNPACK_SEQUENCE_TUPLE, (seq -- values[oparg])) {

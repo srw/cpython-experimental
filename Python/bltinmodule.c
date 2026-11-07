@@ -478,6 +478,17 @@ builtin_all(PyObject *module, PyObject *iterable)
     }
 #endif
 
+    if (_Py_lang_opt_enabled && PyGen_CheckExact(iterable)) {
+        PyObject *fused = NULL;
+        int f_rc = _PyEval_TryFuseGenExpr(iterable, _PY_FUSE_ALL, NULL, &fused);
+        if (f_rc < 0) {
+            return NULL;
+        }
+        if (f_rc > 0) {
+            return fused;
+        }
+    }
+
     it = PyObject_GetIter(iterable);
     if (it == NULL)
         return NULL;
@@ -569,6 +580,17 @@ builtin_any(PyObject *module, PyObject *iterable)
         }
     }
 #endif
+
+    if (_Py_lang_opt_enabled && PyGen_CheckExact(iterable)) {
+        PyObject *fused = NULL;
+        int f_rc = _PyEval_TryFuseGenExpr(iterable, _PY_FUSE_ANY, NULL, &fused);
+        if (f_rc < 0) {
+            return NULL;
+        }
+        if (f_rc > 0) {
+            return fused;
+        }
+    }
 
     it = PyObject_GetIter(iterable);
     if (it == NULL)
@@ -798,14 +820,20 @@ filter_next(PyObject *self)
         if (checktrue) {
             ok = PyObject_IsTrue(item);
         } else {
-            PyObject *good;
-            good = PyObject_CallOneArg(lz->func, item);
-            if (good == NULL) {
-                Py_DECREF(item);
-                return NULL;
+            int l_handled = 0;
+            if (_Py_lang_opt_enabled) {
+                ok = _PyEval_TryCallLambdaBool1(lz->func, item, &l_handled);
             }
-            ok = PyObject_IsTrue(good);
-            Py_DECREF(good);
+            if (!l_handled) {
+                PyObject *good;
+                good = PyObject_CallOneArg(lz->func, item);
+                if (good == NULL) {
+                    Py_DECREF(item);
+                    return NULL;
+                }
+                ok = PyObject_IsTrue(good);
+                Py_DECREF(good);
+            }
         }
         if (ok > 0)
             return item;
@@ -885,6 +913,60 @@ PyTypeObject PyFilter_Type = {
 PyObject *
 _PyFilter_MaterializeList(PyObject *filter_obj)
 {
+    if (_Py_lang_opt_enabled && Py_IS_TYPE(filter_obj, &PyFilter_Type)) {
+        filterobject *lz = _filterobject_CAST(filter_obj);
+        PyObject *it = lz->it;
+        if (PyFunction_Check(lz->func) && Py_REFCNT(it) == 1) {
+            if (Py_IS_TYPE(it, &PyListIter_Type)) {
+                _PyListIterObject *lit = (_PyListIterObject *)it;
+                PyListObject *seq = lit->it_seq;
+                if (seq != NULL) {
+                    Py_ssize_t idx = lit->it_index;
+                    Py_ssize_t n = PyList_GET_SIZE(seq);
+                    if (idx >= 0 && idx < n) {
+                        PyObject *res = _PyEval_EvalFilterArray(
+                            lz->func, _PyList_ITEMS(seq) + idx, n - idx);
+                        if (res != NULL || PyErr_Occurred()) {
+                            lit->it_seq = NULL;
+                            lit->it_index = -1;
+                            Py_DECREF(seq);
+                            return res;
+                        }
+                    }
+                }
+            }
+            else if (Py_IS_TYPE(it, &PyTupleIter_Type)) {
+                _PyTupleIterObject *tit = (_PyTupleIterObject *)it;
+                PyTupleObject *seq = tit->it_seq;
+                if (seq != NULL) {
+                    Py_ssize_t idx = tit->it_index;
+                    Py_ssize_t n = PyTuple_GET_SIZE(seq);
+                    if (idx >= 0 && idx < n) {
+                        PyObject *res = _PyEval_EvalFilterArray(
+                            lz->func, _PyTuple_ITEMS(seq) + idx, n - idx);
+                        if (res != NULL || PyErr_Occurred()) {
+                            tit->it_seq = NULL;
+                            tit->it_index = -1;
+                            Py_DECREF(seq);
+                            return res;
+                        }
+                    }
+                }
+            }
+            else if (Py_IS_TYPE(it, &PyRangeIter_Type)) {
+                _PyRangeIterObject *rit = (_PyRangeIterObject *)it;
+                if (rit->len > 0) {
+                    PyObject *res = _PyEval_EvalFilterRange(
+                        lz->func, rit->start, rit->step, rit->len);
+                    if (res != NULL || PyErr_Occurred()) {
+                        rit->start += rit->len * rit->step;
+                        rit->len = 0;
+                        return res;
+                    }
+                }
+            }
+        }
+    }
 #ifdef Py_GIL_DISABLED
     assert(Py_IS_TYPE(filter_obj, &PyFilter_Type));
     filterobject *lz = _filterobject_CAST(filter_obj);
@@ -1870,6 +1952,78 @@ _PyMap_MaterializeList(PyObject *map_obj)
         return NULL;
     }
     PyObject *it = PyTuple_GET_ITEM(lz->iters, 0);
+    if (_Py_lang_opt_enabled && PyFunction_Check(lz->func) && Py_REFCNT(it) == 1) {
+        if (Py_IS_TYPE(it, &PyListIter_Type)) {
+            _PyListIterObject *lit = (_PyListIterObject *)it;
+            PyListObject *seq = lit->it_seq;
+            if (seq != NULL) {
+                Py_ssize_t idx = lit->it_index;
+                Py_ssize_t n = PyList_GET_SIZE(seq);
+                if (idx >= 0 && idx < n) {
+                    PyObject *res_list = PyList_New(n - idx);
+                    if (res_list == NULL) {
+                        return NULL;
+                    }
+                    int rc = _PyEval_EvalLambdaArray(
+                        lz->func, _PyList_ITEMS(seq) + idx, n - idx, _PyList_ITEMS(res_list));
+                    if (rc != 0) {
+                        lit->it_seq = NULL;
+                        lit->it_index = -1;
+                        Py_DECREF(seq);
+                        if (rc < 0) {
+                            Py_SET_SIZE(res_list, 0);
+                            Py_DECREF(res_list);
+                            return NULL;
+                        }
+                        return res_list;
+                    }
+                    Py_SET_SIZE(res_list, 0);
+                    Py_DECREF(res_list);
+                }
+            }
+        }
+        else if (Py_IS_TYPE(it, &PyTupleIter_Type)) {
+            _PyTupleIterObject *tit = (_PyTupleIterObject *)it;
+            PyTupleObject *seq = tit->it_seq;
+            if (seq != NULL) {
+                Py_ssize_t idx = tit->it_index;
+                Py_ssize_t n = PyTuple_GET_SIZE(seq);
+                if (idx >= 0 && idx < n) {
+                    PyObject *res_list = PyList_New(n - idx);
+                    if (res_list == NULL) {
+                        return NULL;
+                    }
+                    int rc = _PyEval_EvalLambdaArray(
+                        lz->func, _PyTuple_ITEMS(seq) + idx, n - idx, _PyList_ITEMS(res_list));
+                    if (rc != 0) {
+                        tit->it_seq = NULL;
+                        tit->it_index = -1;
+                        Py_DECREF(seq);
+                        if (rc < 0) {
+                            Py_SET_SIZE(res_list, 0);
+                            Py_DECREF(res_list);
+                            return NULL;
+                        }
+                        return res_list;
+                    }
+                    Py_SET_SIZE(res_list, 0);
+                    Py_DECREF(res_list);
+                }
+            }
+        }
+        else if (Py_IS_TYPE(it, &PyRangeIter_Type)) {
+            _PyRangeIterObject *rit = (_PyRangeIterObject *)it;
+            if (rit->len > 0) {
+                PyObject *res_list = _PyEval_EvalMapRange(
+                    lz->func, rit->start, rit->step, rit->len);
+                if (res_list != NULL || PyErr_Occurred()) {
+                    rit->start += rit->len * rit->step;
+                    rit->len = 0;
+                    return res_list;
+                }
+            }
+        }
+    }
     if (Py_IS_TYPE(it, &PyListIter_Type)) {
         _PyListIterObject *lit = (_PyListIterObject *)it;
         PyListObject *seq = lit->it_seq;
@@ -2105,6 +2259,13 @@ map_next(PyObject *self)
         nargs++;
     }
 
+    if (_Py_lang_opt_enabled && (nargs == 1 || nargs == 2)) {
+        int l_handled = 0;
+        result = _PyEval_TryCallLambdaN(lz->func, stack, nargs, &l_handled);
+        if (l_handled) {
+            goto exit;
+        }
+    }
     result = _PyObject_VectorcallTstate(tstate, lz->func, stack, nargs, NULL);
     goto exit;
 
@@ -2526,6 +2687,55 @@ min_max(PyObject *const *args, Py_ssize_t nargs, PyObject *kwnames, int op)
         keyfunc = NULL;
     }
 
+    if (!positional && keyfunc == NULL && _Py_lang_opt_enabled &&
+        PyGen_CheckExact(args[0]))
+    {
+        PyObject *fused = NULL;
+        int f_rc = _PyEval_TryFuseGenExpr(
+            args[0], (op == Py_GT) ? _PY_FUSE_MAX : _PY_FUSE_MIN, NULL, &fused);
+        if (f_rc < 0) {
+            Py_XDECREF(it);
+            return NULL;
+        }
+        if (f_rc > 0) {
+            Py_XDECREF(it);
+            if (fused != NULL) {
+                return fused;
+            }
+            if (defaultval != NULL) {
+                return Py_NewRef(defaultval);
+            }
+            PyErr_Format(PyExc_ValueError, "%s() iterable argument is empty", name);
+            return NULL;
+        }
+    }
+
+    if (keyfunc != NULL && _Py_lang_opt_enabled) {
+        PyObject *const *fast_items = NULL;
+        Py_ssize_t fast_n = 0;
+        if (positional) {
+            fast_items = args;
+            fast_n = nargs;
+        }
+        else if (seq_can_read_items_fast(args[0])) {
+            fast_n = PyTuple_CheckExact(args[0])
+                     ? PyTuple_GET_SIZE(args[0])
+                     : PyList_GET_SIZE(args[0]);
+            fast_items = PyTuple_CheckExact(args[0])
+                         ? _PyTuple_ITEMS(args[0])
+                         : (PyObject *const *)((PyListObject *)args[0])->ob_item;
+        }
+        if (fast_items != NULL && fast_n > 0) {
+            int l_handled = 0;
+            PyObject *fast_res = _PyEval_TryMinMaxKeyFast(
+                fast_items, fast_n, keyfunc, op, &l_handled);
+            if (l_handled) {
+                Py_XDECREF(it);
+                return fast_res;
+            }
+        }
+    }
+
     if (keyfunc == NULL) {
         PyObject *const *fast_items = NULL;
         Py_ssize_t fast_n = 0;
@@ -2739,7 +2949,13 @@ loop_start:
 
         /* get the value from the key function */
         if (keyfunc != NULL) {
-            val = PyObject_CallOneArg(keyfunc, item);
+            int l_handled = 0;
+            if (_Py_lang_opt_enabled) {
+                val = _PyEval_TryCallLambda1(keyfunc, item, &l_handled);
+            }
+            if (!l_handled) {
+                val = PyObject_CallOneArg(keyfunc, item);
+            }
             if (val == NULL)
                 goto Fail_it_item;
         }
@@ -3520,6 +3736,33 @@ builtin_sum_impl(PyObject *module, PyObject *iterable, PyObject *start)
     PyObject *result = start;
     PyObject *temp, *item, *iter;
     PyObject *mapped_list = NULL;
+
+    if (_Py_lang_opt_enabled &&
+        (result == NULL || (!PyUnicode_Check(result) &&
+                            !PyBytes_Check(result) &&
+                            !PyByteArray_Check(result))))
+    {
+        if (PyGen_CheckExact(iterable)) {
+            PyObject *fused = NULL;
+            int f_rc = _PyEval_TryFuseGenExpr(iterable, _PY_FUSE_SUM, result, &fused);
+            if (f_rc < 0) {
+                return NULL;
+            }
+            if (f_rc > 0) {
+                return fused;
+            }
+        }
+        else if (Py_IS_TYPE(iterable, &PyMap_Type)) {
+            PyObject *fused = NULL;
+            int f_rc = _PyEval_TryFuseMapSum(iterable, result, &fused);
+            if (f_rc < 0) {
+                return NULL;
+            }
+            if (f_rc > 0) {
+                return fused;
+            }
+        }
+    }
 
     if (Py_IS_TYPE(iterable, &PyMap_Type) &&
         (result == NULL || (!PyUnicode_Check(result) &&

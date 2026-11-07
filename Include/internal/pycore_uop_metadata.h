@@ -225,7 +225,6 @@ const uint32_t _PyUop_Flags[MAX_UOP_ID+1] = {
     [_GUARD_NOS_TYPE_VERSION] = HAS_EXIT_FLAG,
     [_GUARD_LOAD_SUPER_ATTR_METHOD] = HAS_ARG_FLAG | HAS_EXIT_FLAG,
     [_LOAD_SUPER_ATTR_METHOD] = HAS_ARG_FLAG | HAS_NAME_FLAG | HAS_ERROR_FLAG | HAS_ERROR_NO_POP_FLAG | HAS_ESCAPES_FLAG,
-    [_LOAD_ATTR] = HAS_ARG_FLAG | HAS_NAME_FLAG | HAS_ERROR_FLAG | HAS_ESCAPES_FLAG,
     [_GUARD_TYPE_VERSION] = HAS_EXIT_FLAG,
     [_GUARD_TYPE_VERSION_LOCKED] = HAS_EXIT_FLAG,
     [_GUARD_TYPE] = HAS_EXIT_FLAG,
@@ -273,6 +272,7 @@ const uint32_t _PyUop_Flags[MAX_UOP_ID+1] = {
     [_FOR_ITER_TIER_TWO] = HAS_ARG_FLAG | HAS_EXIT_FLAG | HAS_ERROR_FLAG | HAS_ERROR_NO_POP_FLAG | HAS_ESCAPES_FLAG,
     [_GUARD_NOS_TYPE] = HAS_EXIT_FLAG,
     [_ITER_NEXT_INLINE] = HAS_EXIT_FLAG | HAS_ERROR_FLAG | HAS_ERROR_NO_POP_FLAG | HAS_ESCAPES_FLAG,
+    [_ITER_NEXT_UNPACK_2_INLINE] = HAS_EXIT_FLAG | HAS_ERROR_FLAG | HAS_ERROR_NO_POP_FLAG | HAS_ESCAPES_FLAG,
     [_GUARD_NOS_ITER_VIRTUAL] = HAS_EXIT_FLAG,
     [_GUARD_TOS_NOT_NULL] = HAS_EXIT_FLAG,
     [_FOR_ITER_VIRTUAL_TIER_TWO] = HAS_EXIT_FLAG | HAS_ERROR_FLAG | HAS_ERROR_NO_POP_FLAG | HAS_ESCAPES_FLAG,
@@ -2161,15 +2161,6 @@ const _PyUopCachingInfo _PyUop_Caching[MAX_UOP_ID+1] = {
             { 2, 3, _LOAD_SUPER_ATTR_METHOD_r32 },
         },
     },
-    [_LOAD_ATTR] = {
-        .best = { 1, 1, 1, 1 },
-        .entries = {
-            { -1, -1, -1 },
-            { 0, 1, _LOAD_ATTR_r10 },
-            { -1, -1, -1 },
-            { -1, -1, -1 },
-        },
-    },
     [_GUARD_TYPE_VERSION] = {
         .best = { 0, 1, 2, 3 },
         .entries = {
@@ -2590,6 +2581,15 @@ const _PyUopCachingInfo _PyUop_Caching[MAX_UOP_ID+1] = {
             { -1, -1, -1 },
             { -1, -1, -1 },
             { 3, 2, _ITER_NEXT_INLINE_r23 },
+            { -1, -1, -1 },
+        },
+    },
+    [_ITER_NEXT_UNPACK_2_INLINE] = {
+        .best = { 2, 2, 2, 2 },
+        .entries = {
+            { -1, -1, -1 },
+            { -1, -1, -1 },
+            { 3, 2, _ITER_NEXT_UNPACK_2_INLINE_r23 },
             { -1, -1, -1 },
         },
     },
@@ -4411,7 +4411,6 @@ const uint16_t _PyUop_Uncached[MAX_UOP_REGS_ID+1] = {
     [_GUARD_LOAD_SUPER_ATTR_METHOD_r23] = _GUARD_LOAD_SUPER_ATTR_METHOD,
     [_GUARD_LOAD_SUPER_ATTR_METHOD_r33] = _GUARD_LOAD_SUPER_ATTR_METHOD,
     [_LOAD_SUPER_ATTR_METHOD_r32] = _LOAD_SUPER_ATTR_METHOD,
-    [_LOAD_ATTR_r10] = _LOAD_ATTR,
     [_GUARD_TYPE_VERSION_r01] = _GUARD_TYPE_VERSION,
     [_GUARD_TYPE_VERSION_r11] = _GUARD_TYPE_VERSION,
     [_GUARD_TYPE_VERSION_r22] = _GUARD_TYPE_VERSION,
@@ -4518,6 +4517,7 @@ const uint16_t _PyUop_Uncached[MAX_UOP_REGS_ID+1] = {
     [_GUARD_NOS_TYPE_r22] = _GUARD_NOS_TYPE,
     [_GUARD_NOS_TYPE_r33] = _GUARD_NOS_TYPE,
     [_ITER_NEXT_INLINE_r23] = _ITER_NEXT_INLINE,
+    [_ITER_NEXT_UNPACK_2_INLINE_r23] = _ITER_NEXT_UNPACK_2_INLINE,
     [_GUARD_NOS_ITER_VIRTUAL_r02] = _GUARD_NOS_ITER_VIRTUAL,
     [_GUARD_NOS_ITER_VIRTUAL_r12] = _GUARD_NOS_ITER_VIRTUAL,
     [_GUARD_NOS_ITER_VIRTUAL_r22] = _GUARD_NOS_ITER_VIRTUAL,
@@ -5730,14 +5730,14 @@ const char *const _PyOpcode_uop_name[MAX_UOP_REGS_ID+1] = {
     [_ITER_NEXT_TUPLE_r03] = "_ITER_NEXT_TUPLE_r03",
     [_ITER_NEXT_TUPLE_r13] = "_ITER_NEXT_TUPLE_r13",
     [_ITER_NEXT_TUPLE_r23] = "_ITER_NEXT_TUPLE_r23",
+    [_ITER_NEXT_UNPACK_2_INLINE] = "_ITER_NEXT_UNPACK_2_INLINE",
+    [_ITER_NEXT_UNPACK_2_INLINE_r23] = "_ITER_NEXT_UNPACK_2_INLINE_r23",
     [_JUMP_TO_TOP] = "_JUMP_TO_TOP",
     [_JUMP_TO_TOP_r00] = "_JUMP_TO_TOP_r00",
     [_LIST_APPEND] = "_LIST_APPEND",
     [_LIST_APPEND_r10] = "_LIST_APPEND_r10",
     [_LIST_EXTEND] = "_LIST_EXTEND",
     [_LIST_EXTEND_r11] = "_LIST_EXTEND_r11",
-    [_LOAD_ATTR] = "_LOAD_ATTR",
-    [_LOAD_ATTR_r10] = "_LOAD_ATTR_r10",
     [_LOAD_ATTR_CLASS] = "_LOAD_ATTR_CLASS",
     [_LOAD_ATTR_CLASS_r11] = "_LOAD_ATTR_CLASS_r11",
     [_LOAD_ATTR_GETATTRIBUTE_OVERRIDDEN_FRAME] = "_LOAD_ATTR_GETATTRIBUTE_OVERRIDDEN_FRAME",
@@ -6620,8 +6620,6 @@ int _PyUop_num_popped(int opcode, int oparg)
             return 0;
         case _LOAD_SUPER_ATTR_METHOD:
             return 3;
-        case _LOAD_ATTR:
-            return 1;
         case _GUARD_TYPE_VERSION:
             return 0;
         case _GUARD_TYPE_VERSION_LOCKED:
@@ -6715,6 +6713,8 @@ int _PyUop_num_popped(int opcode, int oparg)
         case _GUARD_NOS_TYPE:
             return 0;
         case _ITER_NEXT_INLINE:
+            return 0;
+        case _ITER_NEXT_UNPACK_2_INLINE:
             return 0;
         case _GUARD_NOS_ITER_VIRTUAL:
             return 0;

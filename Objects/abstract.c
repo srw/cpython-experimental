@@ -2022,6 +2022,18 @@ PySequence_Tuple(PyObject *v)
     }
     if (PyList_CheckExact(v))
         return PyList_AsTuple(v);
+    if (_Py_lang_opt_enabled && PyGen_CheckExact(v)) {
+        PyObject *fused = NULL;
+        int f_rc = _PyEval_TryFuseGenExpr(v, _PY_FUSE_LIST, NULL, &fused);
+        if (f_rc < 0) {
+            return NULL;
+        }
+        if (f_rc > 0 && fused != NULL) {
+            PyObject *res = PyList_AsTuple(fused);
+            Py_DECREF(fused);
+            return res;
+        }
+    }
     if (Py_IS_TYPE(v, &PyMap_Type) ||
         Py_IS_TYPE(v, &PyFilter_Type) ||
         _PyStarmap_CheckExact(v))

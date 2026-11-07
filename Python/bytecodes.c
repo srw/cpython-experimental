@@ -3364,18 +3364,49 @@ dummy_func(
 
         op(_LOAD_ATTR, (owner -- attr, self_or_null[oparg&1])) {
             PyObject *name = GETITEM(FRAME_CO_NAMES, oparg >> 1);
-            if (oparg & 1) {
-                /* Designed to work in tandem with CALL, pushes two values. */
-                attr = _Py_LoadAttr_StackRefSteal(tstate, owner, name, self_or_null);
-                DEAD(owner);
-                ERROR_IF(PyStackRef_IsNull(attr));
+            int pic_handled = 0;
+            _PyStackRef attr_sref = PyStackRef_NULL;
+            if (_Py_lang_opt_enabled) {
+                PyObject *owner_o = PyStackRef_AsPyObjectBorrow(owner);
+                PyCodeObject *co = _PyFrame_GetCode(frame);
+                #if TIER_TWO
+                const _Py_CODEUNIT *site_instr = frame->instr_ptr;
+                #else
+                const _Py_CODEUNIT *site_instr = this_instr;
+                #endif
+                int instr_off = (int)(site_instr - _PyCode_CODE(co));
+                PyObject *self_o = NULL;
+                PyObject *attr_o = _PyEval_TryPolymorphicLoadAttr(
+                    owner_o, name, co, instr_off, oparg,
+                    (oparg & 1) ? &self_o : NULL, &pic_handled);
+                if (pic_handled) {
+                    _PyStackRef o_ref = owner;
+                    PyStackRef_CLOSE(o_ref);
+                    if (attr_o != NULL) {
+                        attr_sref = PyStackRef_FromPyObjectSteal(attr_o);
+                        if (oparg & 1) {
+                            self_or_null[0] = (self_o != NULL)
+                                ? PyStackRef_FromPyObjectSteal(self_o)
+                                : PyStackRef_NULL;
+                        }
+                    }
+                }
             }
-            else {
-                /* Classic, pushes one value. */
-                attr = _PyObject_GetAttrStackRef(PyStackRef_AsPyObjectBorrow(owner), name);
-                PyStackRef_CLOSE(owner);
-                ERROR_IF(PyStackRef_IsNull(attr));
+            if (!pic_handled) {
+                if (oparg & 1) {
+                    /* Designed to work in tandem with CALL, pushes two values. */
+                    attr_sref = _Py_LoadAttr_StackRefSteal(tstate, owner, name, self_or_null);
+                }
+                else {
+                    /* Classic, pushes one value. */
+                    attr_sref = _PyObject_GetAttrStackRef(PyStackRef_AsPyObjectBorrow(owner), name);
+                    _PyStackRef o_ref = owner;
+                    PyStackRef_CLOSE(o_ref);
+                }
             }
+            DEAD(owner);
+            ERROR_IF(PyStackRef_IsNull(attr_sref));
+            attr = attr_sref;
         }
 
         macro(LOAD_ATTR) =
@@ -3873,7 +3904,27 @@ dummy_func(
 
             assert((oparg >> 5) <= Py_GE);
             PyObject *res_o = NULL;
-            if (_Py_datamodel_opt_enabled && Py_TYPE(left_o) == Py_TYPE(right_o)) {
+            if (_Py_lang_opt_enabled &&
+                ((PyFloat_CheckExact(left_o) && PyLong_CheckExact(right_o) &&
+                  _PyLong_IsCompact((const PyLongObject *)right_o)) ||
+                 (PyLong_CheckExact(left_o) && _PyLong_IsCompact((const PyLongObject *)left_o) &&
+                  PyFloat_CheckExact(right_o))))
+            {
+                double ld = PyFloat_CheckExact(left_o)
+                    ? PyFloat_AS_DOUBLE(left_o)
+                    : (double)_PyLong_CompactValue((const PyLongObject *)left_o);
+                double rd = PyFloat_CheckExact(right_o)
+                    ? PyFloat_AS_DOUBLE(right_o)
+                    : (double)_PyLong_CompactValue((const PyLongObject *)right_o);
+                int cmp_op = oparg >> 5;
+                int cmp_res = (cmp_op == Py_LT) ? (ld < rd) :
+                              (cmp_op == Py_LE) ? (ld <= rd) :
+                              (cmp_op == Py_EQ) ? (ld == rd) :
+                              (cmp_op == Py_NE) ? (ld != rd) :
+                              (cmp_op == Py_GT) ? (ld > rd) : (ld >= rd);
+                res_o = cmp_res ? Py_True : Py_False;
+            }
+            if (res_o == NULL && _Py_datamodel_opt_enabled && Py_TYPE(left_o) == Py_TYPE(right_o)) {
                 res_o = _PyEval_TryFastDataModelRichCompare(left_o, right_o, oparg >> 5);
                 if (res_o == NULL && _PyErr_Occurred(tstate)) {
                     DECREF_INPUTS();
@@ -3892,7 +3943,10 @@ dummy_func(
             }
             DECREF_INPUTS();
             ERROR_IF(res_o == NULL);
-            if (oparg & 16) {
+            if (PyBool_Check(res_o)) {
+                res = (res_o == Py_True) ? PyStackRef_True : PyStackRef_False;
+            }
+            else if (oparg & 16) {
                 int res_bool = PyObject_IsTrue(res_o);
                 Py_DECREF(res_o);
                 ERROR_IF(res_bool < 0);
@@ -4519,6 +4573,62 @@ dummy_func(
                     DISPATCH();
                 }
             }
+            #ifdef TIER_ONE
+            if (_Py_lang_opt_enabled && !_PyEval_IsJitTracing()) {
+                if (_PyOpcode_Deopt[this_instr[-2].op.code] == GET_ITER &&
+                    this_instr[-3].op.code == SWAP &&
+                    this_instr[-3].op.arg == 2)
+                {
+                    int bc_rc = _PyEval_TryBulkComprehension(
+                        tstate, frame, this_instr, oparg,
+                        &iter, &null_or_index);
+                    if (bc_rc) {
+                        JUMPBY(oparg + 1);
+                        DISPATCH();
+                    }
+                }
+                if (PyStackRef_IsNull(null_or_index) &&
+                    next_instr->op.code == UNPACK_SEQUENCE_TWO_TUPLE &&
+                    next_instr->op.arg == 2)
+                {
+                    PyObject *u_val0 = NULL, *u_val1 = NULL;
+                    int u_rc = _PyEval_TryForIterUnpack2(
+                        PyStackRef_AsPyObjectBorrow(iter), &u_val0, &u_val1);
+                    if (u_rc != -2) {
+                        if (u_rc < 0) {
+                            ERROR_NO_POP();
+                        }
+                        if (u_rc == 0) {
+                            JUMPBY(oparg + 1);
+                            DISPATCH();
+                        }
+                        const _Py_CODEUNIT *after_unpack =
+                            next_instr + 1 + INLINE_CACHE_ENTRIES_UNPACK_SEQUENCE;
+                        if (after_unpack->op.code == STORE_FAST_STORE_FAST) {
+                            int sf_arg = after_unpack->op.arg;
+                            int idx0 = sf_arg >> 4;
+                            int idx1 = sf_arg & 15;
+                            _PyStackRef old0 = GETLOCAL(idx0);
+                            GETLOCAL(idx0) = PyStackRef_FromPyObjectSteal(u_val0);
+                            PyStackRef_XCLOSE(old0);
+                            _PyStackRef old1 = GETLOCAL(idx1);
+                            GETLOCAL(idx1) = PyStackRef_FromPyObjectSteal(u_val1);
+                            PyStackRef_XCLOSE(old1);
+                            JUMPBY(2 + INLINE_CACHE_ENTRIES_UNPACK_SEQUENCE);
+                            DISPATCH();
+                        }
+                        SAVE_STACK();
+                        _PyStackRef *sp = _PyFrame_GetStackPointer(frame);
+                        sp[0] = PyStackRef_FromPyObjectSteal(u_val1);
+                        sp[1] = PyStackRef_FromPyObjectSteal(u_val0);
+                        _PyFrame_SetStackPointer(frame, sp + 2);
+                        RELOAD_STACK();
+                        JUMPBY(1 + INLINE_CACHE_ENTRIES_UNPACK_SEQUENCE);
+                        DISPATCH();
+                    }
+                }
+            }
+            #endif
             _PyStackRef item = _PyForIter_VirtualIteratorNext(tstate, frame, iter, &null_or_index);
             if (!PyStackRef_IsValid(item)) {
                 if (PyStackRef_IsError(item)) {
@@ -4581,6 +4691,23 @@ dummy_func(
             }
             STAT_INC(FOR_ITER, hit);
             next = PyStackRef_FromPyObjectSteal(item);
+        }
+
+        tier2 op(_ITER_NEXT_UNPACK_2_INLINE, (iternext_fn/4, iter, null_or_index -- iter, null_or_index, val1, val0)) {
+            (void)iternext_fn;
+            PyObject *u_val0 = NULL, *u_val1 = NULL;
+            int u_rc = _PyEval_TryForIterUnpack2(
+                PyStackRef_AsPyObjectBorrow(iter), &u_val0, &u_val1);
+            if (u_rc <= 0) {
+                if (u_rc == -1) {
+                    ERROR_NO_POP();
+                }
+                EXIT_IF(true);
+            }
+            STAT_INC(FOR_ITER, hit);
+            STAT_INC(UNPACK_SEQUENCE, hit);
+            val0 = PyStackRef_FromPyObjectSteal(u_val0);
+            val1 = PyStackRef_FromPyObjectSteal(u_val1);
         }
 
         op(_GUARD_NOS_ITER_VIRTUAL, (iter, null_or_index -- iter, null_or_index)) {
@@ -4699,6 +4826,21 @@ dummy_func(
             PyObject *list_o = PyStackRef_AsPyObjectBorrow(iter);
             assert(Py_TYPE(list_o) == &PyList_Type);
             STAT_INC(FOR_ITER, hit);
+            if (_Py_lang_opt_enabled &&
+                PyStackRef_UntagInt(null_or_index) == 0 &&
+                !_PyEval_IsJitTracing() &&
+                _PyOpcode_Deopt[this_instr[-2].op.code] == GET_ITER &&
+                this_instr[-3].op.code == SWAP &&
+                this_instr[-3].op.arg == 2)
+            {
+                int bc_rc = _PyEval_TryBulkComprehension(
+                    tstate, frame, this_instr, oparg,
+                    &iter, &null_or_index);
+                if (bc_rc) {
+                    JUMPBY(oparg + 1);
+                    DISPATCH();
+                }
+            }
             if ((size_t)PyStackRef_UntagInt(null_or_index) >= (size_t)PyList_GET_SIZE(list_o)) {
                 null_or_index = PyStackRef_TagInt(-1);
                 /* Jump forward oparg, then skip following END_FOR instruction */
@@ -4795,6 +4937,21 @@ dummy_func(
             (void)tuple_o;
             assert(Py_TYPE(tuple_o) == &PyTuple_Type);
             STAT_INC(FOR_ITER, hit);
+            if (_Py_lang_opt_enabled &&
+                PyStackRef_UntagInt(null_or_index) == 0 &&
+                !_PyEval_IsJitTracing() &&
+                _PyOpcode_Deopt[this_instr[-2].op.code] == GET_ITER &&
+                this_instr[-3].op.code == SWAP &&
+                this_instr[-3].op.arg == 2)
+            {
+                int bc_rc = _PyEval_TryBulkComprehension(
+                    tstate, frame, this_instr, oparg,
+                    &iter, &null_or_index);
+                if (bc_rc) {
+                    JUMPBY(oparg + 1);
+                    DISPATCH();
+                }
+            }
             if ((size_t)PyStackRef_UntagInt(null_or_index) >= (size_t)PyTuple_GET_SIZE(tuple_o)) {
                 null_or_index = PyStackRef_TagInt(-1);
                 /* Jump forward oparg, then skip following END_FOR instruction */
@@ -4848,6 +5005,21 @@ dummy_func(
             assert(_PyObject_IsUniquelyReferenced((PyObject *)r));
 #endif
             STAT_INC(FOR_ITER, hit);
+            if (_Py_lang_opt_enabled &&
+                r->len > 0 &&
+                !_PyEval_IsJitTracing() &&
+                _PyOpcode_Deopt[this_instr[-2].op.code] == GET_ITER &&
+                this_instr[-3].op.code == SWAP &&
+                this_instr[-3].op.arg == 2)
+            {
+                int bc_rc = _PyEval_TryBulkComprehension(
+                    tstate, frame, this_instr, oparg,
+                    &iter, &null_or_index);
+                if (bc_rc) {
+                    JUMPBY(oparg + 1);
+                    DISPATCH();
+                }
+            }
             if (__builtin_expect(
                     r->len > 1 && !_PyEval_IsJitTracing() &&
                     (oparg == 11 || oparg == 25 || oparg == 31 || oparg == 33 ||
@@ -5174,38 +5346,64 @@ dummy_func(
                 total_args++;
             }
             // Check if the call can be inlined or not
+            PyObject *res_o = NULL;
+            int lm_handled = 0;
             if (Py_TYPE(callable_o) == &PyFunction_Type &&
                 !IS_PEP523_HOOKED(tstate) &&
                 ((PyFunctionObject *)callable_o)->vectorcall == _PyFunction_Vectorcall)
             {
-                int code_flags = ((PyCodeObject*)PyFunction_GET_CODE(callable_o))->co_flags;
-                PyObject *locals = code_flags & CO_OPTIMIZED ? NULL : Py_NewRef(PyFunction_GET_GLOBALS(callable_o));
-                _PyInterpreterFrame *new_frame = _PyEvalFramePushAndInit(
-                    tstate, callable, locals,
-                    arguments, total_args, NULL, frame
-                );
-                DEAD(args);
-                DEAD(self_or_null);
-                DEAD(callable);
-                // Manipulate stack directly since we leave using DISPATCH_INLINED().
-                SYNC_SP();
-                // The frame has stolen all the arguments from the stack,
-                // so there is no need to clean them up.
-                if (new_frame == NULL) {
-                    ERROR_NO_POP();
+                if (_Py_lang_opt_enabled &&
+                    opcode != INSTRUMENTED_CALL &&
+                    !tstate->c_tracefunc && !tstate->c_profilefunc &&
+                    (total_args == 1 || total_args == 2))
+                {
+                    PyObject *raw_args[2];
+                    raw_args[0] = PyStackRef_AsPyObjectBorrow(arguments[0]);
+                    if (total_args == 2) {
+                        raw_args[1] = PyStackRef_AsPyObjectBorrow(arguments[1]);
+                    }
+                    res_o = _PyEval_TryCallLambdaN(
+                        callable_o, raw_args, total_args, &lm_handled);
+                    if (lm_handled) {
+                        _PyStackRef c_ref = callable;
+                        for (int i = 0; i < total_args; i++) {
+                            PyStackRef_CLOSE(arguments[i]);
+                        }
+                        PyStackRef_CLOSE(c_ref);
+                    }
                 }
-                frame->return_offset = INSTRUCTION_SIZE;
-                DISPATCH_INLINED(new_frame);
+                if (!lm_handled) {
+                    int code_flags = ((PyCodeObject*)PyFunction_GET_CODE(callable_o))->co_flags;
+                    PyObject *locals = code_flags & CO_OPTIMIZED ? NULL : Py_NewRef(PyFunction_GET_GLOBALS(callable_o));
+                    _PyInterpreterFrame *new_frame = _PyEvalFramePushAndInit(
+                        tstate, callable, locals,
+                        arguments, total_args, NULL, frame
+                    );
+                    DEAD(args);
+                    DEAD(self_or_null);
+                    DEAD(callable);
+                    // Manipulate stack directly since we leave using DISPATCH_INLINED().
+                    SYNC_SP();
+                    // The frame has stolen all the arguments from the stack,
+                    // so there is no need to clean them up.
+                    if (new_frame == NULL) {
+                        ERROR_NO_POP();
+                    }
+                    frame->return_offset = INSTRUCTION_SIZE;
+                    DISPATCH_INLINED(new_frame);
+                }
             }
-            PyObject* res_o = _Py_VectorCallInstrumentation_StackRefSteal(
-                callable,
-                arguments,
-                total_args,
-                PyStackRef_NULL,
-                opcode == INSTRUMENTED_CALL,
-                frame,
-                this_instr,
-                tstate);
+            if (!lm_handled) {
+                res_o = _Py_VectorCallInstrumentation_StackRefSteal(
+                    callable,
+                    arguments,
+                    total_args,
+                    PyStackRef_NULL,
+                    opcode == INSTRUMENTED_CALL,
+                    frame,
+                    this_instr,
+                    tstate);
+            }
             DEAD(args);
             DEAD(self_or_null);
             DEAD(callable);
@@ -5595,6 +5793,30 @@ dummy_func(
                     res_o = _PyEval_TryFastTreeCall(
                         callable_o, raw_args, total_args, &tr_handled);
                     if (tr_handled) {
+                        _PyStackRef c_ref = callable;
+                        for (int i = 0; i < total_args; i++) {
+                            PyStackRef_CLOSE(arguments[i]);
+                        }
+                        PyStackRef_CLOSE(c_ref);
+                        fast_done = 1;
+                    }
+                }
+            }
+            if (!fast_done && _Py_lang_opt_enabled &&
+                !tstate->c_tracefunc && !tstate->c_profilefunc &&
+                (total_args == 1 || total_args == 2))
+            {
+                PyObject *callable_o = PyStackRef_AsPyObjectBorrow(callable);
+                if (PyFunction_Check(callable_o)) {
+                    PyObject *raw_args[2];
+                    raw_args[0] = PyStackRef_AsPyObjectBorrow(arguments[0]);
+                    if (total_args == 2) {
+                        raw_args[1] = PyStackRef_AsPyObjectBorrow(arguments[1]);
+                    }
+                    int lm_handled = 0;
+                    res_o = _PyEval_TryCallLambdaN(
+                        callable_o, raw_args, total_args, &lm_handled);
+                    if (lm_handled) {
                         _PyStackRef c_ref = callable;
                         for (int i = 0; i < total_args; i++) {
                             PyStackRef_CLOSE(arguments[i]);
@@ -7320,7 +7542,7 @@ dummy_func(
             PyObject *rhs_o = PyStackRef_AsPyObjectBorrow(rhs);
 
             assert(_PyEval_BinaryOps[oparg]);
-            #if defined(TIER_ONE)
+            #if defined(TIER_ONE) || defined(TIER_TWO)
             res = _PyEval_BinaryOpInPlace(&lhs, &rhs, lhs_o, rhs_o, oparg);
             if (PyStackRef_IsNull(res)) {
                 ERROR_NO_POP();

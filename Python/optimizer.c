@@ -596,6 +596,7 @@ is_for_iter_test[MAX_UOP_ID + 1] = {
     [_GUARD_NOT_EXHAUSTED_TUPLE] = 1,
     [_FOR_ITER_TIER_TWO] = 1,
     [_ITER_NEXT_INLINE] = 1,
+    [_ITER_NEXT_UNPACK_2_INLINE] = 1,
 };
 
 static const uint16_t
@@ -841,7 +842,8 @@ _PyJit_translate_single_bytecode_to_trace(
     bool fast_inlined_py_call =
         (opcode == CALL_PY_GENERAL || opcode == CALL_BOUND_METHOD_GENERAL ||
          opcode == CALL_KW_PY || opcode == CALL_KW_BOUND_METHOD ||
-         opcode == CALL_ALLOC_AND_ENTER_INIT) &&
+         opcode == CALL_ALLOC_AND_ENTER_INIT ||
+         (_Py_lang_opt_enabled && opcode == CALL)) &&
         frame == tracer->prev_state.instr_frame;
     bool needs_guard_ip = OPCODE_HAS_NEEDS_GUARD_IP(opcode) && !fast_inlined_py_call;
     if (has_dynamic_jump_taken && !needs_guard_ip) {
@@ -928,6 +930,22 @@ _PyJit_translate_single_bytecode_to_trace(
         goto done;
     }
 
+    if (_Py_lang_opt_enabled &&
+        (opcode == FOR_ITER || opcode == FOR_ITER_LIST ||
+         opcode == FOR_ITER_TUPLE || opcode == FOR_ITER_RANGE) &&
+        target >= 4 &&
+        _PyOpcode_Deopt[target_instr[-2].op.code] == GET_ITER &&
+        _PyOpcode_Deopt[target_instr[-3].op.code] == SWAP &&
+        target_instr[-3].op.arg == 2 &&
+        _PyOpcode_Deopt[target_instr[-4].op.code] == BUILD_LIST)
+    {
+        if (uop_buffer_length(trace) <= 24) {
+            goto unsupported;
+        }
+        ADD_TO_TRACE(_EXIT_TRACE, 0, 0, target);
+        goto done;
+    }
+
     // Snapshot remaining space so the later fitness charge reflects all buffer
     // space this bytecode consumed, including reserved tail slots.
     int32_t remaining_before = uop_buffer_remaining_space(trace);
@@ -1007,6 +1025,14 @@ _PyJit_translate_single_bytecode_to_trace(
              *  start with RESUME_CHECK */
             ADD_TO_TRACE(_TIER2_RESUME_CHECK, 0, 0, target);
             break;
+        case CALL:
+            if (fast_inlined_py_call) {
+                ADD_TO_TRACE(_MAYBE_EXPAND_METHOD, oparg, 0, target);
+                ADD_TO_TRACE(_CALL_NON_PY_GENERAL, oparg, 0, target);
+                ADD_TO_TRACE(_TIER2_RESUME_CHECK, 0, 0, target + 1 + _PyOpcode_Caches[CALL]);
+                break;
+            }
+            goto unsupported;
         default:
         {
             const struct opcode_macro_expansion *expansion = &_PyOpcode_macro_expansion[opcode];

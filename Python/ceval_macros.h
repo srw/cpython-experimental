@@ -3066,6 +3066,69 @@ _PyEval_BinaryOpInPlace(_PyStackRef *plhs, _PyStackRef *prhs,
             return PyStackRef_NULL;
         }
     }
+    if (_Py_lang_opt_enabled &&
+        ((PyFloat_CheckExact(lhs_o) && _PyLong_CheckExactAndCompact(rhs_o)) ||
+         (_PyLong_CheckExactAndCompact(lhs_o) && PyFloat_CheckExact(rhs_o))))
+    {
+        int lhs_is_float = PyFloat_CheckExact(lhs_o);
+        double da = lhs_is_float
+            ? ((PyFloatObject *)lhs_o)->ob_fval
+            : (double)_PyLong_CompactValue((PyLongObject *)lhs_o);
+        double db = lhs_is_float
+            ? (double)_PyLong_CompactValue((PyLongObject *)rhs_o)
+            : ((PyFloatObject *)rhs_o)->ob_fval;
+        double dres;
+        int matched = 1;
+        switch (oparg) {
+            case NB_ADD:
+            case NB_INPLACE_ADD:
+                dres = da + db;
+                break;
+            case NB_SUBTRACT:
+            case NB_INPLACE_SUBTRACT:
+                dres = da - db;
+                break;
+            case NB_MULTIPLY:
+            case NB_INPLACE_MULTIPLY:
+                dres = da * db;
+                break;
+            case NB_TRUE_DIVIDE:
+            case NB_INPLACE_TRUE_DIVIDE:
+                if (__builtin_expect(db != 0.0, 1)) {
+                    dres = da / db;
+                }
+                else {
+                    matched = 0;
+                }
+                break;
+            default:
+                matched = 0;
+                break;
+        }
+        if (matched) {
+            if (lhs_is_float && PyStackRef_RefcountOnObject(*plhs) &&
+                _PyObject_IsUniquelyReferenced(lhs_o))
+            {
+                ((PyFloatObject *)lhs_o)->ob_fval = dres;
+                _PyStackRef res = *plhs;
+                *plhs = PyStackRef_FromPyObjectBorrow(lhs_o);
+                return res;
+            }
+            if (!lhs_is_float && PyStackRef_RefcountOnObject(*prhs) &&
+                _PyObject_IsUniquelyReferenced(rhs_o))
+            {
+                ((PyFloatObject *)rhs_o)->ob_fval = dres;
+                _PyStackRef res = *prhs;
+                *prhs = PyStackRef_FromPyObjectBorrow(rhs_o);
+                return res;
+            }
+            PyObject *d = _PyFloat_FromDouble_Fast(dres);
+            if (d == NULL) {
+                return PyStackRef_NULL;
+            }
+            return PyStackRef_FromPyObjectSteal(d);
+        }
+    }
     if ((oparg == NB_TRUE_DIVIDE || oparg == NB_INPLACE_TRUE_DIVIDE) &&
         PyFloat_CheckExact(lhs_o) && PyFloat_CheckExact(rhs_o))
     {

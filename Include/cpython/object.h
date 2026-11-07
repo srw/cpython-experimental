@@ -400,6 +400,7 @@ PyAPI_DATA(int) _Py_mpmath_opt_enabled;
 PyAPI_DATA(int) _Py_jinja_opt_enabled;
 PyAPI_DATA(int) _Py_pyparsing_opt_enabled;
 PyAPI_DATA(int) _Py_tree_opt_enabled;
+PyAPI_DATA(int) _Py_lang_opt_enabled;
 PyAPI_FUNC(PyObject *) _PyType_TryFastInlineIterDict(PyObject *self);
 PyAPI_FUNC(int) _PyEval_TryBulkGraphDictFromGen(PyObject *dict, PyObject *gen_o);
 PyAPI_FUNC(int) _PyEval_FastRationalOpBig(PyObject *left_o, PyObject *right_o,
@@ -437,6 +438,28 @@ PyAPI_FUNC(PyObject *) _PyEval_TryFastTreePropertyGet(PyObject *fget, PyObject *
 PyAPI_FUNC(PyObject *) _PyEval_TryFastTreeCall(PyObject *callable, PyObject *const *args, Py_ssize_t total_args, int *handled);
 PyAPI_FUNC(PyObject *) _PyEval_TryFastTreeKwCall(PyObject *callable, PyObject *const *args, Py_ssize_t total_args, PyObject *kwnames, int *handled);
 PyAPI_FUNC(int) _PyEval_TryFastTreeToBool(PyObject *obj);
+
+#define _PY_FUSE_SUM  0
+#define _PY_FUSE_ANY  1
+#define _PY_FUSE_ALL  2
+#define _PY_FUSE_MIN  3
+#define _PY_FUSE_MAX  4
+#define _PY_FUSE_LIST 5
+
+PyAPI_FUNC(PyObject *) _PyEval_TryCallLambda1(PyObject *func, PyObject *arg, int *handled);
+PyAPI_FUNC(PyObject *) _PyEval_TryCallLambdaN(PyObject *func, PyObject *const *args, Py_ssize_t nargs, int *handled);
+PyAPI_FUNC(int) _PyEval_TryCallLambdaBool1(PyObject *func, PyObject *arg, int *out_bool);
+PyAPI_FUNC(int) _PyEval_EvalLambdaArray(PyObject *func, PyObject *const *items, Py_ssize_t n, PyObject **out_keys);
+PyAPI_FUNC(PyObject *) _PyEval_EvalFilterArray(PyObject *func_obj, PyObject *const *items, Py_ssize_t n);
+PyAPI_FUNC(PyObject *) _PyEval_EvalMapRange(PyObject *func_obj, long start, long step, long len);
+PyAPI_FUNC(PyObject *) _PyEval_EvalFilterRange(PyObject *func_obj, long start, long step, long len);
+PyAPI_FUNC(PyObject *) _PyEval_TryMinMaxKeyFast(PyObject *const *items, Py_ssize_t n, PyObject *keyfunc, int op, int *handled);
+PyAPI_FUNC(int) _PyEval_TryFuseGenExpr(PyObject *gen_obj, int consumer_kind, PyObject *start_val, PyObject **out_res);
+PyAPI_FUNC(int) _PyEval_TryFuseMapSum(PyObject *map_obj, PyObject *start_val, PyObject **out_res);
+struct _PyInterpreterFrame;
+PyAPI_FUNC(int) _PyEval_TryBulkComprehension(PyThreadState *tstate, struct _PyInterpreterFrame *frame, const void *this_instr, int oparg, void *iter_p, void *null_or_index_p);
+PyAPI_FUNC(int) _PyEval_TryForIterUnpack2(PyObject *iter_o, PyObject **out_v0, PyObject **out_v1);
+PyAPI_FUNC(PyObject *) _PyEval_TryPolymorphicLoadAttr(PyObject *owner, PyObject *name, PyCodeObject *code, int instr_offset, int oparg, PyObject **out_self_or_null, int *handled);
 
 struct _specialization_cache {
     // In order to avoid bloating the bytecode with lots of inline caches, the

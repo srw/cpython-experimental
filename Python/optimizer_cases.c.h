@@ -1522,13 +1522,17 @@
                     {
                         ADD_OP(_NOP, 0, 0);
                     }
-                    sym_set_type(left, d->lhs_type);
-                    sym_set_type(right, d->rhs_type);
-                    if (d->lhs_type == &PyLong_Type) {
-                        sym_set_compact_int(left);
-                    }
-                    if (d->rhs_type == &PyLong_Type) {
-                        sym_set_compact_int(right);
+                    if (!(d->result_type == &PyFloat_Type &&
+                            (d->lhs_type == &PyLong_Type || d->rhs_type == &PyLong_Type)))
+                    {
+                        sym_set_type(left, d->lhs_type);
+                        sym_set_type(right, d->rhs_type);
+                        if (d->lhs_type == &PyLong_Type) {
+                            sym_set_compact_int(left);
+                        }
+                        if (d->rhs_type == &PyLong_Type) {
+                            sym_set_compact_int(right);
+                        }
                     }
                 }
             }
@@ -2623,11 +2627,47 @@
             JitOptRef val1;
             JitOptRef val0;
             seq = stack_pointer[-1];
-            if (PyJitRef_IsUnique(seq) && sym_tuple_length(seq) == 2) {
+            bool fused_iter = false;
+            bool fused_enum = false;
+            if (_Py_lang_opt_enabled) {
+                _PyUOpInstruction *scan = ctx->out_buffer.next - 1;
+                int steps = 0;
+                while (scan >= ctx->out_buffer.start && steps < 10 &&
+                   (scan->opcode == _NOP ||
+                    scan->opcode == _GUARD_TOS_TUPLE ||
+                    scan->opcode == _SET_IP ||
+                    scan->opcode == _CHECK_VALIDITY))
+                {
+                    scan--;
+                    steps++;
+                }
+                if (scan >= ctx->out_buffer.start && scan->opcode == _ITER_NEXT_INLINE) {
+                    uintptr_t fn = scan->operand0;
+                    if (fn == (uintptr_t)PyEnum_Type.tp_iternext ||
+                        fn == (uintptr_t)PyDictIterItem_Type.tp_iternext ||
+                        fn == (uintptr_t)PyZip_Type.tp_iternext)
+                    {
+                        scan->opcode = _ITER_NEXT_UNPACK_2_INLINE;
+                        for (_PyUOpInstruction *p = scan + 1; p < ctx->out_buffer.next; p++) {
+                            p->opcode = _NOP;
+                        }
+                        ADD_OP(_NOP, 0, 0);
+                        fused_iter = true;
+                        fused_enum = (fn == (uintptr_t)PyEnum_Type.tp_iternext);
+                    }
+                }
+            }
+            if (!fused_iter && PyJitRef_IsUnique(seq) && sym_tuple_length(seq) == 2) {
                 ADD_OP(_UNPACK_SEQUENCE_UNIQUE_TWO_TUPLE, oparg, 0);
             }
-            val0 = sym_tuple_getitem(ctx, seq, 0);
-            val1 = sym_tuple_getitem(ctx, seq, 1);
+            if (fused_enum) {
+                val0 = sym_new_compact_int(ctx);
+                val1 = sym_new_not_null(ctx);
+            }
+            else {
+                val0 = sym_tuple_getitem(ctx, seq, 0);
+                val1 = sym_tuple_getitem(ctx, seq, 1);
+            }
             CHECK_STACK_BOUNDS(1);
             stack_pointer[-1] = val1;
             stack_pointer[0] = val0;
@@ -3165,23 +3205,7 @@
             break;
         }
 
-        case _LOAD_ATTR: {
-            JitOptRef owner;
-            JitOptRef attr;
-            JitOptRef *self_or_null;
-            owner = stack_pointer[-1];
-            self_or_null = &stack_pointer[0];
-            sym_set_unshared_local(owner, false);
-            attr = sym_new_not_null(ctx);
-            if (oparg & 1) {
-                self_or_null[0] = sym_new_unknown(ctx);
-            }
-            CHECK_STACK_BOUNDS((oparg&1));
-            stack_pointer[-1] = attr;
-            stack_pointer += (oparg&1);
-            ASSERT_WITHIN_STACK_BOUNDS(__FILE__, __LINE__);
-            break;
-        }
+        /* _LOAD_ATTR is not a viable micro-op for tier 2 */
 
         case _GUARD_TYPE_VERSION: {
             JitOptRef owner;
@@ -3589,7 +3613,27 @@
                 PyObject *right_o = PyStackRef_AsPyObjectBorrow(right);
                 assert((oparg >> 5) <= Py_GE);
                 PyObject *res_o = NULL;
-                if (_Py_datamodel_opt_enabled && Py_TYPE(left_o) == Py_TYPE(right_o)) {
+                if (_Py_lang_opt_enabled &&
+                    ((PyFloat_CheckExact(left_o) && PyLong_CheckExact(right_o) &&
+                            _PyLong_IsCompact((const PyLongObject *)right_o)) ||
+                        (PyLong_CheckExact(left_o) && _PyLong_IsCompact((const PyLongObject *)left_o) &&
+                            PyFloat_CheckExact(right_o))))
+                {
+                    double ld = PyFloat_CheckExact(left_o)
+                    ? PyFloat_AS_DOUBLE(left_o)
+                : (double)_PyLong_CompactValue((const PyLongObject *)left_o);
+                    double rd = PyFloat_CheckExact(right_o)
+                    ? PyFloat_AS_DOUBLE(right_o)
+                : (double)_PyLong_CompactValue((const PyLongObject *)right_o);
+                    int cmp_op = oparg >> 5;
+                    int cmp_res = (cmp_op == Py_LT) ? (ld < rd) :
+                    (cmp_op == Py_LE) ? (ld <= rd) :
+                    (cmp_op == Py_EQ) ? (ld == rd) :
+                    (cmp_op == Py_NE) ? (ld != rd) :
+                    (cmp_op == Py_GT) ? (ld > rd) : (ld >= rd);
+                    res_o = cmp_res ? Py_True : Py_False;
+                }
+                if (res_o == NULL && _Py_datamodel_opt_enabled && Py_TYPE(left_o) == Py_TYPE(right_o)) {
                     res_o = _PyEval_TryFastDataModelRichCompare(left_o, right_o, oparg >> 5);
                     if (res_o == NULL && _PyErr_Occurred(tstate)) {
                         goto error;
@@ -3607,7 +3651,10 @@
                 if (res_o == NULL) {
                     goto error;
                 }
-                if (oparg & 16) {
+                if (PyBool_Check(res_o)) {
+                    res_stackref = (res_o == Py_True) ? PyStackRef_True : PyStackRef_False;
+                }
+                else if (oparg & 16) {
                     int res_bool = PyObject_IsTrue(res_o);
                     Py_DECREF(res_o);
                     if (res_bool < 0) {
@@ -4415,8 +4462,18 @@
                     uop_buffer_last(&ctx->out_buffer)->target = orig_target;
                 }
                 ADD_OP(_ITER_NEXT_INLINE, 0, (uintptr_t)type->tp_iternext);
+                if (_Py_lang_opt_enabled &&
+                    (type == &PyEnum_Type || type == &PyDictIterItem_Type || type == &PyZip_Type))
+                {
+                    next = sym_new_type(ctx, &PyTuple_Type);
+                }
+                else {
+                    next = sym_new_not_null(ctx);
+                }
             }
-            next = sym_new_not_null(ctx);
+            else {
+                next = sym_new_not_null(ctx);
+            }
             CHECK_STACK_BOUNDS(1);
             stack_pointer[0] = next;
             stack_pointer += 1;
@@ -4434,6 +4491,21 @@
             CHECK_STACK_BOUNDS(1);
             stack_pointer[0] = next;
             stack_pointer += 1;
+            ASSERT_WITHIN_STACK_BOUNDS(__FILE__, __LINE__);
+            break;
+        }
+
+        case _ITER_NEXT_UNPACK_2_INLINE: {
+            JitOptRef val1;
+            JitOptRef val0;
+            PyObject *iternext_fn = (PyObject *)this_instr->operand0;
+            (void)iternext_fn;
+            val0 = sym_new_not_null(ctx);
+            val1 = sym_new_not_null(ctx);
+            CHECK_STACK_BOUNDS(2);
+            stack_pointer[0] = val1;
+            stack_pointer[1] = val0;
+            stack_pointer += 2;
             ASSERT_WITHIN_STACK_BOUNDS(__FILE__, __LINE__);
             break;
         }
@@ -6083,7 +6155,7 @@
                 PyObject *lhs_o = PyStackRef_AsPyObjectBorrow(lhs);
                 PyObject *rhs_o = PyStackRef_AsPyObjectBorrow(rhs);
                 assert(_PyEval_BinaryOps[oparg]);
-                #if defined(TIER_ONE)
+                #if defined(TIER_ONE) || defined(TIER_TWO)
                 res_stackref = _PyEval_BinaryOpInPlace(&lhs, &rhs, lhs_o, rhs_o, oparg);
                 if (PyStackRef_IsNull(res)) {
                     JUMP_TO_LABEL(error);
@@ -6141,6 +6213,22 @@
                     ADD_OP(_GUARD_NOS_FLOAT, 0, 0);
                     sym_set_type(lhs, &PyFloat_Type);
                     lhs_float = true;
+                }
+                if (_Py_lang_opt_enabled) {
+                    if (lhs_float && !sym_has_type(rhs) &&
+                        sym_get_probable_type(rhs) == &PyLong_Type)
+                    {
+                        ADD_OP(_GUARD_TOS_INT, 0, 0);
+                        sym_set_compact_int(rhs);
+                        rhs_int = true;
+                    }
+                    if (rhs_float && !sym_has_type(lhs) &&
+                        sym_get_probable_type(lhs) == &PyLong_Type)
+                    {
+                        ADD_OP(_GUARD_NOS_INT, 0, 0);
+                        sym_set_compact_int(lhs);
+                        lhs_int = true;
+                    }
                 }
             }
             if ((is_add || is_sub || is_mul || is_truediv) && lhs_float && rhs_float) {
