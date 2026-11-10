@@ -3675,6 +3675,237 @@ _PyEval_WriteStructFloatSlot(PyObject **addr, PyObject *slot_o, double dres)
 }
 
 static inline Py_ALWAYS_INLINE int
+_PyEval_DecodeSimpleCallArgs(PyThreadState *tstate, _PyInterpreterFrame *frame,
+                             _Py_CODEUNIT *ni, int max_args, uint8_t target_call_op,
+                             PyObject **out_args, int *out_nargs, _Py_CODEUNIT **out_call_instr)
+{
+    int nargs = 0;
+    int pos = 0;
+    PyObject *consts = NULL;
+    for (;;) {
+        uint8_t op = ni[pos].op.code;
+        int arg = ni[pos].op.arg;
+        if (op == target_call_op && arg == nargs) {
+            *out_nargs = nargs;
+            *out_call_instr = &ni[pos];
+            return 1;
+        }
+        if (nargs >= max_args) {
+            return 0;
+        }
+        if (op == LOAD_FAST || op == LOAD_FAST_BORROW) {
+            _PyStackRef ref = frame->localsplus[arg];
+            if (PyStackRef_IsNull(ref)) {
+                return 0;
+            }
+            out_args[nargs++] = PyStackRef_AsPyObjectBorrow(ref);
+            pos++;
+        }
+        else if (op == LOAD_FAST_LOAD_FAST || op == LOAD_FAST_BORROW_LOAD_FAST_BORROW) {
+            if (nargs + 2 > max_args) {
+                return 0;
+            }
+            _PyStackRef r0 = frame->localsplus[arg >> 4];
+            _PyStackRef r1 = frame->localsplus[arg & 15];
+            if (PyStackRef_IsNull(r0) || PyStackRef_IsNull(r1)) {
+                return 0;
+            }
+            out_args[nargs++] = PyStackRef_AsPyObjectBorrow(r0);
+            out_args[nargs++] = PyStackRef_AsPyObjectBorrow(r1);
+            pos++;
+        }
+        else if (op == LOAD_CONST) {
+            if (consts == NULL) {
+                consts = _PyFrame_GetCode(frame)->co_consts;
+            }
+            out_args[nargs++] = PyTuple_GET_ITEM(consts, arg);
+            pos++;
+        }
+        else if (op == LOAD_SMALL_INT) {
+            out_args[nargs++] = (PyObject *)&_PyLong_SMALL_INTS[_PY_NSMALLNEGINTS + arg];
+            pos++;
+        }
+        else if (op == LOAD_COMMON_CONSTANT) {
+            out_args[nargs++] = PyStackRef_AsPyObjectBorrow(tstate->interp->common_consts[arg]);
+            pos++;
+        }
+        else if (op == LOAD_DEREF) {
+            _PyStackRef cref = frame->localsplus[arg];
+            if (PyStackRef_IsNull(cref)) {
+                return 0;
+            }
+            PyObject *cell = PyStackRef_AsPyObjectBorrow(cref);
+            if (!PyCell_Check(cell) || PyCell_GET(cell) == NULL) {
+                return 0;
+            }
+            out_args[nargs++] = PyCell_GET(cell);
+            pos++;
+        }
+        else {
+            return 0;
+        }
+    }
+}
+
+static inline Py_ALWAYS_INLINE int
+_PyEval_TryFuseMethodWithValuesTier1(PyThreadState *tstate, _PyInterpreterFrame *frame,
+                                     _Py_CODEUNIT **pnext_instr, PyObject *descr,
+                                     _PyStackRef owner, int is_tracing,
+                                     _PyStackRef *res_out)
+{
+    if (is_tracing || tstate->c_tracefunc || tstate->c_profilefunc ||
+        IS_PEP523_HOOKED(tstate) || !PyFunction_Check(descr))
+    {
+        return 0;
+    }
+    PyObject *raw_args[4];
+    int nargs = 0;
+    _Py_CODEUNIT *call_instr = NULL;
+    if (!_PyEval_DecodeSimpleCallArgs(tstate, frame, *pnext_instr, 3,
+                                      CALL_PY_EXACT_ARGS, &raw_args[1], &nargs, &call_instr))
+    {
+        return 0;
+    }
+    uint32_t cached_fver = read_u32(((_PyCallCache *)(call_instr + 1))->func_version);
+    if (cached_fver == 0 || ((PyFunctionObject *)descr)->func_version != cached_fver) {
+        return 0;
+    }
+    raw_args[0] = PyStackRef_AsPyObjectBorrow(owner);
+    int sf_handled = 0;
+    PyObject *sf_res = _PyEval_TryFastStdlibFuncCall(
+        tstate, descr, raw_args, nargs + 1, &sf_handled);
+    if (!sf_handled || sf_res == NULL) {
+        return 0;
+    }
+    STAT_INC(LOAD_ATTR, hit);
+    STAT_INC(CALL, hit);
+    PyStackRef_CLOSE(owner);
+    _Py_CODEUNIT *after_call = call_instr + 1 + INLINE_CACHE_ENTRIES_CALL;
+    if (after_call->op.code == POP_TOP) {
+        Py_DECREF(sf_res);
+        *pnext_instr = after_call + 1;
+        return 2;
+    }
+    *res_out = PyStackRef_FromPyObjectSteal(sf_res);
+    *pnext_instr = after_call;
+    return 1;
+}
+
+static inline Py_ALWAYS_INLINE int
+_PyEval_TryFuseMethodNoDictTier1(PyThreadState *tstate, _PyInterpreterFrame *frame,
+                                 _Py_CODEUNIT **pnext_instr, PyObject *descr,
+                                 _PyStackRef owner, int is_tracing,
+                                 _PyStackRef *res_out)
+{
+    if (is_tracing || tstate->c_tracefunc || tstate->c_profilefunc ||
+        !Py_IS_TYPE(descr, &PyMethodDescr_Type))
+    {
+        return 0;
+    }
+    PyObject *owner_o = PyStackRef_AsPyObjectBorrow(owner);
+    int is_dict = PyDict_CheckExact(owner_o);
+    if (!is_dict && !PyUnicode_CheckExact(owner_o)) {
+        return 0;
+    }
+    PyObject *fast_args[2];
+    int nargs = 0;
+    _Py_CODEUNIT *call_instr = NULL;
+    if (!_PyEval_DecodeSimpleCallArgs(tstate, frame, *pnext_instr, 2,
+                                      CALL_METHOD_DESCRIPTOR_FAST, fast_args, &nargs, &call_instr))
+    {
+        return 0;
+    }
+    if (nargs < 1 || nargs > 2) {
+        return 0;
+    }
+    if (is_dict && !PyUnicode_CheckExact(fast_args[0]) && !PyLong_CheckExact(fast_args[0])) {
+        return 0;
+    }
+    PyMethodDescrObject *method = (PyMethodDescrObject *)descr;
+    if ((method->d_method->ml_flags & _Py_METH_CALL_FLAGS) != METH_FASTCALL) {
+        return 0;
+    }
+    int md_handled = 0;
+    PyObject *res_o = _PyEval_TryFastMethodDescriptorFast(
+        (void *)method->d_method->ml_meth, owner_o, fast_args, nargs, &md_handled);
+    if (!md_handled || res_o == NULL) {
+        if (_PyErr_Occurred(tstate)) {
+            _PyErr_Clear(tstate);
+        }
+        return 0;
+    }
+    STAT_INC(LOAD_ATTR, hit);
+    STAT_INC(CALL, hit);
+    PyStackRef_CLOSE(owner);
+    _Py_CODEUNIT *after_call = call_instr + 1 + INLINE_CACHE_ENTRIES_CALL;
+    if (after_call->op.code == POP_TOP) {
+        Py_DECREF(res_o);
+        *pnext_instr = after_call + 1;
+        return 2;
+    }
+    if (after_call->op.code == TO_BOOL_BOOL && PyBool_Check(res_o)) {
+        after_call += 1 + INLINE_CACHE_ENTRIES_TO_BOOL;
+    }
+    *res_out = PyStackRef_FromPyObjectSteal(res_o);
+    *pnext_instr = after_call;
+    return 1;
+}
+
+static inline Py_ALWAYS_INLINE int
+_PyEval_TryFastStdlibPyExactArgs(PyThreadState *tstate, _PyInterpreterFrame *frame,
+                                 _PyStackRef *stack_pointer, _PyStackRef callable,
+                                 _PyStackRef self_or_null, _PyStackRef *args, int oparg,
+                                 int *out_err)
+{
+    *out_err = 0;
+    if (!_Py_stdlib_meta_opt_enabled || tstate->c_tracefunc || tstate->c_profilefunc) {
+        return 0;
+    }
+    int has_self = !PyStackRef_IsNull(self_or_null);
+    int total_args = oparg + has_self;
+    if (total_args < 1 || total_args > 5) {
+        return 0;
+    }
+    PyObject *raw_args[5];
+    if (has_self) {
+        raw_args[0] = PyStackRef_AsPyObjectBorrow(self_or_null);
+        for (int i = 0; i < oparg; i++) {
+            raw_args[i + 1] = PyStackRef_AsPyObjectBorrow(args[i]);
+        }
+    }
+    else {
+        for (int i = 0; i < oparg; i++) {
+            raw_args[i] = PyStackRef_AsPyObjectBorrow(args[i]);
+        }
+    }
+    int sf_handled = 0;
+    _PyFrame_SetStackPointer(frame, stack_pointer);
+    _PyFrame_StackPointerValidate(frame);
+    PyObject *sf_res = _PyEval_TryFastStdlibFuncCall(
+        tstate, PyStackRef_AsPyObjectBorrow(callable), raw_args, total_args, &sf_handled);
+    if (sf_handled) {
+        _PyFrame_SetStackPointer(frame, stack_pointer - 2 - oparg);
+        for (int i = 0; i < oparg; i++) {
+            PyStackRef_CLOSE(args[i]);
+        }
+        if (has_self) {
+            PyStackRef_CLOSE(self_or_null);
+        }
+        PyStackRef_CLOSE(callable);
+        _PyFrame_SetStackPointer(frame, stack_pointer);
+        _PyFrame_StackPointerInvalidate(frame);
+        if (sf_res == NULL) {
+            *out_err = 1;
+            return 1;
+        }
+        args[-2] = PyStackRef_FromPyObjectSteal(sf_res);
+        return 1;
+    }
+    _PyFrame_StackPointerInvalidate(frame);
+    return 0;
+}
+
+static inline Py_ALWAYS_INLINE int
 _PyEval_LoadAttrSlotTier1(_PyInterpreterFrame *frame, _Py_CODEUNIT **pnext_instr,
                           PyObject *owner_o, uint16_t index, int oparg,
                           int is_tracing, _PyStackRef *attr_out)

@@ -401,6 +401,7 @@ PyAPI_DATA(int) _Py_jinja_opt_enabled;
 PyAPI_DATA(int) _Py_pyparsing_opt_enabled;
 PyAPI_DATA(int) _Py_tree_opt_enabled;
 PyAPI_DATA(int) _Py_lang_opt_enabled;
+PyAPI_DATA(int) _Py_stdlib_meta_opt_enabled;
 PyAPI_FUNC(PyObject *) _PyType_TryFastInlineIterDict(PyObject *self);
 PyAPI_FUNC(int) _PyEval_TryBulkGraphDictFromGen(PyObject *dict, PyObject *gen_o);
 PyAPI_FUNC(int) _PyEval_FastRationalOpBig(PyObject *left_o, PyObject *right_o,
@@ -462,6 +463,15 @@ PyAPI_FUNC(int) _PyEval_TryBulkForLoop(PyThreadState *tstate, struct _PyInterpre
 PyAPI_FUNC(int) _PyEval_CanBulkForIter(PyCodeObject *code, Py_ssize_t for_iter_bc, int oparg);
 PyAPI_FUNC(int) _PyEval_TryForIterUnpack2(PyObject *iter_o, PyObject **out_v0, PyObject **out_v1);
 PyAPI_FUNC(PyObject *) _PyEval_TryPolymorphicLoadAttr(PyObject *owner, PyObject *name, PyCodeObject *code, int instr_offset, int oparg, PyObject **out_self_or_null, int *handled);
+PyAPI_FUNC(PyObject *) _PyEval_TryFastStdlibFuncCall(PyThreadState *tstate, PyObject *func_obj, PyObject *const *args, Py_ssize_t total_args, int *handled);
+PyAPI_FUNC(int) _PyEval_TryShortCircuitEAFP(PyThreadState *tstate, struct _PyInterpreterFrame *frame, const void *this_instr, PyObject *exc_type, const void **out_next_instr);
+PyAPI_FUNC(int) _PyEval_HasShortCircuitEAFP(PyCodeObject *code, int instr_offset);
+PyAPI_FUNC(int) _PyEval_TryFastLoadAttrOrEAFP(PyThreadState *tstate, struct _PyInterpreterFrame *frame, const void *this_instr, PyObject *owner, PyObject *name, PyObject **out_res, const void **out_next_instr);
+PyAPI_FUNC(int) _PyEval_TryFastTupleIsInstance(PyObject *inst_o, PyObject *cls_o);
+PyAPI_FUNC(PyObject *) _PyEval_TryFastBuiltinGetHasAttr(PyObject *callable_o, PyObject *const *args, Py_ssize_t total_args, int *handled);
+PyAPI_FUNC(PyObject *) _PyEval_TryFastMethodDescriptorFast(void *cfunc, PyObject *self, PyObject *const *args, Py_ssize_t nargs, int *handled);
+PyAPI_FUNC(PyObject *) _PyEval_TryFastMethodDescriptorO(void *cfunc, PyObject *self, PyObject *arg, int *handled);
+PyAPI_FUNC(int) _PyEval_HasStdlibFusedMethod(PyCodeObject *code, int instr_offset);
 
 struct _specialization_cache {
     // In order to avoid bloating the bytecode with lots of inline caches, the

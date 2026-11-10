@@ -843,6 +843,7 @@ _PyJit_translate_single_bytecode_to_trace(
         (opcode == CALL_PY_GENERAL || opcode == CALL_BOUND_METHOD_GENERAL ||
          opcode == CALL_KW_PY || opcode == CALL_KW_BOUND_METHOD ||
          opcode == CALL_ALLOC_AND_ENTER_INIT ||
+         (_Py_stdlib_meta_opt_enabled && (opcode == CALL_PY_EXACT_ARGS || opcode == CALL_BOUND_METHOD_EXACT_ARGS)) ||
          (_Py_lang_opt_enabled && opcode == CALL)) &&
         frame == tracer->prev_state.instr_frame;
     bool needs_guard_ip = OPCODE_HAS_NEEDS_GUARD_IP(opcode) && !fast_inlined_py_call;
@@ -930,10 +931,21 @@ _PyJit_translate_single_bytecode_to_trace(
         goto done;
     }
 
-    if (_Py_lang_opt_enabled &&
+    if ((_Py_lang_opt_enabled || _Py_stdlib_meta_opt_enabled) &&
         (opcode == FOR_ITER || opcode == FOR_ITER_LIST ||
          opcode == FOR_ITER_TUPLE || opcode == FOR_ITER_RANGE) &&
         _PyEval_CanBulkForIter(old_code, target, oparg))
+    {
+        if (uop_buffer_length(trace) <= 24) {
+            goto unsupported;
+        }
+        ADD_TO_TRACE(_EXIT_TRACE, 0, 0, target);
+        goto done;
+    }
+
+    if (_Py_stdlib_meta_opt_enabled &&
+        (_PyEval_HasShortCircuitEAFP(old_code, target) ||
+         _PyEval_HasStdlibFusedMethod(old_code, target)))
     {
         if (uop_buffer_length(trace) <= 24) {
             goto unsupported;
@@ -1047,7 +1059,9 @@ _PyJit_translate_single_bytecode_to_trace(
                 target = orig_target;
                 uint32_t uop = expansion->uops[i].uop;
                 if (fast_inlined_py_call) {
-                    if (uop == _PY_FRAME_GENERAL || uop == _ALLOCATE_OBJECT) {
+                    if (uop == _PY_FRAME_GENERAL || uop == _ALLOCATE_OBJECT ||
+                        uop == _INIT_CALL_PY_EXACT_ARGS)
+                    {
                         uop = _CALL_NON_PY_GENERAL;
                     }
                     else if (uop == _PY_FRAME_KW) {
@@ -1057,6 +1071,7 @@ _PyJit_translate_single_bytecode_to_trace(
                              uop == _RECORD_CALLABLE || uop == _RECORD_CALLABLE_KW ||
                              uop == _RECORD_BOUND_METHOD ||
                              uop == _CHECK_FUNCTION_VERSION || uop == _CHECK_FUNCTION_VERSION_KW ||
+                             uop == _CHECK_FUNCTION_EXACT_ARGS || uop == _CHECK_STACK_SPACE ||
                              uop == _CHECK_OBJECT ||
                              uop == _CHECK_RECURSION_REMAINING || uop == _CREATE_INIT_FRAME)
                     {
@@ -1066,7 +1081,11 @@ _PyJit_translate_single_bytecode_to_trace(
                 uint64_t operand = 0;
                 // Add one to account for the actual opcode/oparg pair:
                 int offset = expansion->uops[i].offset + 1;
-                switch (expansion->uops[i].size) {
+                int size = expansion->uops[i].size;
+                if (fast_inlined_py_call && uop == _CALL_NON_PY_GENERAL) {
+                    size = OPARG_SIMPLE;
+                }
+                switch (size) {
                     case OPARG_SIMPLE:
                         assert(opcode != _JUMP_BACKWARD_NO_INTERRUPT && opcode != JUMP_BACKWARD);
                         break;
