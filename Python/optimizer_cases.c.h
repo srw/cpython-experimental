@@ -3068,31 +3068,7 @@
             break;
         }
 
-        case _LOAD_SUPER_ATTR_METHOD: {
-            JitOptRef self_st;
-            JitOptRef class_st;
-            JitOptRef attr;
-            JitOptRef self_or_null;
-            self_st = stack_pointer[-1];
-            class_st = stack_pointer[-2];
-            self_or_null = self_st;
-            PyTypeObject *su_type = (PyTypeObject *)sym_get_const(ctx, class_st);
-            PyTypeObject *obj_type = sym_get_type(self_st);
-            CHECK_STACK_BOUNDS(-3);
-            stack_pointer += -3;
-            ASSERT_WITHIN_STACK_BOUNDS(__FILE__, __LINE__);
-            PyObject *name = get_co_name(ctx, oparg >> 2);
-            attr = lookup_super_attr(ctx, dependencies, this_instr,
-                                 su_type, obj_type, name,
-                                 _LOAD_CONST_INLINE_BORROW,
-                                 _LOAD_CONST_INLINE, _SWAP);
-            CHECK_STACK_BOUNDS(2);
-            stack_pointer[0] = attr;
-            stack_pointer[1] = self_or_null;
-            stack_pointer += 2;
-            ASSERT_WITHIN_STACK_BOUNDS(__FILE__, __LINE__);
-            break;
-        }
+        /* _LOAD_SUPER_ATTR_METHOD is not a viable micro-op for tier 2 */
 
         /* _LOAD_ATTR is not a viable micro-op for tier 2 */
 
@@ -3767,7 +3743,15 @@
                 /* Start of uop copied from bytecodes for constant evaluation */
                 PyObject *left_o = PyStackRef_AsPyObjectBorrow(left);
                 PyObject *right_o = PyStackRef_AsPyObjectBorrow(right);
-                int res = PySequence_Contains(right_o, left_o);
+                int res = -2;
+                if (_Py_dotnet11_opt_enabled) {
+                    if (!_PyEval_TryFastContainsOp(left_o, right_o, &res)) {
+                        res = -2;
+                    }
+                }
+                if (res == -2) {
+                    res = PySequence_Contains(right_o, left_o);
+                }
                 if (res < 0) {
                     JUMP_TO_LABEL(error);
                 }
@@ -3875,7 +3859,15 @@
                     PyObject *right_o = PyStackRef_AsPyObjectBorrow(right);
                     assert(PyAnySet_CheckExact(right_o));
                     STAT_INC(CONTAINS_OP, hit);
-                    int res = _PySet_Contains((PySetObject *)right_o, left_o);
+                    int res = -2;
+                    if (_Py_dotnet11_opt_enabled) {
+                        if (!_PyEval_TryFastContainsOp(left_o, right_o, &res)) {
+                            res = -2;
+                        }
+                    }
+                    if (res == -2) {
+                        res = _PySet_Contains((PySetObject *)right_o, left_o);
+                    }
                     if (res < 0) {
                         JUMP_TO_LABEL(error);
                     }

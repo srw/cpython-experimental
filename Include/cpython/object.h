@@ -402,6 +402,7 @@ PyAPI_DATA(int) _Py_pyparsing_opt_enabled;
 PyAPI_DATA(int) _Py_tree_opt_enabled;
 PyAPI_DATA(int) _Py_lang_opt_enabled;
 PyAPI_DATA(int) _Py_stdlib_meta_opt_enabled;
+PyAPI_DATA(int) _Py_dotnet11_opt_enabled;
 PyAPI_FUNC(PyObject *) _PyType_TryFastInlineIterDict(PyObject *self);
 PyAPI_FUNC(int) _PyEval_TryBulkGraphDictFromGen(PyObject *dict, PyObject *gen_o);
 PyAPI_FUNC(int) _PyEval_FastRationalOpBig(PyObject *left_o, PyObject *right_o,
@@ -472,6 +473,13 @@ PyAPI_FUNC(PyObject *) _PyEval_TryFastBuiltinGetHasAttr(PyObject *callable_o, Py
 PyAPI_FUNC(PyObject *) _PyEval_TryFastMethodDescriptorFast(void *cfunc, PyObject *self, PyObject *const *args, Py_ssize_t nargs, int *handled);
 PyAPI_FUNC(PyObject *) _PyEval_TryFastMethodDescriptorO(void *cfunc, PyObject *self, PyObject *arg, int *handled);
 PyAPI_FUNC(int) _PyEval_HasStdlibFusedMethod(PyCodeObject *code, int instr_offset);
+PyAPI_FUNC(PyObject *) _PyEval_TryFastRuntimeAsyncAwait(PyThreadState *tstate, struct _PyInterpreterFrame *frame, PyObject *func_o, PyObject *const *args, Py_ssize_t total_args, const void *after_call_instr, void *out_next_instr_p, int *handled);
+PyAPI_FUNC(PyObject *) _PyEval_TryFastSendCoro(PyThreadState *tstate, PyObject *coro_obj, int *handled);
+PyAPI_FUNC(int) _PyEval_TryFastSliceCompare(PyThreadState *tstate, struct _PyInterpreterFrame *frame, PyObject *container_o, PyObject *start_o, PyObject *stop_o, PyObject *below_o, const void *next_instr_v, const void **out_next_instr, PyObject **out_res, int *out_pop_below);
+PyAPI_FUNC(int) _PyEval_TryFastSuperMethodCall(PyThreadState *tstate, struct _PyInterpreterFrame *frame, const void *this_instr_v, void *pnext_instr, PyTypeObject *cls, PyObject *self, PyObject *name, int is_tracing, PyObject **out_res, int *out_method_found);
+PyAPI_FUNC(int) _PyEval_TryFastSuperInit(PyTypeObject *tp, PyObject *init_func_o, PyObject *self_o, PyObject *const *args, int nargs);
+PyAPI_FUNC(int) _PyEval_TryFastContainsOp(PyObject *lhs_o, PyObject *rhs_o, int *out_res);
+PyAPI_FUNC(int) _PyEval_HasDotnetFusedSite(PyCodeObject *code, int instr_offset);
 
 struct _specialization_cache {
     // In order to avoid bloating the bytecode with lots of inline caches, the

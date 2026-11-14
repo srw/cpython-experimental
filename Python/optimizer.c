@@ -843,8 +843,9 @@ _PyJit_translate_single_bytecode_to_trace(
         (opcode == CALL_PY_GENERAL || opcode == CALL_BOUND_METHOD_GENERAL ||
          opcode == CALL_KW_PY || opcode == CALL_KW_BOUND_METHOD ||
          opcode == CALL_ALLOC_AND_ENTER_INIT ||
-         (_Py_stdlib_meta_opt_enabled && (opcode == CALL_PY_EXACT_ARGS || opcode == CALL_BOUND_METHOD_EXACT_ARGS)) ||
-         (_Py_lang_opt_enabled && opcode == CALL)) &&
+         ((_Py_stdlib_meta_opt_enabled || _Py_dotnet11_opt_enabled) &&
+          (opcode == CALL_PY_EXACT_ARGS || opcode == CALL_BOUND_METHOD_EXACT_ARGS)) ||
+         ((_Py_lang_opt_enabled || _Py_dotnet11_opt_enabled) && opcode == CALL)) &&
         frame == tracer->prev_state.instr_frame;
     bool needs_guard_ip = OPCODE_HAS_NEEDS_GUARD_IP(opcode) && !fast_inlined_py_call;
     if (has_dynamic_jump_taken && !needs_guard_ip) {
@@ -931,7 +932,7 @@ _PyJit_translate_single_bytecode_to_trace(
         goto done;
     }
 
-    if ((_Py_lang_opt_enabled || _Py_stdlib_meta_opt_enabled) &&
+    if ((_Py_lang_opt_enabled || _Py_stdlib_meta_opt_enabled || _Py_dotnet11_opt_enabled) &&
         (opcode == FOR_ITER || opcode == FOR_ITER_LIST ||
          opcode == FOR_ITER_TUPLE || opcode == FOR_ITER_RANGE) &&
         _PyEval_CanBulkForIter(old_code, target, oparg))
@@ -943,9 +944,11 @@ _PyJit_translate_single_bytecode_to_trace(
         goto done;
     }
 
-    if (_Py_stdlib_meta_opt_enabled &&
-        (_PyEval_HasShortCircuitEAFP(old_code, target) ||
-         _PyEval_HasStdlibFusedMethod(old_code, target)))
+    if ((_Py_stdlib_meta_opt_enabled &&
+         (_PyEval_HasShortCircuitEAFP(old_code, target) ||
+          _PyEval_HasStdlibFusedMethod(old_code, target))) ||
+        (_Py_dotnet11_opt_enabled &&
+         _PyEval_HasDotnetFusedSite(old_code, target)))
     {
         if (uop_buffer_length(trace) <= 24) {
             goto unsupported;
