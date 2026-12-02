@@ -3843,6 +3843,9 @@ sys__set_graph_opt(PyObject *module, PyObject *arg)
         return NULL;
     }
     _Py_graph_opt_enabled = flag;
+#ifdef _Py_TIER2
+    _Py_Executors_InvalidateAll(_PyInterpreterState_GET(), 0);
+#endif
     return PyBool_FromLong(prev);
 }
 
@@ -3855,6 +3858,9 @@ sys__set_sym_opt(PyObject *module, PyObject *arg)
         return NULL;
     }
     _Py_sym_opt_enabled = flag;
+#ifdef _Py_TIER2
+    _Py_Executors_InvalidateAll(_PyInterpreterState_GET(), 0);
+#endif
     return PyBool_FromLong(prev);
 }
 

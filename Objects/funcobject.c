@@ -224,9 +224,6 @@ PyFunction_NewWithQualName(PyObject *code, PyObject *globals, PyObject *qualname
     op->func_typeparams = NULL;
     op->vectorcall = _PyFunction_Vectorcall;
     op->func_version = FUNC_VERSION_UNSET;
-    if (code_obj->co_version != 0) {
-        _PyFunction_SetVersion(op, code_obj->co_version);
-    }
     if (((code_obj->co_flags & CO_NESTED) == 0) ||
         (code_obj->co_flags & CO_METHOD)) {
         // Use deferred reference counting for top-level functions, but not
@@ -1078,6 +1075,18 @@ func_set_strict_sig(PyObject *self, PyObject *value, void *Py_UNUSED(ignored))
     }
     PyFunctionObject *op = _PyFunction_CAST(self);
     PyCodeObject *co = (PyCodeObject *)op->func_code;
+    if (sig != 0) {
+        PyObject *cloned = PyObject_CallMethodNoArgs((PyObject *)co, &_Py_ID(replace));
+        if (cloned == NULL) {
+            return -1;
+        }
+        if (func_set_code(self, cloned, NULL) < 0) {
+            Py_DECREF(cloned);
+            return -1;
+        }
+        Py_DECREF(cloned);
+        co = (PyCodeObject *)op->func_code;
+    }
     if (co->co_extra == NULL || ((uintptr_t)co->co_extra & 1) != 0) {
         co->co_extra = (void *)(uintptr_t)sig;
     }

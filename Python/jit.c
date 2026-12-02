@@ -551,6 +551,8 @@ extern double __floattidf(__int128);
 extern __int128 __divti3(__int128, __int128);
 extern __int128 __modti3(__int128, __int128);
 #endif
+extern int _PyEval_BulkGraphForIter(PyThreadState *tstate, _PyInterpreterFrame *frame,
+                                    _PyStackRef iter, int oparg);
 
 #include "jit_stencils.h"
 

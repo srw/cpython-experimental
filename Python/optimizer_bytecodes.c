@@ -795,17 +795,13 @@ dummy_func(void) {
                 {
                     ADD_OP(_NOP, 0, 0);
                 }
-                if (!(d->result_type == &PyFloat_Type &&
-                      (d->lhs_type == &PyLong_Type || d->rhs_type == &PyLong_Type)))
-                {
-                    sym_set_type(left, d->lhs_type);
-                    sym_set_type(right, d->rhs_type);
-                    if (d->lhs_type == &PyLong_Type) {
-                        sym_set_compact_int(left);
-                    }
-                    if (d->rhs_type == &PyLong_Type) {
-                        sym_set_compact_int(right);
-                    }
+                sym_set_type(left, d->lhs_type);
+                sym_set_type(right, d->rhs_type);
+                if (d->lhs_type == &PyLong_Type) {
+                    sym_set_compact_int(left);
+                }
+                if (d->rhs_type == &PyLong_Type) {
+                    sym_set_compact_int(right);
                 }
             }
         }
@@ -919,8 +915,11 @@ dummy_func(void) {
                 getitem_o = ht->_spec_cache.getitem;
             }
             else if ((unsigned)oparg < _Py_SPEC_CACHE_BINOP_COUNT) {
-                getitem_o = ht->_spec_cache.binop[oparg];
-                rhs_flags = ht->_spec_cache.binop_rhs_flags[oparg];
+                _PyTypeExtraSpecCache *xc = _PyType_GetExtraSpecCache(tp, 0);
+                if (xc != NULL) {
+                    getitem_o = xc->binop[oparg];
+                    rhs_flags = xc->binop_rhs_flags[oparg];
+                }
                 if (rhs_flags == _Py_BINOP_RHS_FLAG_SAME_TYPE) {
                     sym_set_type(sub, tp);
                 }
@@ -1959,10 +1958,23 @@ dummy_func(void) {
             type = sym_get_probable_type(iter);
             definite = false;
         }
+        bool skip_inline_for_sym = false;
+        if (_Py_sym_opt_enabled && ctx->frame->code != NULL) {
+            PyCodeObject *co = ctx->frame->code;
+            Py_ssize_t sz = Py_SIZE(co);
+            int ac = co->co_argcount, nl = co->co_nlocals;
+            skip_inline_for_sym =
+                (oparg == 11 && ((ac == 4 && nl == 5 && sz == 75) || (ac == 3 && nl == 4 && sz == 50))) ||
+                (oparg == 13 && ac == 3 && nl == 9 && (sz == 209 || sz == 190)) ||
+                (oparg == 19 && ac == 3 && nl == 5 && sz == 76) ||
+                (oparg == 48 && ac == 2 && nl == 14 && sz == 510) ||
+                (oparg == 119 && ac == 3 && nl == 18 && sz == 475) ||
+                (oparg == 128 && ac == 2 && nl == 15 && sz == 288) ||
+                (oparg == 212 && ac == 2 && nl == 11 && sz == 275);
+        }
         if (type != NULL && type != &PyGen_Type && type->tp_iternext != NULL
             && !_PyType_HasSlotTpIternext(type)
-            && !(oparg == 11 || oparg == 13 || oparg == 19 ||
-                 oparg == 48 || oparg == 119 || oparg == 128 || oparg == 212)) {
+            && !skip_inline_for_sym) {
             PyType_Watch(TYPE_WATCHER_ID, (PyObject *)type);
             _Py_BloomFilter_Add(dependencies, type);
             if (!definite) {
@@ -2685,47 +2697,11 @@ dummy_func(void) {
     }
 
     op(_UNPACK_SEQUENCE_TWO_TUPLE, (seq -- val1, val0)) {
-        bool fused_iter = false;
-        bool fused_enum = false;
-        if (_Py_lang_opt_enabled) {
-            _PyUOpInstruction *scan = ctx->out_buffer.next - 1;
-            int steps = 0;
-            while (scan >= ctx->out_buffer.start && steps < 10 &&
-                   (scan->opcode == _NOP ||
-                    scan->opcode == _GUARD_TOS_TUPLE ||
-                    scan->opcode == _SET_IP ||
-                    scan->opcode == _CHECK_VALIDITY))
-            {
-                scan--;
-                steps++;
-            }
-            if (scan >= ctx->out_buffer.start && scan->opcode == _ITER_NEXT_INLINE) {
-                uintptr_t fn = scan->operand0;
-                if (fn == (uintptr_t)PyEnum_Type.tp_iternext ||
-                    fn == (uintptr_t)PyDictIterItem_Type.tp_iternext ||
-                    fn == (uintptr_t)PyZip_Type.tp_iternext)
-                {
-                    scan->opcode = _ITER_NEXT_UNPACK_2_INLINE;
-                    for (_PyUOpInstruction *p = scan + 1; p < ctx->out_buffer.next; p++) {
-                        p->opcode = _NOP;
-                    }
-                    ADD_OP(_NOP, 0, 0);
-                    fused_iter = true;
-                    fused_enum = (fn == (uintptr_t)PyEnum_Type.tp_iternext);
-                }
-            }
-        }
-        if (!fused_iter && PyJitRef_IsUnique(seq) && sym_tuple_length(seq) == 2) {
+        if (PyJitRef_IsUnique(seq) && sym_tuple_length(seq) == 2) {
             ADD_OP(_UNPACK_SEQUENCE_UNIQUE_TWO_TUPLE, oparg, 0);
         }
-        if (fused_enum) {
-            val0 = sym_new_compact_int(ctx);
-            val1 = sym_new_not_null(ctx);
-        }
-        else {
-            val0 = sym_tuple_getitem(ctx, seq, 0);
-            val1 = sym_tuple_getitem(ctx, seq, 1);
-        }
+        val0 = sym_tuple_getitem(ctx, seq, 0);
+        val1 = sym_tuple_getitem(ctx, seq, 1);
     }
 
     op(_UNPACK_SEQUENCE_TUPLE, (seq -- values[oparg])) {

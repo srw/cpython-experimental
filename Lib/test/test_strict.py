@@ -346,6 +346,84 @@ class StrictTests(unittest.TestCase):
         expected_rec = sum(1.25 * (i & 15) + (i & 7) for i in range(2500))
         self.assertEqual(multi_expr_init_loop(2500), expected_rec)
 
+    def test_strict_return_contract_and_caller_enforcement(self):
+        @strict
+        def add_any(x) -> int:
+            return x + x
+
+        self.assertEqual(add_any(3), 6)
+        with self.assertRaises(TypeError):
+            add_any("a")
+
+        @strict
+        def pow_ints(x: int, y: int) -> int:
+            return x ** y
+
+        self.assertEqual(pow_ints(2, 3), 8)
+        with self.assertRaises(TypeError):
+            pow_ints(2, -1)
+
+        @strict
+        def div_ints(x: int, y: int) -> int:
+            return x / y
+
+        with self.assertRaises(TypeError):
+            div_ints(4, 2)
+
+        @strict
+        def strict_callee(x: int) -> int:
+            return x + 1
+
+        @strict
+        def strict_caller(x):
+            return strict_callee(x)
+
+        self.assertEqual(strict_caller(5), 6)
+        with self.assertRaises(TypeError):
+            strict_caller("bad")
+
+        @strict
+        def reassign_local(x: int) -> int:
+            y = x
+            y = "not_int"
+            return y
+
+        with self.assertRaises(TypeError):
+            reassign_local(1)
+
+    def test_strict_shared_code_isolation(self):
+        def make_fn():
+            def f(x: int) -> int:
+                return x
+            return f
+
+        f1 = make_fn()
+        f2 = make_fn()
+        f1 = strict(f1)
+        self.assertEqual(f1(7), 7)
+        with self.assertRaises(TypeError):
+            f1("bad")
+        # Sibling closure sharing original code object remains undecorated
+        self.assertEqual(f2("bad"), "bad")
+
+    def test_warmed_plain_setter_respects_struct_slot_types(self):
+        def set_x(p, v):
+            p.x = v
+
+        p = Point3D(1.0, 2.0, 3.0)
+        for i in range(250):
+            set_x(p, float(i))
+        with self.assertRaises(TypeError):
+            set_x(p, "not_a_float")
+        self.assertEqual(p.x, 249.0)
+
+        # Warmed positional constructor still enforces slot types
+        for i in range(250):
+            q = Point3D(float(i), 1.0, 2.0)
+            self.assertEqual(q.x, float(i))
+        with self.assertRaises(TypeError):
+            Point3D("bad", 1.0, 2.0)
+
 
 if __name__ == "__main__":
     unittest.main()

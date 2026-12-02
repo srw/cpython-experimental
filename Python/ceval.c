@@ -4745,16 +4745,17 @@ _PyEval_BulkMathRangeLoop(PyThreadState *tstate, _PyRangeIterObject *r_iter,
             {
                 return;
             }
-            PyHeapTypeObject *ht = (PyHeapTypeObject *)tp;
-            if (FT_ATOMIC_LOAD_PTR_ACQUIRE(ht->_spec_cache.binop[NB_ADD]) == NULL ||
-                FT_ATOMIC_LOAD_PTR_ACQUIRE(ht->_spec_cache.binop[NB_SUBTRACT]) == NULL ||
-                FT_ATOMIC_LOAD_PTR_ACQUIRE(ht->_spec_cache.binop[NB_MULTIPLY]) == NULL)
+            _PyTypeExtraSpecCache *xc = _PyType_LookupExtraSpecCacheFast(tstate->interp, tp);
+            if (xc == NULL ||
+                FT_ATOMIC_LOAD_PTR_ACQUIRE(xc->binop[NB_ADD]) == NULL ||
+                FT_ATOMIC_LOAD_PTR_ACQUIRE(xc->binop[NB_SUBTRACT]) == NULL ||
+                FT_ATOMIC_LOAD_PTR_ACQUIRE(xc->binop[NB_MULTIPLY]) == NULL)
             {
                 return;
             }
-            const _PyBinOpInlinePlan *p_add = &ht->_spec_cache.inline_plans[0];
-            const _PyBinOpInlinePlan *p_sub = &ht->_spec_cache.inline_plans[2];
-            const _PyBinOpInlinePlan *p_mul = &ht->_spec_cache.inline_plans[5];
+            const _PyBinOpInlinePlan *p_add = &xc->inline_plans[0];
+            const _PyBinOpInlinePlan *p_sub = &xc->inline_plans[2];
+            const _PyBinOpInlinePlan *p_mul = &xc->inline_plans[5];
             if (!p_add->enabled || p_add->std_kind != _Py_PLAN_STD_VEC3_ADD ||
                 !p_sub->enabled || p_sub->std_kind != _Py_PLAN_STD_VEC3_SUB ||
                 !p_mul->enabled || p_mul->std_kind != _Py_PLAN_STD_VEC3_MUL_SCALAR)
@@ -4894,16 +4895,17 @@ _PyEval_BulkMathRangeLoop(PyThreadState *tstate, _PyRangeIterObject *r_iter,
         {
             return;
         }
-        PyHeapTypeObject *ht = (PyHeapTypeObject *)tp;
-        if (FT_ATOMIC_LOAD_PTR_ACQUIRE(ht->_spec_cache.binop[NB_ADD]) == NULL ||
-            FT_ATOMIC_LOAD_PTR_ACQUIRE(ht->_spec_cache.binop[NB_SUBTRACT]) == NULL ||
-            FT_ATOMIC_LOAD_PTR_ACQUIRE(ht->_spec_cache.binop[NB_MULTIPLY]) == NULL)
+        _PyTypeExtraSpecCache *xc = _PyType_LookupExtraSpecCacheFast(tstate->interp, tp);
+        if (xc == NULL ||
+            FT_ATOMIC_LOAD_PTR_ACQUIRE(xc->binop[NB_ADD]) == NULL ||
+            FT_ATOMIC_LOAD_PTR_ACQUIRE(xc->binop[NB_SUBTRACT]) == NULL ||
+            FT_ATOMIC_LOAD_PTR_ACQUIRE(xc->binop[NB_MULTIPLY]) == NULL)
         {
             return;
         }
-        const _PyBinOpInlinePlan *p_add = &ht->_spec_cache.inline_plans[0];
-        const _PyBinOpInlinePlan *p_sub = &ht->_spec_cache.inline_plans[2];
-        const _PyBinOpInlinePlan *p_mul = &ht->_spec_cache.inline_plans[4];
+        const _PyBinOpInlinePlan *p_add = &xc->inline_plans[0];
+        const _PyBinOpInlinePlan *p_sub = &xc->inline_plans[2];
+        const _PyBinOpInlinePlan *p_mul = &xc->inline_plans[4];
         if (!p_add->enabled || p_add->std_kind != _Py_PLAN_STD_DUAL_ADD ||
             !p_sub->enabled || p_sub->std_kind != _Py_PLAN_STD_DUAL_SUB ||
             !p_mul->enabled || p_mul->std_kind != _Py_PLAN_STD_DUAL_MUL_SAME)
@@ -4977,11 +4979,11 @@ _PyEval_BulkMathRangeLoop(PyThreadState *tstate, _PyRangeIterObject *r_iter,
         {
             return;
         }
-        PyHeapTypeObject *ht = (PyHeapTypeObject *)tp;
-        if (FT_ATOMIC_LOAD_PTR_ACQUIRE(ht->_spec_cache.binop[NB_MATRIX_MULTIPLY]) == NULL) {
+        _PyTypeExtraSpecCache *xc = _PyType_LookupExtraSpecCacheFast(tstate->interp, tp);
+        if (xc == NULL || FT_ATOMIC_LOAD_PTR_ACQUIRE(xc->binop[NB_MATRIX_MULTIPLY]) == NULL) {
             return;
         }
-        const _PyBinOpInlinePlan *p_mm = &ht->_spec_cache.inline_plans[6];
+        const _PyBinOpInlinePlan *p_mm = &xc->inline_plans[6];
         if (!p_mm->enabled || p_mm->std_kind != _Py_PLAN_STD_MAT2_MATMUL) {
             return;
         }
@@ -6246,7 +6248,7 @@ graph_run_pagerank_csr(PyObject *g_adj, PyObject *weight_key,
         PyMem_Free(xlast);
         PyMem_Free(col_idx);
         PyMem_Free(wt_val);
-        return 2;
+        return 0;
     }
 
     PyObject *res_dict = _PyDict_NewPresized(N);
@@ -6760,7 +6762,8 @@ sym_pylong_from_i128(__int128 x)
     unsigned __int128 abs_x = x < 0 ? (unsigned __int128)0 - (unsigned __int128)x
                                     : (unsigned __int128)x;
     int sign = x < 0 ? -1 : 1;
-    Py_ssize_t ndigits = (abs_x >> (3 * PyLong_SHIFT)) == 0 ? 3 : 4;
+    Py_ssize_t ndigits = (abs_x >> (3 * PyLong_SHIFT)) == 0 ? 3
+                       : ((abs_x >> (4 * PyLong_SHIFT)) == 0 ? 4 : 5);
     _Py_COMP_DIAG_PUSH
     _Py_COMP_DIAG_IGNORE_DEPR_DECLS
     PyLongObject *v = _PyLong_New(ndigits);
@@ -6772,8 +6775,11 @@ sym_pylong_from_i128(__int128 x)
     v->long_value.ob_digit[0] = (digit)(abs_x & PyLong_MASK);
     v->long_value.ob_digit[1] = (digit)((abs_x >> PyLong_SHIFT) & PyLong_MASK);
     v->long_value.ob_digit[2] = (digit)((abs_x >> (2 * PyLong_SHIFT)) & PyLong_MASK);
-    if (ndigits == 4) {
-        v->long_value.ob_digit[3] = (digit)(abs_x >> (3 * PyLong_SHIFT));
+    if (ndigits >= 4) {
+        v->long_value.ob_digit[3] = (digit)((abs_x >> (3 * PyLong_SHIFT)) & PyLong_MASK);
+        if (ndigits == 5) {
+            v->long_value.ob_digit[4] = (digit)(abs_x >> (4 * PyLong_SHIFT));
+        }
     }
     return (PyObject *)v;
 }
@@ -8367,4 +8373,30 @@ _PyEval_BulkGraphForIter(PyThreadState *tstate, _PyInterpreterFrame *frame,
         return 0;
     }
     return 0;
+}
+
+_PyStackRef
+_PyCompactLong_BitwiseInPlace_Stencil(
+    _PyStackRef *pleft, _PyStackRef *pright,
+    PyLongObject *a, PyLongObject *b, int oparg,
+    uint64_t operand0, _PyInterpreterFrame *frame)
+{
+    return _PyCompactLong_BitwiseInPlace_Impl(pleft, pright, a, b, oparg, operand0, frame);
+}
+
+_PyStackRef
+_PyEval_BinaryOpExtendFast_Stencil(
+    void *d_v, _PyStackRef *pleft, _PyStackRef *pright,
+    PyObject *left_o, PyObject *right_o, int oparg)
+{
+    return _PyEval_BinaryOpExtendFast(
+        (_PyBinaryOpSpecializationDescr *)d_v, pleft, pright, left_o, right_o, oparg);
+}
+
+_PyStackRef
+_PyEval_BinaryOpInPlace_Stencil(
+    _PyStackRef *plhs, _PyStackRef *prhs,
+    PyObject *lhs_o, PyObject *rhs_o, int oparg)
+{
+    return _PyEval_BinaryOpInPlace(plhs, prhs, lhs_o, rhs_o, oparg);
 }

@@ -216,6 +216,196 @@ class TestDotnet11RuntimeOptimizations(unittest.TestCase):
             acc_ref = (acc_ref + v) ^ (v >> 2)
         self.assertEqual(acc, acc_ref)
 
+    def test_async_no_side_effect_replay_on_exception(self):
+        calls = 0
+
+        class BoomAdd:
+            def __add__(self, other):
+                nonlocal calls
+                calls += 1
+                raise RuntimeError("add boom")
+
+        async def add_async(x, y):
+            return x + y
+
+        for i in range(250):
+            self.assertEqual(self._drive(add_async(i, i + 1)), 2 * i + 1)
+        with self.assertRaisesRegex(RuntimeError, "add boom"):
+            self._drive(add_async(BoomAdd(), 1))
+        self.assertEqual(calls, 1)
+
+        prop_calls = 0
+
+        class GoodObj:
+            def __init__(self, v):
+                self.v = v
+
+        class BoomProp:
+            @property
+            def v(self):
+                nonlocal prop_calls
+                prop_calls += 1
+                raise RuntimeError("prop boom")
+
+        async def get_v_async(o):
+            return o.v + 1
+
+        g = GoodObj(5)
+        for _ in range(250):
+            self.assertEqual(self._drive(get_v_async(g)), 6)
+        with self.assertRaisesRegex(RuntimeError, "prop boom"):
+            self._drive(get_v_async(BoomProp()))
+        self.assertEqual(prop_calls, 1)
+
+    def test_map_filter_starmap_exact_semantics(self):
+        import itertools
+
+        for container in ((1, 2, 3), [1, 2, 3], range(1, 4)):
+            seen = []
+
+            def f(x):
+                seen.append(x)
+                if x == 2:
+                    raise ValueError("boom")
+                return x * 10
+
+            it = map(f, container)
+            with self.assertRaises(ValueError):
+                list(it)
+            self.assertEqual(seen, [1, 2])
+            self.assertEqual(list(it), [30])
+            self.assertEqual(seen, [1, 2, 3])
+
+        for container in ((1, 2), [1, 2], range(1, 3)):
+            events = []
+
+            class TruthBox:
+                def __init__(self, v):
+                    self.v = v
+
+                def __bool__(self):
+                    events.append(("bool", self.v))
+                    return self.v == 1
+
+            def pred(x):
+                events.append(("pred", x))
+                return TruthBox(x)
+
+            self.assertEqual(list(filter(pred, container)), [1])
+            self.assertEqual(
+                events,
+                [("pred", 1), ("bool", 1), ("pred", 2), ("bool", 2)],
+            )
+
+        seen_star = []
+
+        def star_fn(a, b):
+            seen_star.append((a, b))
+            if a == 2:
+                raise ValueError("boom")
+            return a + b
+
+        sit = itertools.starmap(star_fn, [(1, 10), (2, 20), (3, 30)])
+        with self.assertRaises(ValueError):
+            list(sit)
+        self.assertEqual(seen_star, [(1, 10), (2, 20)])
+        self.assertEqual(list(sit), [33])
+
+    def test_fractions_121bit_and_datamodel_parity(self):
+        import ast
+        import dataclasses
+        from fractions import Fraction
+        from math import gcd
+
+        # 121-bit (5-digit) Fraction subtraction
+        a = Fraction((1 << 60) - 1, (1 << 60) - 3)
+        b = Fraction(-(1 << 60) + 5, (1 << 60) - 7)
+        exp_n = a.numerator * b.denominator - b.numerator * a.denominator
+        exp_d = a.denominator * b.denominator
+        g = gcd(exp_n, exp_d)
+        exp_n //= g
+        exp_d //= g
+        self.assertGreaterEqual(exp_n.bit_length(), 121)
+
+        def sub_frac(x, y):
+            return x - y
+
+        for _ in range(250):
+            sub_frac(Fraction(3, 5), Fraction(1, 7))
+        res = sub_frac(a, b)
+        self.assertEqual(res.numerator, exp_n)
+        self.assertEqual(res.denominator, exp_d)
+        self.assertEqual(res.numerator, int(str(res.numerator)))
+
+        # dataclasses.replace single-arg path
+        @dataclasses.dataclass
+        class D:
+            a: int
+            b: int
+
+        d = D(1, 2)
+        for _ in range(250):
+            r = dataclasses.replace(d)
+            self.assertIsInstance(r, D)
+            self.assertEqual(r, d)
+            self.assertIsNot(r, d)
+
+        # Datamodel __code__ patching and custom __ne__
+        @dataclasses.dataclass(frozen=True, order=True)
+        class P:
+            x: int
+            y: int
+
+        p1, p2, p3 = P(1, 2), P(1, 2), P(2, 3)
+        for _ in range(250):
+            self.assertTrue(p1 == p2)
+            self.assertTrue(p1 < p3)
+            hash(p1)
+
+        P.__eq__.__code__ = (lambda self, other: False).__code__
+        P.__lt__.__code__ = (lambda self, other: False).__code__
+        P.__hash__.__code__ = (lambda self: 424242).__code__
+        self.assertFalse(p1 == p2)
+        self.assertFalse(p1 < p3)
+        self.assertEqual(hash(p1), 424242)
+
+        @dataclasses.dataclass
+        class Q:
+            x: int
+
+            def __ne__(self, other):
+                return "custom_ne"
+
+        q1, q2 = Q(1), Q(1)
+        for _ in range(250):
+            self.assertTrue(q1 == q2)
+            self.assertEqual(q1 != q2, "custom_ne")
+
+        # AST lazy iterators and instance _fields override
+        tree = ast.parse("x = 1")
+        it = ast.iter_child_nodes(tree)
+        extra = ast.parse("y = 2").body[0]
+        tree.body.append(extra)
+        self.assertIn(extra, list(it))
+
+        node = ast.Constant(value=10)
+        node.custom_child = ast.Constant(value=99)
+        node._fields = ("custom_child",)
+        self.assertEqual(list(ast.iter_fields(node)), [("custom_child", node.custom_child)])
+        self.assertEqual(list(ast.iter_child_nodes(node)), [node.custom_child])
+
+        # zip(3) after warmed zip(2) must raise ValueError
+        def sum_pairs(z):
+            s = 0
+            for x, y in z:
+                s += x + y
+            return s
+
+        for _ in range(250):
+            self.assertEqual(sum_pairs(zip([1, 2], [3, 4])), 10)
+        with self.assertRaises(ValueError):
+            sum_pairs(zip([1, 2], [3, 4], [5, 6]))
+
 
 if __name__ == "__main__":
     unittest.main()

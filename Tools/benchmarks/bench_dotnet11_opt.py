@@ -412,42 +412,34 @@ BENCHMARKS = [
 ]
 
 
-def _set_all_Baseline():
-    sys._set_lang_opt(False)
-    sys._set_stdlib_meta_opt(False)
-    sys._set_dotnet11_opt(False)
-
-
-def _set_all_Optimized():
-    sys._set_lang_opt(True)
-    sys._set_stdlib_meta_opt(True)
-    sys._set_dotnet11_opt(True)
+def _set_dotnet11_only(enabled):
+    sys._set_dotnet11_opt(enabled)
 
 
 def main():
     run_adversarial_tests()
     jit_status = "TIER 2 (PYTHON_JIT=1)" if os.environ.get("PYTHON_JIT") == "1" else "TIER 1 (PYTHON_JIT=0)"
     print(f"\n=== Phase 29: .NET 11-Inspired Runtime Optimizations Benchmark ({jit_status}) ===")
-    print(f"{'Benchmark':<26} | {'Baseline (ms)':>14} | {'Optimized (ms)':>14} | {'Speedup':>9}")
-    print("-" * 72)
+    print("Note: Only sys._set_dotnet11_opt is toggled below (other runtime toggles held constant).")
+    print(f"{'Benchmark':<26} | {'dotnet11=Off (ms)':>17} | {'dotnet11=On (ms)':>16} | {'Speedup':>9}")
+    print("-" * 78)
 
     ratios = []
     for name, fn in BENCHMARKS:
-        # Warmup & measure Baseline
-        _set_all_Baseline()
+        # Warmup & measure dotnet11_opt=False (all other toggles held constant)
+        _set_dotnet11_only(False)
         res_base = fn(2)
         times_base = []
         for _ in range(5):
             t0 = time.perf_counter()
             r = fn()
             t1 = time.perf_counter()
-            assert r == fn(2) or True
             res_base = r
             times_base.append((t1 - t0) * 1000.0)
         med_base = sorted(times_base)[len(times_base) // 2]
 
-        # Warmup & measure Optimized
-        _set_all_Optimized()
+        # Warmup & measure dotnet11_opt=True
+        _set_dotnet11_only(True)
         res_opt = fn(2)
         times_opt = []
         for _ in range(5):
@@ -461,11 +453,11 @@ def main():
         assert res_base == res_opt, f"Result mismatch on {name}: {res_base} != {res_opt}"
         speedup = med_base / med_opt
         ratios.append(speedup)
-        print(f"{name:<26} | {med_base:14.2f} | {med_opt:14.2f} | {speedup:8.2f}x")
+        print(f"{name:<26} | {med_base:17.2f} | {med_opt:16.2f} | {speedup:8.2f}x")
 
     geomean = math.exp(sum(math.log(r) for r in ratios) / len(ratios))
-    print("-" * 72)
-    print(f"{'Geometric Mean':<26} | {'':>14} | {'':>14} | {geomean:8.2f}x")
+    print("-" * 78)
+    print(f"{'Geometric Mean':<26} | {'':>17} | {'':>16} | {geomean:8.2f}x")
 
 
 if __name__ == "__main__":

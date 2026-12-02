@@ -245,6 +245,12 @@ _PyStolenTuple_Free(PyObject *obj)
     PyTupleObject *op = _PyTuple_CAST(obj);
     assert(Py_SIZE(op) != 0);
     assert(!_PyObject_GC_IS_TRACKED(obj));
+#ifdef Py_REF_DEBUG
+    _Py_DECREF_DecRefTotal();
+#endif
+#ifdef Py_TRACE_REFS
+    _Py_ForgetReference(obj);
+#endif
     // This will abort on the empty singleton (if there is one).
     if (!maybe_freelist_push(op)) {
         PyTuple_Type.tp_free((PyObject *)op);

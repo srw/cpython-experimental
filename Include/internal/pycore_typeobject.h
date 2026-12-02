@@ -10,6 +10,7 @@ extern "C" {
 
 #include "pycore_interp_structs.h" // managed_static_type_state
 #include "pycore_moduleobject.h"  // PyModuleObject
+#include "pycore_pyatomic_ft_wrappers.h" // FT_ATOMIC_LOAD_UINT_RELAXED
 #include "pycore_structs.h"       // _PyStackRef
 
 
@@ -42,6 +43,42 @@ extern void _PyTypes_FiniTypes(PyInterpreterState *);
 extern void _PyTypes_FiniExtTypes(PyInterpreterState *interp);
 extern void _PyTypes_Fini(PyInterpreterState *);
 extern void _PyTypes_FiniCachedDescriptors(PyInterpreterState *);
+
+static inline Py_ALWAYS_INLINE _PyTypeExtraSpecCache *
+_PyType_LookupExtraSpecCacheFast(PyInterpreterState *interp, PyTypeObject *tp)
+{
+#if defined(_PY_JIT_TEMPLATE_COMPILE)
+    (void)interp;
+    return _PyType_GetExtraSpecCache(tp, 0);
+#else
+#  ifdef Py_GIL_DISABLED
+#    if defined(Py_BUILD_CORE_MODULE)
+    return _PyType_GetExtraSpecCache(tp, 0);
+#    else
+    extern uint8_t _Py_SingleThreaded;
+    if (!_Py_atomic_load_uint8_relaxed(&_Py_SingleThreaded)) {
+        return NULL;
+    }
+#    endif
+#  endif
+    _PyTypeExtraSpecCache *table = interp->extra_spec_cache;
+    if (__builtin_expect(table == NULL, 0)) {
+        return NULL;
+    }
+    uint32_t ver = FT_ATOMIC_LOAD_UINT_RELAXED(tp->tp_version_tag);
+    if (__builtin_expect(ver == 0, 0)) {
+        return NULL;
+    }
+    size_t h = (((uintptr_t)tp >> 6) ^ ((uintptr_t)tp >> 14)) & (_PY_TYPE_EXTRA_SPEC_CACHE_SIZE - 1);
+    for (size_t p = 0; p < 4; p++) {
+        _PyTypeExtraSpecCache *e = &table[(h + p) & (_PY_TYPE_EXTRA_SPEC_CACHE_SIZE - 1)];
+        if (__builtin_expect(e->tp == tp && e->tp_version_tag == ver, 1)) {
+            return e;
+        }
+    }
+    return NULL;
+#endif
+}
 
 static inline PyObject **
 _PyStaticType_GET_WEAKREFS_LISTPTR(managed_static_type_state *state)

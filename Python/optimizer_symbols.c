@@ -2,6 +2,7 @@
 
 #include "Python.h"
 
+#include "pycore_ceval.h"
 #include "pycore_code.h"
 #include "pycore_frame.h"
 #include "pycore_interpframe.h"
@@ -265,11 +266,12 @@ static inline bool
 is_compact_int_value(PyObject *obj)
 {
 #if PYLONG_BITS_IN_DIGIT == 30 && defined(__SIZEOF_INT128__)
-    return PyLong_CheckExact(obj) &&
-           ((PyLongObject *)obj)->long_value.lv_tag < (3 << _PyLong_NON_SIZE_BITS);
-#else
-    return _PyLong_CheckExactAndCompact(obj);
+    if (_Py_dotnet11_opt_enabled) {
+        return PyLong_CheckExact(obj) &&
+               ((PyLongObject *)obj)->long_value.lv_tag < (3 << _PyLong_NON_SIZE_BITS);
+    }
 #endif
+    return _PyLong_CheckExactAndCompact(obj);
 }
 
 /*
@@ -283,7 +285,7 @@ _Py_uop_sym_is_safe_const(JitOptContext *ctx, JitOptRef sym)
     if (const_val == NULL) {
         return false;
     }
-    if (is_compact_int_value(const_val)) {
+    if (_PyLong_CheckExactAndCompact(const_val)) {
         return true;
     }
     PyTypeObject *typ = Py_TYPE(const_val);

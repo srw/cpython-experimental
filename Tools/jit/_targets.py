@@ -101,10 +101,16 @@ class _Target(typing.Generic[_S, _R]):
         hasher.update(self.triple.encode())
         hasher.update(self.debug.to_bytes())
         hasher.update(self.cflags.encode())
+        hasher.update((self.llvm_tools_install_dir or "").encode())
         hasher.update((self.pyconfig_dir / "pyconfig.h").read_bytes())
-        ceval_macros = CPYTHON / "Python" / "ceval_macros.h"
-        if ceval_macros.exists():
-            hasher.update(ceval_macros.read_bytes())
+        for root_dir in (CPYTHON / "Include", CPYTHON / "Python"):
+            if not root_dir.exists():
+                continue
+            for dirpath, _, filenames in sorted(os.walk(root_dir)):
+                for filename in sorted(filenames):
+                    if filename.endswith(".h"):
+                        hasher.update(filename.encode())
+                        hasher.update(pathlib.Path(dirpath, filename).read_bytes())
         for dirpath, _, filenames in sorted(os.walk(TOOLS_JIT)):
             if dirpath.endswith("__pycache__"):
                 continue

@@ -932,31 +932,6 @@ _PyJit_translate_single_bytecode_to_trace(
         goto done;
     }
 
-    if ((_Py_lang_opt_enabled || _Py_stdlib_meta_opt_enabled || _Py_dotnet11_opt_enabled) &&
-        (opcode == FOR_ITER || opcode == FOR_ITER_LIST ||
-         opcode == FOR_ITER_TUPLE || opcode == FOR_ITER_RANGE) &&
-        _PyEval_CanBulkForIter(old_code, target, oparg))
-    {
-        if (uop_buffer_length(trace) <= 24) {
-            goto unsupported;
-        }
-        ADD_TO_TRACE(_EXIT_TRACE, 0, 0, target);
-        goto done;
-    }
-
-    if ((_Py_stdlib_meta_opt_enabled &&
-         (_PyEval_HasShortCircuitEAFP(old_code, target) ||
-          _PyEval_HasStdlibFusedMethod(old_code, target))) ||
-        (_Py_dotnet11_opt_enabled &&
-         _PyEval_HasDotnetFusedSite(old_code, target)))
-    {
-        if (uop_buffer_length(trace) <= 24) {
-            goto unsupported;
-        }
-        ADD_TO_TRACE(_EXIT_TRACE, 0, 0, target);
-        goto done;
-    }
-
     // Snapshot remaining space so the later fitness charge reflects all buffer
     // space this bytecode consumed, including reserved tail slots.
     int32_t remaining_before = uop_buffer_remaining_space(trace);

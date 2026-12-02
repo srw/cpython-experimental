@@ -1,4 +1,5 @@
 
+#define _PY_JIT_TEMPLATE_COMPILE 1
 #include "Python.h"
 
 #ifndef NDEBUG
@@ -38,6 +39,7 @@
 #include "pycore_tuple.h"
 #include "pycore_unicodeobject.h"
 
+#include "opcode.h"
 #include "ceval_macros.h"
 
 #include "jit.h"

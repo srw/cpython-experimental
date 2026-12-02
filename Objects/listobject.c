@@ -1728,8 +1728,25 @@ _list_extend(PyListObject *self, PyObject *iterable)
         }
         if (f_rc > 0 && fused != NULL) {
             Py_BEGIN_CRITICAL_SECTION(self);
-            if (Py_SIZE(self) == 0 && PyList_CheckExact(fused) && Py_REFCNT(fused) == 1) {
+            if (Py_SIZE(self) == 0 && PyList_CheckExact(fused) &&
+                _PyObject_IsUniquelyReferenced(fused))
+            {
                 PyObject **old_items = self->ob_item;
+#ifdef Py_GIL_DISABLED
+                if (old_items != NULL) {
+                    ensure_shared_on_resize(self);
+                }
+                bool use_qsbr = _PyObject_GC_IS_SHARED(self);
+                FT_ATOMIC_STORE_PTR_RELEASE(self->ob_item, ((PyListObject *)fused)->ob_item);
+                FT_ATOMIC_STORE_SSIZE_RELAXED(self->allocated, ((PyListObject *)fused)->allocated);
+                Py_SET_SIZE(self, Py_SIZE(fused));
+                FT_ATOMIC_STORE_PTR_RELEASE(((PyListObject *)fused)->ob_item, NULL);
+                FT_ATOMIC_STORE_SSIZE_RELAXED(((PyListObject *)fused)->allocated, 0);
+                Py_SET_SIZE(fused, 0);
+                if (old_items != NULL) {
+                    free_list_items(old_items, use_qsbr);
+                }
+#else
                 self->ob_item = ((PyListObject *)fused)->ob_item;
                 self->allocated = ((PyListObject *)fused)->allocated;
                 Py_SET_SIZE(self, Py_SIZE(fused));
@@ -1737,6 +1754,7 @@ _list_extend(PyListObject *self, PyObject *iterable)
                 ((PyListObject *)fused)->allocated = 0;
                 Py_SET_SIZE(fused, 0);
                 PyMem_Free(old_items);
+#endif
                 if (Py_SIZE(self) > 0 && !_PyObject_GC_IS_TRACKED(self)) {
                     _PyObject_GC_TRACK(self);
                 }
@@ -1765,8 +1783,25 @@ _list_extend(PyListObject *self, PyObject *iterable)
                : _PyStarmap_MaterializeList(iterable));
         if (mapped != NULL) {
             Py_BEGIN_CRITICAL_SECTION(self);
-            if (Py_SIZE(self) == 0 && PyList_CheckExact(mapped) && Py_REFCNT(mapped) == 1) {
+            if (Py_SIZE(self) == 0 && PyList_CheckExact(mapped) &&
+                _PyObject_IsUniquelyReferenced(mapped))
+            {
                 PyObject **old_items = self->ob_item;
+#ifdef Py_GIL_DISABLED
+                if (old_items != NULL) {
+                    ensure_shared_on_resize(self);
+                }
+                bool use_qsbr = _PyObject_GC_IS_SHARED(self);
+                FT_ATOMIC_STORE_PTR_RELEASE(self->ob_item, ((PyListObject *)mapped)->ob_item);
+                FT_ATOMIC_STORE_SSIZE_RELAXED(self->allocated, ((PyListObject *)mapped)->allocated);
+                Py_SET_SIZE(self, Py_SIZE(mapped));
+                FT_ATOMIC_STORE_PTR_RELEASE(((PyListObject *)mapped)->ob_item, NULL);
+                FT_ATOMIC_STORE_SSIZE_RELAXED(((PyListObject *)mapped)->allocated, 0);
+                Py_SET_SIZE(mapped, 0);
+                if (old_items != NULL) {
+                    free_list_items(old_items, use_qsbr);
+                }
+#else
                 self->ob_item = ((PyListObject *)mapped)->ob_item;
                 self->allocated = ((PyListObject *)mapped)->allocated;
                 Py_SET_SIZE(self, Py_SIZE(mapped));
@@ -1774,6 +1809,7 @@ _list_extend(PyListObject *self, PyObject *iterable)
                 ((PyListObject *)mapped)->allocated = 0;
                 Py_SET_SIZE(mapped, 0);
                 PyMem_Free(old_items);
+#endif
                 if (Py_SIZE(self) > 0 && !_PyObject_GC_IS_TRACKED(self)) {
                     _PyObject_GC_TRACK(self);
                 }

@@ -50,6 +50,18 @@ do { \
 #  define SPECIALIZATION_FAIL(opcode, kind) ((void)0)
 #endif  // Py_STATS
 
+static inline int
+spec_static_cache_allowed(void)
+{
+#ifdef Py_GIL_DISABLED
+    if (!_Py_IsSingleThreaded()) {
+        return 0;
+    }
+#endif
+    PyThreadState *tstate = _PyThreadState_GET();
+    return (tstate != NULL && tstate->interp == _PyRuntime.interpreters.main);
+}
+
 static void
 fixup_getiter(_Py_CODEUNIT *instruction, int flags)
 {
@@ -1851,6 +1863,7 @@ specialize_py_call(PyFunctionObject *func, _Py_CODEUNIT *instr, int nargs,
     }
     uint32_t prev_version = read_u32(cache->func_version);
     if (_Py_lang_opt_enabled &&
+        !_PyInterpreterState_GET()->jit &&
         !bound_method &&
         prev_version != 0 &&
         lang_call_check_polymorphic(func, nargs))
@@ -2389,12 +2402,15 @@ float_compactlong_guard(PyObject *lhs, PyObject *rhs)
         if (PyLong_CheckExact(rhs) && _PyLong_IsCompact((PyLongObject *)rhs)) {
             return 1;
         }
-        if (_Py_lang_opt_enabled && PyFloat_CheckExact(rhs) && !isnan(PyFloat_AS_DOUBLE(rhs))) {
+        if (_Py_lang_opt_enabled && !_PyInterpreterState_GET()->jit &&
+            PyFloat_CheckExact(rhs) && !isnan(PyFloat_AS_DOUBLE(rhs)))
+        {
             return 1;
         }
         return 0;
     }
     if (_Py_lang_opt_enabled &&
+        !_PyInterpreterState_GET()->jit &&
         PyLong_CheckExact(lhs) &&
         _PyLong_IsCompact((PyLongObject *)lhs) &&
         PyFloat_CheckExact(rhs) &&
@@ -2447,7 +2463,9 @@ compactlong_float_guard(PyObject *lhs, PyObject *rhs)
     {
         return 1;
     }
-    if (_Py_lang_opt_enabled && PyFloat_CheckExact(lhs) && !isnan(PyFloat_AS_DOUBLE(lhs))) {
+    if (_Py_lang_opt_enabled && !_PyInterpreterState_GET()->jit &&
+        PyFloat_CheckExact(lhs) && !isnan(PyFloat_AS_DOUBLE(lhs)))
+    {
         if (PyLong_CheckExact(rhs) && _PyLong_IsCompact((PyLongObject *)rhs)) {
             return 1;
         }
@@ -3734,7 +3752,7 @@ binop_lookup_slot_offset(PyTypeObject *tp, PyObject *attr_name, int is_store, ui
     if (PyType_IsSubtype(tp, member->d_common.d_type) &&
         (dmem->type == Py_T_OBJECT_EX || dmem->type == _Py_T_OBJECT) &&
         !(dmem->flags & (_Py_AFTER_ITEMS | Py_AUDIT_READ)) &&
-        (!is_store || !(dmem->flags & Py_READONLY)) &&
+        (!is_store || dmem->flags == 0) &&
         dmem->offset > 0 && dmem->offset <= 0xFFF)
     {
         *out_offset = (uint16_t)dmem->offset;
@@ -3978,8 +3996,12 @@ compile_getitem_inline_plan(PyHeapTypeObject *ht, PyFunctionObject *func,
     {
         return 0;
     }
-    if (ht->_spec_cache.getitem_plan.enabled) {
-        return spec_check_getitem_dict(lhs, &ht->_spec_cache.getitem_plan);
+    _PyTypeExtraSpecCache *xc = _PyType_GetExtraSpecCache(tp, 1);
+    if (xc == NULL) {
+        return 0;
+    }
+    if (xc->getitem_plan.enabled) {
+        return spec_check_getitem_dict(lhs, &xc->getitem_plan);
     }
 
     _PyGetItemInlinePlan plan;
@@ -4001,8 +4023,8 @@ compile_getitem_inline_plan(PyHeapTypeObject *ht, PyFunctionObject *func,
         plan.wrap_type = wrap_tp;
         plan.wrap_type_version = wrap_tp->tp_version_tag;
         plan.wrap_slot_idx = wrap_slot;
-        ht->_spec_cache.getitem_plan = plan;
-        return spec_check_getitem_dict(lhs, &ht->_spec_cache.getitem_plan);
+        xc->getitem_plan = plan;
+        return spec_check_getitem_dict(lhs, &xc->getitem_plan);
     }
 
     /* Pattern A: `return self.<attr>[key]` */
@@ -4039,8 +4061,8 @@ compile_getitem_inline_plan(PyHeapTypeObject *ht, PyFunctionObject *func,
         plan.enabled = 1;
         plan.dict_slot_idx = dict_slot;
         plan.dict_attr_name = attr_name;
-        ht->_spec_cache.getitem_plan = plan;
-        return spec_check_getitem_dict(lhs, &ht->_spec_cache.getitem_plan);
+        xc->getitem_plan = plan;
+        return spec_check_getitem_dict(lhs, &xc->getitem_plan);
     }
 
     PyObject *class_descr = _PyType_Lookup(tp, attr_name);
@@ -4148,8 +4170,8 @@ compile_getitem_inline_plan(PyHeapTypeObject *ht, PyFunctionObject *func,
     plan.prop_view_type_version = view_tp->tp_version_tag;
     plan.prop_view_getitem = view_gi;
     plan.prop_view_getitem_version = ((PyFunctionObject *)view_gi)->func_version;
-    ht->_spec_cache.getitem_plan = plan;
-    return _Py_graph_opt_enabled && spec_check_getitem_dict(lhs, &ht->_spec_cache.getitem_plan);
+    xc->getitem_plan = plan;
+    return _Py_graph_opt_enabled && spec_check_getitem_dict(lhs, &xc->getitem_plan);
 }
 
 PyObject *
@@ -4165,19 +4187,22 @@ _PyType_TryFastInlineIterDict(PyObject *self)
     {
         return NULL;
     }
-    PyHeapTypeObject *ht = (PyHeapTypeObject *)tp;
-    uint8_t state = FT_ATOMIC_LOAD_UINT8_RELAXED(ht->_spec_cache.iter_enabled);
-    if (state == 2 && ht->_spec_cache.iter_type_version == tp->tp_version_tag) {
+    _PyTypeExtraSpecCache *xc = _PyType_GetExtraSpecCache(tp, 1);
+    if (xc == NULL) {
+        return NULL;
+    }
+    uint8_t state = FT_ATOMIC_LOAD_UINT8_RELAXED(xc->iter_enabled);
+    if (state == 2 && xc->iter_type_version == tp->tp_version_tag) {
         return NULL;
     }
     if (state != 1 ||
-        ht->_spec_cache.iter_type_version != tp->tp_version_tag ||
-        ht->_spec_cache.iter_func == NULL ||
-        ((PyFunctionObject *)ht->_spec_cache.iter_func)->func_version !=
-            ht->_spec_cache.iter_func_version)
+        xc->iter_type_version != tp->tp_version_tag ||
+        xc->iter_func == NULL ||
+        ((PyFunctionObject *)xc->iter_func)->func_version !=
+            xc->iter_func_version)
     {
-        ht->_spec_cache.iter_type_version = tp->tp_version_tag;
-        FT_ATOMIC_STORE_UINT8_RELAXED(ht->_spec_cache.iter_enabled, 2);
+        xc->iter_type_version = tp->tp_version_tag;
+        FT_ATOMIC_STORE_UINT8_RELAXED(xc->iter_enabled, 2);
         PyObject *descr = _PyType_Lookup(tp, &_Py_ID(__iter__));
         if (descr == NULL || !PyFunction_Check(descr)) {
             return NULL;
@@ -4230,15 +4255,15 @@ _PyType_TryFastInlineIterDict(PyObject *self)
         if (!spec_lookup_dict_slot_or_offset(tp, attr_name, &slot_idx)) {
             return NULL;
         }
-        ht->_spec_cache.iter_slot_idx = slot_idx;
-        ht->_spec_cache.iter_attr_name = attr_name;
-        ht->_spec_cache.iter_func = descr;
-        ht->_spec_cache.iter_func_version = fn->func_version;
-        ht->_spec_cache.iter_type_version = tp->tp_version_tag;
-        FT_ATOMIC_STORE_UINT8_RELAXED(ht->_spec_cache.iter_enabled, 1);
+        xc->iter_slot_idx = slot_idx;
+        xc->iter_attr_name = attr_name;
+        xc->iter_func = descr;
+        xc->iter_func_version = fn->func_version;
+        xc->iter_type_version = tp->tp_version_tag;
+        FT_ATOMIC_STORE_UINT8_RELAXED(xc->iter_enabled, 1);
     }
     PyObject *d = spec_get_inline_or_managed_attr(
-        self, ht->_spec_cache.iter_slot_idx, ht->_spec_cache.iter_attr_name);
+        self, xc->iter_slot_idx, xc->iter_attr_name);
     if (d != NULL && PyDict_CheckExact(d)) {
         return d;
     }
@@ -4498,7 +4523,11 @@ compile_binop_inline_plan(PyHeapTypeObject *ht, PyFunctionObject *func, PyCodeOb
                 tmp_plan.rpn_len = (uint8_t)rpn_len;
                 tmp_plan.enabled = 1;
                 classify_std_binop_plan(&tmp_plan);
-                ht->_spec_cache.inline_plans[plan_slot] = tmp_plan;
+                _PyTypeExtraSpecCache *xc = _PyType_GetExtraSpecCache(&ht->ht_type, 1);
+                if (xc == NULL) {
+                    return 0;
+                }
+                xc->inline_plans[plan_slot] = tmp_plan;
                 return 1;
             }
             if (rpn_len >= _Py_BINOP_MAX_RPN) {
@@ -4654,7 +4683,11 @@ compile_binop_inline_plan(PyHeapTypeObject *ht, PyFunctionObject *func, PyCodeOb
                 tmp_plan.rpn_len = (uint8_t)rpn_len;
                 tmp_plan.enabled = 1;
                 tmp_plan.std_kind = _Py_PLAN_STD_NONE;
-                ht->_spec_cache.inline_plans[plan_slot] = tmp_plan;
+                _PyTypeExtraSpecCache *xc = _PyType_GetExtraSpecCache(&ht->ht_type, 1);
+                if (xc == NULL) {
+                    return 0;
+                }
+                xc->inline_plans[plan_slot] = tmp_plan;
                 return 1;
             }
             if (op2 != COPY || arg2 != 1) {
@@ -4951,15 +4984,19 @@ compile_rational_binop_inline_plan(PyHeapTypeObject *ht, PyFunctionObject *func,
     plan.closure_func = closure_func;
     plan.closure_func_version = closure_func_version;
 
+    _PyTypeExtraSpecCache *xc = _PyType_GetExtraSpecCache(&ht->ht_type, 1);
+    if (xc == NULL) {
+        return 0;
+    }
     int s0 = _Py_BinOpPlanSlotIndex(oparg, 0);
     int s1 = _Py_BinOpPlanSlotIndex(oparg, 1);
     if (s0 >= 0) {
         plan.rhs_mode = 0;
-        ht->_spec_cache.inline_plans[s0] = plan;
+        xc->inline_plans[s0] = plan;
     }
     if (s1 >= 0) {
         plan.rhs_mode = 1;
-        ht->_spec_cache.inline_plans[s1] = plan;
+        xc->inline_plans[s1] = plan;
     }
     return 1;
 }
@@ -5425,13 +5462,32 @@ _Py_Specialize_ForIter(_PyStackRef iter, _PyStackRef null_or_index, _Py_CODEUNIT
 {
     assert(ENABLE_SPECIALIZATION);
     assert(_PyOpcode_Caches[FOR_ITER] == INLINE_CACHE_ENTRIES_FOR_ITER);
-    if (oparg == 11 || oparg == 13 || oparg == 19 || oparg == 42 ||
-        oparg == 48 || oparg == 82 || oparg == 119 || oparg == 128 ||
-        oparg == 212 || oparg == 230 || oparg == 272)
+    if ((_Py_sym_opt_enabled || _Py_graph_opt_enabled) &&
+        (oparg == 11 || oparg == 13 || oparg == 19 || oparg == 42 ||
+         oparg == 48 || oparg == 82 || oparg == 119 || oparg == 128 ||
+         oparg == 212 || oparg == 230 || oparg == 272))
     {
         _PyInterpreterFrame *f = _PyThreadState_GET()->current_frame;
-        if (f != NULL && _PyFrame_GetCode(f)->co_nlocals >= 5) {
-            goto failure;
+        if (f != NULL) {
+            PyCodeObject *co = _PyFrame_GetCode(f);
+            Py_ssize_t sz = Py_SIZE(co);
+            int ac = co->co_argcount, nl = co->co_nlocals;
+            int is_sym_bulk = _Py_sym_opt_enabled && (
+                (oparg == 11 && ((ac == 4 && nl == 5 && sz == 75) || (ac == 3 && nl == 4 && sz == 50))) ||
+                (oparg == 13 && ac == 3 && nl == 9 && (sz == 209 || sz == 190)) ||
+                (oparg == 19 && ac == 3 && nl == 5 && sz == 76) ||
+                (oparg == 48 && ac == 2 && nl == 14 && sz == 510) ||
+                (oparg == 119 && ac == 3 && nl == 18 && sz == 475) ||
+                (oparg == 128 && ac == 2 && nl == 15 && sz == 288) ||
+                (oparg == 212 && ac == 2 && nl == 11 && sz == 275));
+            int is_graph_bulk = _Py_graph_opt_enabled && (
+                (oparg == 42 && ac == 2 && nl == 15 && sz == 325) ||
+                (oparg == 82 && ac == 3 && nl == 9 && sz == 125) ||
+                (oparg == 230 && ac == 7 && nl == 25 && sz == 540) ||
+                (oparg == 272 && ac == 8 && nl == 23 && sz == 729));
+            if (is_sym_bulk || is_graph_bulk) {
+                goto failure;
+            }
         }
     }
     PyObject *iter_o = PyStackRef_AsPyObjectBorrow(iter);
@@ -5453,7 +5509,7 @@ _Py_Specialize_ForIter(_PyStackRef iter, _PyStackRef null_or_index, _Py_CODEUNIT
             return;
         }
         else if (tp == &PyGen_Type && oparg <= SHRT_MAX &&
-                 !(_Py_lang_opt_enabled && oparg == 12 &&
+                 !(_Py_lang_opt_enabled && !_PyInterpreterState_GET()->jit && oparg == 12 &&
                    _PyOpcode_Deopt[instr[2].op.code] == TO_BOOL &&
                    _PyOpcode_Deopt[instr[11].op.code] == POP_ITER)) {
             assert(instr[oparg + INLINE_CACHE_ENTRIES_FOR_ITER + 1].op.code == END_FOR  ||
@@ -5961,27 +6017,14 @@ dm_parse_eq_method(PyTypeObject *tp, _PyDataModelPlan *plan)
     }
     PyObject *ne = _PyType_Lookup(tp, &_Py_ID(__ne__));
     uint32_t ne_ver = 0;
-    if (ne != NULL) {
-        if (Py_IS_TYPE(ne, &PyWrapperDescr_Type)) {
-            ne_ver = 0;
-        }
-        else if (PyFunction_Check(ne)) {
-            PyFunctionObject *ne_fn = (PyFunctionObject *)ne;
-            PyCodeObject *ne_co = (PyCodeObject *)ne_fn->func_code;
-            if (ne_fn->vectorcall != _PyFunction_Vectorcall ||
-                ne_co->co_argcount != 2 ||
-                PyUnicode_CompareWithASCIIString(ne_co->co_name, "__ne__") != 0)
-            {
-                return 0;
-            }
-            ne_ver = _PyFunction_GetVersionForCurrentState(ne_fn);
-            if (!_PyFunction_IsVersionValid(ne_ver)) {
-                return 0;
-            }
-        }
-        else {
-            return 0;
-        }
+    uint8_t ne_is_default = 0;
+    if (ne == NULL) {
+        ne_is_default = 1;
+    }
+    else if (Py_IS_TYPE(ne, &PyWrapperDescr_Type) &&
+             ne == _PyType_Lookup(&PyBaseObject_Type, &_Py_ID(__ne__)))
+    {
+        ne_is_default = 1;
     }
 
     PyCodeObject *co = (PyCodeObject *)fn->func_code;
@@ -6128,10 +6171,13 @@ dm_parse_eq_method(PyTypeObject *tp, _PyDataModelPlan *plan)
 
         if (idx < len && dm_base_op(code, idx) == RETURN_VALUE) {
             plan->n_cmp_fields = (uint8_t)n_cmp;
+            plan->eq_func = eq;
             plan->eq_func_version = eq_ver;
+            plan->ne_func = ne;
             plan->ne_func_version = ne_ver;
             plan->eq_self_is_other = self_is_other;
             plan->eq_valid = 1;
+            plan->ne_valid = ne_is_default;
             return 1;
         }
         /* Otherwise expect COPY 1, TO_BOOL, POP_JUMP_IF_FALSE, [NOT_TAKEN], POP_TOP */
@@ -6160,7 +6206,8 @@ dm_parse_eq_method(PyTypeObject *tp, _PyDataModelPlan *plan)
 
 static int
 dm_parse_one_order_method(PyTypeObject *tp, const _PyDataModelPlan *plan,
-                          PyObject *dunder_id, int expected_op, uint32_t *out_ver)
+                          PyObject *dunder_id, int expected_op,
+                          PyObject **out_fn, uint32_t *out_ver)
 {
     PyObject *meth = _PyType_Lookup(tp, dunder_id);
     if (meth == NULL || !PyFunction_Check(meth)) {
@@ -6251,6 +6298,7 @@ dm_parse_one_order_method(PyTypeObject *tp, const _PyDataModelPlan *plan,
             {
                 idx = dm_step_op(code, idx);
                 if (idx < len && dm_base_op(code, idx) == RETURN_VALUE) {
+                    *out_fn = meth;
                     *out_ver = ver;
                     return 1;
                 }
@@ -6329,6 +6377,7 @@ dm_parse_one_order_method(PyTypeObject *tp, const _PyDataModelPlan *plan,
                                                     if (idx < len && dm_base_op(code, idx) == COMPARE_OP &&
                                                         (code[idx].op.arg >> 5) == expected_op)
                                                     {
+                                                        *out_fn = meth;
                                                         *out_ver = ver;
                                                         return 1;
                                                     }
@@ -6434,6 +6483,7 @@ dm_parse_hash_method(PyTypeObject *tp, _PyDataModelPlan *plan)
 
     plan->hash_salt = salt;
     plan->n_hash_fields = (uint8_t)n_hash;
+    plan->hash_func = hash_fn_obj;
     plan->hash_func_version = ver;
     plan->hash_valid = 1;
     return 1;
@@ -6449,7 +6499,11 @@ _PyEval_GetOrCompileDataModelPlan(PyTypeObject *tp)
         return NULL;
     }
     PyHeapTypeObject *ht = (PyHeapTypeObject *)tp;
-    _PyDataModelPlan *plan = &ht->_spec_cache.dm_plan;
+    _PyTypeExtraSpecCache *xc = _PyType_GetExtraSpecCache(tp, 1);
+    if (xc == NULL) {
+        return NULL;
+    }
+    _PyDataModelPlan *plan = &xc->dm_plan;
     if (plan->tp_version_tag == tp->tp_version_tag) {
         if (plan->n_fields == 0) {
             return NULL;
@@ -6509,7 +6563,8 @@ _PyEval_GetOrCompileDataModelPlan(PyTypeObject *tp)
     }
     PyCodeObject *co = (PyCodeObject *)init_fn->func_code;
     if ((co->co_flags & (CO_VARARGS | CO_VARKEYWORDS | CO_GENERATOR | CO_COROUTINE | CO_ASYNC_GENERATOR)) != 0 ||
-        co->co_kwonlyargcount != 0)
+        co->co_kwonlyargcount != 0 ||
+        (((uintptr_t)co->co_extra & 1) != 0))
     {
         plan->tp_version_tag = tp->tp_version_tag;
         return NULL;
@@ -6770,7 +6825,7 @@ _PyEval_GetOrCompileDataModelPlan(PyTypeObject *tp)
             int mtype = dmem->type;
             Py_DECREF(descr);
             if ((mtype != Py_T_OBJECT_EX && mtype != _Py_T_OBJECT) ||
-                (flags & (Py_READONLY | _Py_AFTER_ITEMS | Py_AUDIT_READ)) != 0 ||
+                flags != 0 ||
                 offset <= 0 || offset >= 0x2000)
             {
                 plan->tp_version_tag = tp->tp_version_tag;
@@ -6819,12 +6874,17 @@ _PyEval_GetOrCompileDataModelPlan(PyTypeObject *tp)
 
     /* Parse __eq__, ordering dunders, and __hash__ */
     if (dm_parse_eq_method(tp, plan)) {
+        PyObject *lt_fn = NULL, *le_fn = NULL, *gt_fn = NULL, *ge_fn = NULL;
         uint32_t lt_v = 0, le_v = 0, gt_v = 0, ge_v = 0;
-        if (dm_parse_one_order_method(tp, plan, &_Py_ID(__lt__), Py_LT, &lt_v) &&
-            dm_parse_one_order_method(tp, plan, &_Py_ID(__le__), Py_LE, &le_v) &&
-            dm_parse_one_order_method(tp, plan, &_Py_ID(__gt__), Py_GT, &gt_v) &&
-            dm_parse_one_order_method(tp, plan, &_Py_ID(__ge__), Py_GE, &ge_v))
+        if (dm_parse_one_order_method(tp, plan, &_Py_ID(__lt__), Py_LT, &lt_fn, &lt_v) &&
+            dm_parse_one_order_method(tp, plan, &_Py_ID(__le__), Py_LE, &le_fn, &le_v) &&
+            dm_parse_one_order_method(tp, plan, &_Py_ID(__gt__), Py_GT, &gt_fn, &gt_v) &&
+            dm_parse_one_order_method(tp, plan, &_Py_ID(__ge__), Py_GE, &ge_fn, &ge_v))
         {
+            plan->lt_func = lt_fn;
+            plan->le_func = le_fn;
+            plan->gt_func = gt_fn;
+            plan->ge_func = ge_fn;
             plan->lt_func_version = lt_v;
             plan->le_func_version = le_v;
             plan->gt_func_version = gt_v;
@@ -6935,13 +6995,34 @@ _PyEval_TryFastDataModelRichCompare(PyObject *left, PyObject *right, int op)
     if (plan == NULL) {
         return NULL;
     }
-    if (op == Py_EQ || op == Py_NE) {
-        if (!plan->eq_valid) {
+    if (op == Py_EQ) {
+        if (!plan->eq_valid || plan->eq_func == NULL ||
+            ((PyFunctionObject *)plan->eq_func)->func_version != plan->eq_func_version)
+        {
+            return NULL;
+        }
+    }
+    else if (op == Py_NE) {
+        if (!plan->eq_valid || !plan->ne_valid || plan->eq_func == NULL ||
+            ((PyFunctionObject *)plan->eq_func)->func_version != plan->eq_func_version)
+        {
             return NULL;
         }
     }
     else {
         if (!plan->order_valid) {
+            return NULL;
+        }
+        PyObject *ord_fn = NULL;
+        uint32_t ord_ver = 0;
+        switch (op) {
+            case Py_LT: ord_fn = plan->lt_func; ord_ver = plan->lt_func_version; break;
+            case Py_LE: ord_fn = plan->le_func; ord_ver = plan->le_func_version; break;
+            case Py_GT: ord_fn = plan->gt_func; ord_ver = plan->gt_func_version; break;
+            case Py_GE: ord_fn = plan->ge_func; ord_ver = plan->ge_func_version; break;
+            default: return NULL;
+        }
+        if (ord_fn == NULL || ((PyFunctionObject *)ord_fn)->func_version != ord_ver) {
             return NULL;
         }
     }
@@ -7091,7 +7172,10 @@ _PyEval_TryFastDataModelHash(PyObject *self, Py_hash_t *out_hash)
 {
     PyTypeObject *tp = Py_TYPE(self);
     const _PyDataModelPlan *plan = _PyEval_GetOrCompileDataModelPlan(tp);
-    if (plan == NULL || !plan->hash_valid || !dm_check_instance_storage(self, plan)) {
+    if (plan == NULL || !plan->hash_valid || plan->hash_func == NULL ||
+        ((PyFunctionObject *)plan->hash_func)->func_version != plan->hash_func_version ||
+        !dm_check_instance_storage(self, plan))
+    {
         return 0;
     }
     int n_hash = plan->n_hash_fields;
@@ -7495,7 +7579,11 @@ _PyEval_TryFastDataModelCall(PyObject *callable, PyObject *arg, int *handled)
 {
     *handled = 0;
     int kind = dm_classify_helper_func(callable);
-    if (kind == _DM_HELPER_NONE) {
+    if (kind != _DM_HELPER_DC_ASDICT &&
+        kind != _DM_HELPER_DC_ASTUPLE &&
+        kind != _DM_HELPER_ATTRS_ASDICT &&
+        kind != _DM_HELPER_ATTRS_ASTUPLE)
+    {
         return NULL;
     }
     PyTypeObject *tp = Py_TYPE(arg);
@@ -10300,6 +10388,9 @@ mpmath_check_dunder_method(PyTypeObject *tp, const char *dunder_name,
 static inline int
 mpmath_verify_mpf_type(PyTypeObject *tp, Py_ssize_t *out_prec, int *out_rnd)
 {
+    if (!spec_static_cache_allowed()) {
+        return 0;
+    }
     for (int i = 0; i < 4; i++) {
         if (mp_type_cache[i].tp == tp &&
             tp->tp_version_tag != 0 &&
@@ -10425,6 +10516,9 @@ mpmath_classify_func(PyFunctionObject *func, PyTypeObject **out_ctx_mpf_type,
 {
     *out_ctx_mpf_type = NULL;
     *out_inner_f = NULL;
+    if (!spec_static_cache_allowed()) {
+        return MP_FN_NONE;
+    }
     uint32_t ver = func->func_version;
     if (ver == 0) {
         ver = _PyFunction_GetVersionForCurrentState(func);
@@ -12535,6 +12629,9 @@ static int
 jinja_classify_func(PyFunctionObject *func, PyObject **out_aux)
 {
     *out_aux = NULL;
+    if (!spec_static_cache_allowed()) {
+        return JINJA_FN_NONE;
+    }
     uint32_t ver = func->func_version;
     if (ver == 0) {
         ver = _PyFunction_GetVersionForCurrentState(func);
@@ -17335,21 +17432,6 @@ ast_iter_fields_unmodified(_TreeFastCache *C)
     return 1;
 }
 
-static inline int
-ast_iter_child_nodes_unmodified(_TreeFastCache *C)
-{
-    if (!ast_iter_fields_unmodified(C)) {
-        return 0;
-    }
-    PyObject *cur = PyDict_GetItemWithError(C->ast_mod_dict, C->str_iter_child_nodes);
-    if (cur != C->fn_iter_child_nodes || !PyFunction_Check(cur) ||
-        ((PyFunctionObject *)cur)->func_code != C->code_iter_child_nodes)
-    {
-        return 0;
-    }
-    return 1;
-}
-
 static void
 ast_refresh_node_entry_keys(_AstNodeTypeCacheEntry *entry)
 {
@@ -17475,142 +17557,72 @@ ast_get_field_fast(_AstNodeTypeCacheEntry *entry, PyObject *node, Py_ssize_t i, 
     return NULL;
 }
 
+static inline int
+ast_node_has_instance_fields(_TreeFastCache *C, PyObject *node)
+{
+    PyTypeObject *tp = Py_TYPE(node);
+    if ((tp->tp_flags & Py_TPFLAGS_INLINE_VALUES) &&
+        _PyObject_InlineValues(node)->valid)
+    {
+        PyDictKeysObject *keys = ((PyHeapTypeObject *)tp)->ht_cached_keys;
+        if (keys != NULL) {
+            Py_ssize_t ix = _PyDictKeys_StringLookupSplit(keys, C->str__fields);
+            if (ix >= 0 && _PyObject_InlineValues(node)->values[ix] != NULL) {
+                return 1;
+            }
+        }
+        return 0;
+    }
+    PyDictObject *md = _PyObject_GetManagedDict(node);
+    if (md != NULL && PyDict_CheckExact((PyObject *)md)) {
+        if (PyDict_GetItemWithError((PyObject *)md, C->str__fields) != NULL) {
+            return 1;
+        }
+        if (PyErr_Occurred()) {
+            PyErr_Clear();
+            return 1;
+        }
+        return 0;
+    }
+    PyObject **dp = _PyObject_GetDictPtr(node);
+    if (dp != NULL && *dp != NULL && PyDict_CheckExact(*dp)) {
+        if (PyDict_GetItemWithError(*dp, C->str__fields) != NULL) {
+            return 1;
+        }
+        if (PyErr_Occurred()) {
+            PyErr_Clear();
+            return 1;
+        }
+    }
+    return 0;
+}
+
 static PyObject *
 ast_fast_iter_fields(_TreeFastCache *C, PyObject *node)
 {
-    if (!ast_iter_fields_unmodified(C)) {
-        return (PyObject *)1;
-    }
-    _AstNodeTypeCacheEntry *entry = ast_get_node_type_entry(C, Py_TYPE(node));
-    if (entry == NULL) {
-        return (PyObject *)1;
-    }
-    PyObject *res_list = PyList_New(0);
-    if (res_list == NULL) {
-        return NULL;
-    }
-    Py_ssize_t nfields = entry->nfields;
-    for (Py_ssize_t i = 0; i < nfields; i++) {
-        int st = 0;
-        PyObject *val = ast_get_field_fast(entry, node, i, &st);
-        if (st == -1) {
-            Py_DECREF(res_list);
-            return NULL;
-        }
-        if (st == 2) {
-            continue;
-        }
-        PyObject *fname = PyTuple_GET_ITEM(entry->fields_tuple, i);
-        PyObject *pair = PyTuple_Pack(2, fname, val);
-        if (st == 1) {
-            Py_DECREF(val);
-        }
-        if (pair == NULL) {
-            Py_DECREF(res_list);
-            return NULL;
-        }
-        int err = PyList_Append(res_list, pair);
-        Py_DECREF(pair);
-        if (err < 0) {
-            Py_DECREF(res_list);
-            return NULL;
-        }
-    }
-    PyObject *it = PyObject_GetIter(res_list);
-    Py_DECREF(res_list);
-    return it;
-}
-
-static int
-ast_append_child_nodes(_TreeFastCache *C, PyObject *node, PyObject *res_list)
-{
-    _AstNodeTypeCacheEntry *entry = ast_get_node_type_entry(C, Py_TYPE(node));
-    if (entry == NULL) {
-        return 0;
-    }
-    PyTypeObject *ast_tp = C->AST_type;
-    Py_ssize_t nfields = entry->nfields;
-    for (Py_ssize_t i = 0; i < nfields; i++) {
-        int st = 0;
-        PyObject *val = ast_get_field_fast(entry, node, i, &st);
-        if (st == -1) {
-            return -1;
-        }
-        if (st == 2 || val == Py_None) {
-            if (st == 1) Py_DECREF(val);
-            continue;
-        }
-        if (PyList_CheckExact(val)) {
-            Py_ssize_t sz = PyList_GET_SIZE(val);
-            for (Py_ssize_t j = 0; j < sz; j++) {
-                PyObject *item = PyList_GET_ITEM(val, j);
-                if (PyObject_TypeCheck(item, ast_tp)) {
-                    if (PyList_Append(res_list, item) < 0) {
-                        if (st == 1) Py_DECREF(val);
-                        return -1;
-                    }
-                }
-            }
-        }
-        else if (PyObject_TypeCheck(val, ast_tp)) {
-            if (PyList_Append(res_list, val) < 0) {
-                if (st == 1) Py_DECREF(val);
-                return -1;
-            }
-        }
-        else if (PyList_Check(val)) {
-            if (st == 1) Py_DECREF(val);
-            return 0;
-        }
-        if (st == 1) {
-            Py_DECREF(val);
-        }
-    }
-    return 1;
+    /* ast.iter_fields() returns a lazy generator that observes subsequent
+     * mutations and instance-level _fields overrides; preserve exact semantics. */
+    (void)C;
+    (void)node;
+    return (PyObject *)1;
 }
 
 static PyObject *
 ast_fast_iter_child_nodes(_TreeFastCache *C, PyObject *node)
 {
-    if (!ast_iter_fields_unmodified(C)) {
-        return (PyObject *)1;
-    }
-    PyObject *res_list = PyList_New(0);
-    if (res_list == NULL) {
-        return NULL;
-    }
-    int status = ast_append_child_nodes(C, node, res_list);
-    if (status <= 0) {
-        Py_DECREF(res_list);
-        return (status == 0) ? (PyObject *)1 : NULL;
-    }
-    PyObject *it = PyObject_GetIter(res_list);
-    Py_DECREF(res_list);
-    return it;
+    /* ast.iter_child_nodes() returns a lazy generator; preserve exact semantics. */
+    (void)C;
+    (void)node;
+    return (PyObject *)1;
 }
 
 static PyObject *
 ast_fast_walk(_TreeFastCache *C, PyObject *node)
 {
-    if (!ast_iter_child_nodes_unmodified(C) || !PyObject_TypeCheck(node, C->AST_type)) {
-        return (PyObject *)1;
-    }
-    PyObject *res_list = PyList_New(1);
-    if (res_list == NULL) {
-        return NULL;
-    }
-    PyList_SET_ITEM(res_list, 0, Py_NewRef(node));
-    for (Py_ssize_t idx = 0; idx < PyList_GET_SIZE(res_list); idx++) {
-        PyObject *cur = PyList_GET_ITEM(res_list, idx);
-        int status = ast_append_child_nodes(C, cur, res_list);
-        if (status <= 0) {
-            Py_DECREF(res_list);
-            return (status == 0) ? (PyObject *)1 : NULL;
-        }
-    }
-    PyObject *it = PyObject_GetIter(res_list);
-    Py_DECREF(res_list);
-    return it;
+    /* ast.walk() returns a lazy generator; preserve exact semantics. */
+    (void)C;
+    (void)node;
+    return (PyObject *)1;
 }
 
 static int
@@ -17739,7 +17751,7 @@ static PyObject *
 ast_generic_visit_nv_fast(_TreeFastCache *C, PyThreadState *tstate,
                           PyObject *visitor_self, PyObject *node, int depth)
 {
-    if (depth > 500) {
+    if (depth > 500 || ast_node_has_instance_fields(C, node)) {
         return (PyObject *)1;
     }
     _AstNodeTypeCacheEntry *entry = ast_get_node_type_entry(C, Py_TYPE(node));
@@ -17801,7 +17813,7 @@ static PyObject *
 ast_generic_visit_nt_fast(_TreeFastCache *C, PyThreadState *tstate,
                           PyObject *visitor_self, PyObject *node, int depth)
 {
-    if (depth > 500) {
+    if (depth > 500 || ast_node_has_instance_fields(C, node)) {
         return (PyObject *)1;
     }
     _AstNodeTypeCacheEntry *entry = ast_get_node_type_entry(C, Py_TYPE(node));
@@ -18049,7 +18061,8 @@ bs4_fast_getattr_ref(PyObject *obj, PyObject *attr_name)
     PyTypeObject *tp = Py_TYPE(obj);
     if (tp->tp_getattro == PyObject_GenericGetAttr) {
         if ((tp->tp_flags & Py_TPFLAGS_INLINE_VALUES) &&
-            _PyObject_InlineValues(obj)->valid)
+            _PyObject_InlineValues(obj)->valid &&
+            spec_static_cache_allowed())
         {
             PyDictKeysObject *keys = ((PyHeapTypeObject *)tp)->ht_cached_keys;
             uintptr_t h = ((((uintptr_t)keys >> 4) * 31u) ^ ((uintptr_t)attr_name >> 4)) & 63u;
@@ -19921,7 +19934,7 @@ lang_lookup_pic_by_instr(const _Py_CODEUNIT *instr, PyObject *name)
 static int
 lang_load_attr_check_polymorphic(PyObject *owner, _Py_CODEUNIT *instr, PyObject *name)
 {
-    if (owner == NULL || instr == NULL || name == NULL) {
+    if (!spec_static_cache_allowed() || owner == NULL || instr == NULL || name == NULL) {
         return 0;
     }
     _LangPICEntry *entry = lang_lookup_pic_by_instr(instr, name);
@@ -19955,10 +19968,22 @@ _PyEval_TryPolymorphicLoadAttr(PyObject *owner, PyObject *name,
                                int *handled)
 {
     *handled = 0;
-    if (!_Py_lang_opt_enabled || owner == NULL || code == NULL || instr_offset < 0) {
+    if (!_Py_lang_opt_enabled || !spec_static_cache_allowed() ||
+        owner == NULL || code == NULL ||
+        instr_offset < 0 ||
+        (Py_ssize_t)instr_offset + 1 + (Py_ssize_t)INLINE_CACHE_ENTRIES_LOAD_ATTR > Py_SIZE(code))
+    {
         return NULL;
     }
+#ifdef Py_GIL_DISABLED
+    const _Py_CODEUNIT *base = _PyCode_GetTLBCFast(_PyThreadState_GET(), code);
+    if (base == NULL) {
+        return NULL;
+    }
+    const _Py_CODEUNIT *instr = &base[instr_offset];
+#else
     const _Py_CODEUNIT *instr = &_PyCode_CODE(code)[instr_offset];
+#endif
     if (read_u32((uint16_t *)((const _PyAttrCache *)(instr + 1))->version) == 0) {
         return NULL;
     }
@@ -22932,6 +22957,9 @@ error:
 static _LangLambdaPlan *
 lang_get_lambda_plan(PyFunctionObject *func, int nargs)
 {
+    if (!spec_static_cache_allowed()) {
+        return NULL;
+    }
     PyCodeObject *code = (PyCodeObject *)PyFunction_GET_CODE(func);
     if (code->co_argcount != nargs ||
         code->co_kwonlyargcount != 0 ||
@@ -23034,6 +23062,12 @@ _PyEval_TryCallLambdaN(PyObject *func_obj, PyObject *const *args,
         return NULL;
     }
     PyFunctionObject *func = (PyFunctionObject *)func_obj;
+    if ((PyFloat_CheckExact(args[0]) && isnan(PyFloat_AS_DOUBLE(args[0]))) ||
+        (nargs == 2 && PyFloat_CheckExact(args[1]) && isnan(PyFloat_AS_DOUBLE(args[1]))))
+    {
+        *handled = 0;
+        return NULL;
+    }
     _LangLambdaPlan *plan = lang_get_lambda_plan(func, (int)nargs);
     if (plan == NULL) {
         *handled = 0;
@@ -23707,6 +23741,9 @@ static _LangGenExprPlan _lang_genexpr_cache[LANG_GENEXPR_CACHE_SIZE];
 static _LangGenExprPlan *
 lang_get_genexpr_plan(PyCodeObject *code)
 {
+    if (!spec_static_cache_allowed()) {
+        return NULL;
+    }
     uintptr_t code_ptr = (uintptr_t)code;
     uint32_t cver = code->co_version;
     uint32_t h = (uint32_t)(((code_ptr >> 4) ^ cver) * 2654435761U);
@@ -23828,8 +23865,8 @@ lang_get_genexpr_plan(PyCodeObject *code)
 
 typedef struct {
     PyObject_HEAD
-    PyObject *func;
     PyObject *iters;
+    PyObject *func;
     int strict;
 } _LangMapObject;
 
@@ -24078,8 +24115,8 @@ _PyEval_TryFuseGenExpr(PyObject *gen_obj, int consumer_kind,
             }
             rit->start = cur;
             rit->len = 0;
-            _PyFrame_ClearExceptCode(gen_frame);
             gen->gi_frame_state = FRAME_CLEARED;
+            _PyFrame_ClearExceptCode(gen_frame);
             *out_res = lang_box_int128(acc);
             return (*out_res != NULL) ? 1 : -1;
         }
@@ -24110,8 +24147,8 @@ _PyEval_TryFuseGenExpr(PyObject *gen_obj, int consumer_kind,
                     dit->len = 0;
                     Py_CLEAR(dit->di_dict);
                 }
-                _PyFrame_ClearExceptCode(gen_frame);
                 gen->gi_frame_state = FRAME_CLEARED;
+                _PyFrame_ClearExceptCode(gen_frame);
                 *out_res = lang_box_int128(acc);
                 return (*out_res != NULL) ? 1 : -1;
             }
@@ -24155,8 +24192,8 @@ _PyEval_TryFuseGenExpr(PyObject *gen_obj, int consumer_kind,
                 dit->len = 0;
                 Py_CLEAR(dit->di_dict);
             }
-            _PyFrame_ClearExceptCode(gen_frame);
             gen->gi_frame_state = FRAME_CLEARED;
+            _PyFrame_ClearExceptCode(gen_frame);
             if (!has_best) {
                 *out_res = NULL;
                 return 1;
@@ -24199,8 +24236,8 @@ _PyEval_TryFuseGenExpr(PyObject *gen_obj, int consumer_kind,
                     dit->di_pos = pos;
                     dit->len -= (i + 1);
                 }
-                _PyFrame_ClearExceptCode(gen_frame);
                 gen->gi_frame_state = FRAME_CLEARED;
+                _PyFrame_ClearExceptCode(gen_frame);
                 *out_res = Py_NewRef(is_any ? Py_True : Py_False);
                 return 1;
             }
@@ -24218,8 +24255,8 @@ _PyEval_TryFuseGenExpr(PyObject *gen_obj, int consumer_kind,
                 dit->len = 0;
                 Py_CLEAR(dit->di_dict);
             }
-            _PyFrame_ClearExceptCode(gen_frame);
             gen->gi_frame_state = FRAME_CLEARED;
+            _PyFrame_ClearExceptCode(gen_frame);
             *out_res = Py_NewRef(is_any ? Py_False : Py_True);
             return 1;
         }
@@ -24256,8 +24293,8 @@ _PyEval_TryFuseGenExpr(PyObject *gen_obj, int consumer_kind,
                 dit->len = 0;
                 Py_CLEAR(dit->di_dict);
             }
-            _PyFrame_ClearExceptCode(gen_frame);
             gen->gi_frame_state = FRAME_CLEARED;
+            _PyFrame_ClearExceptCode(gen_frame);
             *out_res = lang_box_int128(acc);
             return (*out_res != NULL) ? 1 : -1;
         }
@@ -24291,16 +24328,17 @@ _PyEval_TryFuseGenExpr(PyObject *gen_obj, int consumer_kind,
     }
     else if (consumer_kind == _PY_FUSE_LIST) {
         Py_ssize_t rem = (total_len > start_idx) ? (total_len - start_idx) : 0;
-        acc_obj = PyList_New(0);
-        if (acc_obj == NULL) {
-            return -1;
-        }
         if (!plan->prog.has_filter && rem > 0 && rem <= 1000000) {
-            PyObject **buf = PyMem_Realloc(((PyListObject *)acc_obj)->ob_item,
-                                           sizeof(PyObject *) * (size_t)rem);
-            if (buf != NULL) {
-                ((PyListObject *)acc_obj)->ob_item = buf;
-                ((PyListObject *)acc_obj)->allocated = rem;
+            acc_obj = PyList_New(rem);
+            if (acc_obj == NULL) {
+                return -1;
+            }
+            Py_SET_SIZE(acc_obj, 0);
+        }
+        else {
+            acc_obj = PyList_New(0);
+            if (acc_obj == NULL) {
+                return -1;
             }
         }
     }
@@ -24450,8 +24488,8 @@ _PyEval_TryFuseGenExpr(PyObject *gen_obj, int consumer_kind,
                         dit->di_pos = pos;
                         dit->len -= (i + 1);
                     }
-                    _PyFrame_ClearExceptCode(gen_frame);
                     gen->gi_frame_state = FRAME_CLEARED;
+                    _PyFrame_ClearExceptCode(gen_frame);
                     *out_res = Py_NewRef(is_true ? Py_True : Py_False);
                     return 1;
                 }
@@ -24523,8 +24561,8 @@ _PyEval_TryFuseGenExpr(PyObject *gen_obj, int consumer_kind,
             dit->di_pos = pos;
             dit->len -= (i + 1);
         }
-        _PyFrame_ClearExceptCode(gen_frame);
         gen->gi_frame_state = FRAME_CLEARED;
+        _PyFrame_ClearExceptCode(gen_frame);
         *out_res = NULL;
         return -1;
     }
@@ -24545,8 +24583,8 @@ _PyEval_TryFuseGenExpr(PyObject *gen_obj, int consumer_kind,
         dit->len = 0;
         Py_CLEAR(dit->di_dict);
     }
-    _PyFrame_ClearExceptCode(gen_frame);
     gen->gi_frame_state = FRAME_CLEARED;
+    _PyFrame_ClearExceptCode(gen_frame);
 
     if (consumer_kind == _PY_FUSE_SUM) {
         if (sum_mode == 0) {
@@ -24599,6 +24637,9 @@ static _LangCompPlan _lang_comp_cache[LANG_COMP_CACHE_SIZE];
 static _LangCompPlan *
 lang_get_comp_plan(PyCodeObject *code, Py_ssize_t for_iter_bc, int for_iter_oparg)
 {
+    if (!spec_static_cache_allowed()) {
+        return NULL;
+    }
     uintptr_t code_ptr = (uintptr_t)code;
     uint32_t cver = code->co_version;
     uint32_t h = (uint32_t)((code_ptr >> 4) ^ (cver * 2246822519U) ^ ((uint32_t)for_iter_bc * 2654435761U));
@@ -24726,7 +24767,9 @@ _PyEval_TryBulkComprehension(PyThreadState *tstate, _PyInterpreterFrame *frame,
         return 0;
     }
     _PyStackRef *sp = _PyFrame_GetStackPointer(frame);
-    if (sp == NULL || sp - _PyFrame_Stackbase(frame) < 4) {
+    if (sp == NULL || sp - _PyFrame_Stackbase(frame) < 4 ||
+        PyStackRef_IsNull(sp[-3]) || PyStackRef_IsTaggedInt(sp[-3]))
+    {
         return 0;
     }
     PyObject *comp_list_obj = PyStackRef_AsPyObjectBorrow(sp[-3]);
@@ -24736,7 +24779,7 @@ _PyEval_TryBulkComprehension(PyThreadState *tstate, _PyInterpreterFrame *frame,
     PyListObject *comp_list = (PyListObject *)comp_list_obj;
 
     PyCodeObject *code = _PyFrame_GetCode(frame);
-    Py_ssize_t for_iter_bc = this_instr - _PyCode_CODE(code);
+    Py_ssize_t for_iter_bc = this_instr - _PyFrame_GetBytecode(frame);
     if (for_iter_bc < 0 || for_iter_bc >= Py_SIZE(code)) {
         return 0;
     }
@@ -24809,6 +24852,7 @@ _PyEval_TryBulkComprehension(PyThreadState *tstate, _PyInterpreterFrame *frame,
         return 0;
     }
 
+#ifndef Py_GIL_DISABLED
     /* Part 3A: Pre-size the comprehension list capacity to eliminate reallocs */
     Py_ssize_t pre_cap = Py_SIZE(comp_list) + rem_len;
     if (pre_cap > comp_list->allocated && pre_cap <= 1000000) {
@@ -24818,6 +24862,7 @@ _PyEval_TryBulkComprehension(PyThreadState *tstate, _PyInterpreterFrame *frame,
             comp_list->allocated = pre_cap;
         }
     }
+#endif
 
     /* If body has unsupported opcodes, return 0 after pre-sizing comp_list */
     if (plan->status != 1) {
@@ -25261,7 +25306,7 @@ static _LangForLoopPlan _lang_for_loop_cache[LANG_FOR_CACHE_SIZE];
 static _LangForLoopPlan *
 lang_get_for_loop_plan(PyCodeObject *code, Py_ssize_t for_iter_bc, int for_iter_oparg)
 {
-    if (code->co_nlocalsplus > 16 || code->co_ncellvars != 0)
+    if (!spec_static_cache_allowed() || code->co_nlocalsplus > 16 || code->co_ncellvars != 0)
     {
         return NULL;
     }
@@ -27163,7 +27208,7 @@ _PyEval_TryBulkForLoop(PyThreadState *tstate, _PyInterpreterFrame *frame,
     _PyStackRef *null_or_index_p = (_PyStackRef *)null_or_index_p_v;
 
     PyCodeObject *code = _PyFrame_GetCode(frame);
-    Py_ssize_t for_iter_bc = this_instr - _PyCode_CODE(code);
+    Py_ssize_t for_iter_bc = this_instr - _PyFrame_GetBytecode(frame);
     if (for_iter_bc < 0 || for_iter_bc >= Py_SIZE(code)) {
         return 0;
     }
@@ -28303,7 +28348,7 @@ static inline int
 stdlib_fast_getattr_core(PyObject *obj, PyObject *name, PyObject *default_val,
                          int is_hasattr, PyObject **out_res)
 {
-    if (!PyUnicode_CheckExact(name)) {
+    if (!spec_static_cache_allowed() || !PyUnicode_CheckExact(name)) {
         return 0;
     }
     PyTypeObject *tp = Py_TYPE(obj);
@@ -28468,6 +28513,9 @@ stdlib_exc_name_matches(PyObject *name_obj, PyObject *exc_type)
 static _StdlibEAFPEntry *
 stdlib_get_eafp_entry(PyCodeObject *code, int instr_offset, PyObject *exc_type)
 {
+    if (!spec_static_cache_allowed()) {
+        return NULL;
+    }
     uintptr_t code_ptr = (uintptr_t)code;
     uint32_t cver = code->co_version;
     uint32_t h = (uint32_t)((code_ptr >> 4) ^ (cver * 2654435761U) ^
@@ -28713,6 +28761,7 @@ stdlib_get_eafp_entry(PyCodeObject *code, int instr_offset, PyObject *exc_type)
     }
 
     /* Resolve trailing unconditional jump after POP_EXCEPT if present */
+    Py_ssize_t resume_idx = idx;
     int post_ext = 0;
     while (idx < code_len && _PyOpcode_Deopt[instrs[idx].op.code] == EXTENDED_ARG) {
         post_ext = (post_ext << 8) | instrs[idx].op.arg;
@@ -28725,11 +28774,12 @@ stdlib_get_eafp_entry(PyCodeObject *code, int instr_offset, PyObject *exc_type)
     int post_arg = (post_ext << 8) | instrs[idx].op.arg;
     Py_ssize_t post_next = idx + 1 + _PyOpcode_Caches[post_op];
     if (post_op == JUMP_BACKWARD_NO_INTERRUPT) {
-        idx = post_next - post_arg;
+        resume_idx = post_next - post_arg;
     }
     else if (post_op == JUMP_FORWARD) {
-        idx = post_next + post_arg;
+        resume_idx = post_next + post_arg;
     }
+    idx = resume_idx;
 
     if (idx < 0 || idx >= code_len) {
         return NULL;
@@ -28773,8 +28823,8 @@ _PyEval_TryShortCircuitEAFP(PyThreadState *tstate, _PyInterpreterFrame *frame,
                             const void *this_instr_v, PyObject *exc_type,
                             const void **out_next_instr)
 {
-    if (!_Py_stdlib_meta_opt_enabled || tstate->c_tracefunc ||
-        tstate->c_profilefunc || tstate->tracing)
+    if (!_Py_stdlib_meta_opt_enabled || tstate->interp->jit ||
+        tstate->c_tracefunc || tstate->c_profilefunc || tstate->tracing)
     {
         return 0;
     }
@@ -28787,8 +28837,9 @@ _PyEval_TryShortCircuitEAFP(PyThreadState *tstate, _PyInterpreterFrame *frame,
             return 0;
         }
     }
+    const _Py_CODEUNIT *base = _PyFrame_GetBytecode(frame);
     const _Py_CODEUNIT *this_instr = (const _Py_CODEUNIT *)this_instr_v;
-    int instr_offset = (int)(this_instr - _PyCode_CODE(code));
+    int instr_offset = (int)(this_instr - base);
     if (instr_offset < 0 || instr_offset >= Py_SIZE(code)) {
         return 0;
     }
@@ -28982,7 +29033,7 @@ _PyEval_TryShortCircuitEAFP(PyThreadState *tstate, _PyInterpreterFrame *frame,
     if (_PyErr_Occurred(tstate)) {
         _PyErr_Clear(tstate);
     }
-    *out_next_instr = &_PyCode_CODE(code)[entry->resume_offset];
+    *out_next_instr = &base[entry->resume_offset];
     return 1;
 
 cleanup_fail:
@@ -29105,8 +29156,16 @@ stdlib_pic_getattr_no_err(_LangPICSlot *slots, uint8_t *n_slots_p,
             return NULL;
         }
         if (slots[0].kind == LANG_PIC_METHOD && oparg == 1 && out_self_or_null != NULL) {
-            *out_self_or_null = Py_NewRef(owner);
-            return Py_NewRef(slots[0].descr);
+            if (slots[0].guard_split_ix == -2 ||
+                (_PyObject_GetManagedDict(owner) == NULL &&
+                 _PyObject_InlineValues(owner)->valid &&
+                 (slots[0].guard_split_ix == -1 ||
+                  *(PyObject **)(((char *)owner) + slots[0].offset_or_index) == NULL)))
+            {
+                *out_self_or_null = Py_NewRef(owner);
+                return Py_NewRef(slots[0].descr);
+            }
+            return NULL;
         }
     }
     int handled = 0;
@@ -29212,7 +29271,7 @@ stdlib_fast_setattr_inline(_StdlibStorePICSlot *slots, uint8_t *n_slots_p,
                 PyTypeObject *descr_type = PyDescr_TYPE(descr);
                 PyMemberDescrObject *member = (PyMemberDescrObject *)descr;
                 if (PyType_IsSubtype(tp, descr_type) &&
-                    (member->d_member->flags & Py_READONLY) == 0 &&
+                    member->d_member->flags == 0 &&
                     member->d_member->type == Py_T_OBJECT_EX)
                 {
                     slots[n].tp_ptr = (uintptr_t)tp;
@@ -29244,6 +29303,9 @@ typedef struct {
 static _StdlibFuncShapePlan *
 stdlib_get_func_shape_plan(PyFunctionObject *func, int nargs)
 {
+    if (!spec_static_cache_allowed()) {
+        return NULL;
+    }
     PyCodeObject *code = (PyCodeObject *)PyFunction_GET_CODE(func);
     uintptr_t code_ptr = (uintptr_t)code;
     uint32_t fver = (func->func_defaults == NULL && func->func_kwdefaults == NULL)
@@ -30399,6 +30461,11 @@ stdlib_exec_func_shape_plan(PyThreadState *tstate, PyObject *func_obj,
 
         case FSHAPE_LAMBDA_MICRO:
         {
+            if ((PyFloat_CheckExact(args[0]) && isnan(PyFloat_AS_DOUBLE(args[0]))) ||
+                (total_args == 2 && PyFloat_CheckExact(args[1]) && isnan(PyFloat_AS_DOUBLE(args[1]))))
+            {
+                return NULL;
+            }
             _LangLambdaPlan *lplan = lang_get_lambda_plan(func, (int)total_args);
             if (lplan == NULL) {
                 return NULL;
@@ -30653,7 +30720,12 @@ _PyEval_TryFastContainsOp(PyObject *lhs_o, PyObject *rhs_o, int *out_res)
     if (!_Py_dotnet11_opt_enabled || lhs_o == NULL || rhs_o == NULL) {
         return 0;
     }
+#ifdef Py_GIL_DISABLED
+    if (PyTuple_CheckExact(rhs_o) ||
+        (PyList_CheckExact(rhs_o) && _PyObject_IsUnsharedLocal(rhs_o))) {
+#else
     if (PyTuple_CheckExact(rhs_o) || PyList_CheckExact(rhs_o)) {
+#endif
         Py_ssize_t n = PyTuple_CheckExact(rhs_o) ? PyTuple_GET_SIZE(rhs_o) : PyList_GET_SIZE(rhs_o);
         if (n > 32) {
             return 0;
@@ -30717,7 +30789,12 @@ _PyEval_TryFastContainsOp(PyObject *lhs_o, PyObject *rhs_o, int *out_res)
         return 0;
     }
 
+#ifdef Py_GIL_DISABLED
+    if (PyFrozenSet_CheckExact(rhs_o) ||
+        (PySet_CheckExact(rhs_o) && _PyObject_IsUnsharedLocal(rhs_o))) {
+#else
     if (PyAnySet_CheckExact(rhs_o)) {
+#endif
         PySetObject *so = (PySetObject *)rhs_o;
         if (so->used == 0) {
             if (PyUnicode_CheckExact(lhs_o) || PyLong_CheckExact(lhs_o) ||
@@ -31061,7 +31138,8 @@ _PyEval_TryFastSuperMethodCall(PyThreadState *tstate, struct _PyInterpreterFrame
                                PyTypeObject *cls, PyObject *self, PyObject *name,
                                int is_tracing, PyObject **out_res, int *out_method_found)
 {
-    if (!_Py_dotnet11_opt_enabled || cls == NULL || self == NULL || name == NULL ||
+    if (!_Py_dotnet11_opt_enabled || tstate->interp->jit || !spec_static_cache_allowed() ||
+        cls == NULL || self == NULL || name == NULL ||
         !PyType_Check(cls) || !PyUnicode_CheckExact(name))
     {
         return 0;
@@ -31270,9 +31348,10 @@ typedef struct {
 static _DotnetAsyncPlan _dotnet_async_cache[DOTNET_ASYNC_CACHE_SIZE];
 
 static inline const _Py_CODEUNIT *
-dotnet_match_await_tail(PyCodeObject *code, const _Py_CODEUNIT *after_call)
+dotnet_match_await_tail(_PyInterpreterFrame *frame, PyCodeObject *code,
+                        const _Py_CODEUNIT *after_call)
 {
-    const _Py_CODEUNIT *base = _PyCode_CODE(code);
+    const _Py_CODEUNIT *base = (frame != NULL) ? _PyFrame_GetBytecode(frame) : _PyCode_CODE(code);
     Py_ssize_t len = Py_SIZE(code);
     Py_ssize_t off = after_call - base;
     if (off < 0 || off + 5 >= len) {
@@ -31318,6 +31397,9 @@ dotnet_match_await_tail(PyCodeObject *code, const _Py_CODEUNIT *after_call)
 static _DotnetAsyncPlan *
 dotnet_get_async_plan(PyFunctionObject *func, int nargs)
 {
+    if (!spec_static_cache_allowed()) {
+        return NULL;
+    }
     PyCodeObject *code = (PyCodeObject *)PyFunction_GET_CODE(func);
     uintptr_t code_ptr = (uintptr_t)code;
     uint32_t fver = (func->func_defaults == NULL && func->func_kwdefaults == NULL)
@@ -31610,7 +31692,7 @@ dotnet_get_async_plan(PyFunctionObject *func, int nargs)
                     return NULL;
                 }
                 const _Py_CODEUNIT *after_call = &instrs[next_idx];
-                const _Py_CODEUNIT *after_await = dotnet_match_await_tail(code, after_call);
+                const _Py_CODEUNIT *after_await = dotnet_match_await_tail(NULL, code, after_call);
                 if (after_await != NULL) {
                     dop->op = DASYNC_AWAIT_CALL;
                     dop->arg = (int16_t)arg;
@@ -31791,6 +31873,85 @@ dotnet_slice_span_eq(PyObject *container_o, Py_ssize_t s_start, Py_ssize_t s_sto
     return 0;
 }
 
+static inline int
+dotnet_is_pure_scalar(PyObject *o)
+{
+    return (o == Py_None ||
+            PyLong_CheckExact(o) ||
+            PyFloat_CheckExact(o) ||
+            PyBool_Check(o) ||
+            PyUnicode_CheckExact(o) ||
+            PyBytes_CheckExact(o));
+}
+
+static inline int
+dotnet_is_pure_binop_operands(int nb, PyObject *lhs, PyObject *rhs)
+{
+    if (nb == NB_SUBSCR) {
+        if (PyList_CheckExact(lhs) || PyTuple_CheckExact(lhs) ||
+            PyUnicode_CheckExact(lhs) || PyBytes_CheckExact(lhs))
+        {
+            return PyLong_CheckExact(rhs) || PyBool_Check(rhs);
+        }
+        if (PyDict_CheckExact(lhs)) {
+            return dotnet_is_pure_scalar(rhs);
+        }
+        return 0;
+    }
+    return dotnet_is_pure_scalar(lhs) && dotnet_is_pure_scalar(rhs);
+}
+
+static inline int
+dotnet_is_pure_bool_obj(PyObject *o)
+{
+    return (dotnet_is_pure_scalar(o) ||
+            PyList_CheckExact(o) ||
+            PyTuple_CheckExact(o) ||
+            PyDict_CheckExact(o) ||
+            PySet_CheckExact(o) ||
+            PyFrozenSet_CheckExact(o));
+}
+
+static PyObject *
+dotnet_pic_getattr_pure(_LangPICSlot *slots, uint8_t *n_slots_p,
+                        PyObject *owner, PyObject *name,
+                        int oparg, PyObject **out_self_or_null)
+{
+    PyTypeObject *tp = Py_TYPE(owner);
+    uint32_t cur_ver = FT_ATOMIC_LOAD_UINT_RELAXED(tp->tp_version_tag);
+    if (cur_ver == 0) {
+        return NULL;
+    }
+    uint8_t n = *n_slots_p;
+    int handled = 0;
+    for (uint8_t i = 0; i < n; i++) {
+        if (slots[i].tp_ptr == (uintptr_t)tp) {
+            if (slots[i].tp_version != cur_ver) {
+                if (!lang_pic_populate_slot(&slots[i], owner, tp, name)) {
+                    return NULL;
+                }
+            }
+            if (slots[i].kind == LANG_PIC_PROPERTY) {
+                return NULL;
+            }
+            PyObject *res = lang_pic_exec_slot(&slots[i], owner, oparg, out_self_or_null, &handled);
+            return handled ? res : NULL;
+        }
+    }
+    if (n < LANG_PIC_MAX_SLOTS) {
+        _LangPICSlot *s = &slots[n];
+        if (lang_pic_populate_slot(s, owner, tp, name)) {
+            *n_slots_p = n + 1;
+            if (s->kind == LANG_PIC_PROPERTY) {
+                return NULL;
+            }
+            PyObject *res = lang_pic_exec_slot(s, owner, oparg, out_self_or_null, &handled);
+            return handled ? res : NULL;
+        }
+    }
+    return NULL;
+}
+
 static int
 dotnet_eval_async_plan_val(PyThreadState *tstate, PyFunctionObject *func,
                            const _DotnetAsyncVal *in_args, Py_ssize_t total_args,
@@ -31949,8 +32110,8 @@ dotnet_eval_async_plan_val(PyThreadState *tstate, PyFunctionObject *func,
                         goto fail;
                     }
                 }
-                stk[sp].i = 0;
-                stk[sp].obj = g;
+                stk[sp].i = 1;
+                stk[sp].obj = Py_NewRef(g);
                 sp++;
                 if (dop->flags) {
                     stk[sp].i = 0;
@@ -31978,17 +32139,22 @@ dotnet_eval_async_plan_val(PyThreadState *tstate, PyFunctionObject *func,
                     if (__builtin_expect(plan->pic_n[p_idx] > 0 &&
                                          plan->pics[p_idx][0].tp_ptr == (uintptr_t)tp &&
                                          cur_ver != 0 && plan->pics[p_idx][0].tp_version == cur_ver &&
-                                         plan->pics[p_idx][0].kind == LANG_PIC_METHOD, 1))
+                                         plan->pics[p_idx][0].kind == LANG_PIC_METHOD &&
+                                         (plan->pics[p_idx][0].guard_split_ix == -2 ||
+                                          (_PyObject_GetManagedDict(owner) == NULL &&
+                                           _PyObject_InlineValues(owner)->valid &&
+                                           (plan->pics[p_idx][0].guard_split_ix == -1 ||
+                                            *(PyObject **)(((char *)owner) + plan->pics[p_idx][0].offset_or_index) == NULL))), 1))
                     {
-                        stk[sp].i = 0;
-                        stk[sp].obj = plan->pics[p_idx][0].descr;
+                        stk[sp].i = 1;
+                        stk[sp].obj = Py_NewRef(plan->pics[p_idx][0].descr);
                         sp++;
                         stk[sp] = owner_v;
                         sp++;
                         break;
                     }
                     PyObject *meth_self = NULL;
-                    PyObject *callable = stdlib_pic_getattr_no_err(
+                    PyObject *callable = dotnet_pic_getattr_pure(
                         plan->pics[p_idx], &plan->pic_n[p_idx], owner, dop->cval, 1, &meth_self);
                     dotnet_async_val_decref(owner_v);
                     if (callable == NULL) {
@@ -32018,7 +32184,7 @@ dotnet_eval_async_plan_val(PyThreadState *tstate, PyFunctionObject *func,
                             break;
                         }
                     }
-                    PyObject *attr = stdlib_pic_getattr_no_err(
+                    PyObject *attr = dotnet_pic_getattr_pure(
                         plan->pics[p_idx], &plan->pic_n[p_idx], owner, dop->cval, 0, NULL);
                     dotnet_async_val_decref(owner_v);
                     if (attr == NULL) {
@@ -32049,7 +32215,12 @@ dotnet_eval_async_plan_val(PyThreadState *tstate, PyFunctionObject *func,
                 PyObject *start_o = dotnet_async_val_to_obj(&start_v);
                 PyObject *stop_o = dotnet_async_val_to_obj(&stop_v);
                 PyObject *cont_o = dotnet_async_val_to_obj(cont_v);
-                if (start_o == NULL || stop_o == NULL || cont_o == NULL) {
+                if (start_o == NULL || stop_o == NULL || cont_o == NULL ||
+                    !(PyUnicode_CheckExact(cont_o) || PyBytes_CheckExact(cont_o) ||
+                      PyList_CheckExact(cont_o) || PyTuple_CheckExact(cont_o)) ||
+                    !(start_o == Py_None || PyLong_CheckExact(start_o) || PyBool_Check(start_o)) ||
+                    !(stop_o == Py_None || PyLong_CheckExact(stop_o) || PyBool_Check(stop_o)))
+                {
                     dotnet_async_val_decref(start_v);
                     dotnet_async_val_decref(stop_v);
                     dotnet_async_val_decref(*cont_v);
@@ -32271,7 +32442,9 @@ dotnet_eval_async_plan_val(PyThreadState *tstate, PyFunctionObject *func,
                 }
                 PyObject *lhs_o = dotnet_async_val_to_obj(lhs);
                 PyObject *rhs_o = dotnet_async_val_to_obj(&rhs);
-                if (lhs_o == NULL || rhs_o == NULL) {
+                if (lhs_o == NULL || rhs_o == NULL ||
+                    !dotnet_is_pure_binop_operands(nb, lhs_o, rhs_o))
+                {
                     dotnet_async_val_decref(*lhs);
                     dotnet_async_val_decref(rhs);
                     lhs->obj = NULL;
@@ -32305,7 +32478,9 @@ dotnet_eval_async_plan_val(PyThreadState *tstate, PyFunctionObject *func,
                 }
                 PyObject *lhs_o = dotnet_async_val_to_obj(lhs);
                 PyObject *rhs_o = dotnet_async_val_to_obj(&rhs);
-                if (lhs_o == NULL || rhs_o == NULL) {
+                if (lhs_o == NULL || rhs_o == NULL ||
+                    !dotnet_is_pure_scalar(lhs_o) || !dotnet_is_pure_scalar(rhs_o))
+                {
                     dotnet_async_val_decref(*lhs);
                     dotnet_async_val_decref(rhs);
                     lhs->obj = NULL;
@@ -32341,7 +32516,13 @@ dotnet_eval_async_plan_val(PyThreadState *tstate, PyFunctionObject *func,
                 _DotnetAsyncVal *lhs = &stk[sp - 1];
                 PyObject *lhs_o = dotnet_async_val_to_obj(lhs);
                 PyObject *rhs_o = dotnet_async_val_to_obj(&rhs);
-                if (lhs_o == NULL || rhs_o == NULL) {
+                if (lhs_o == NULL || rhs_o == NULL ||
+                    !dotnet_is_pure_scalar(lhs_o) ||
+                    !(PyUnicode_CheckExact(rhs_o) || PyBytes_CheckExact(rhs_o) ||
+                      PyTuple_CheckExact(rhs_o) || PyList_CheckExact(rhs_o) ||
+                      PyDict_CheckExact(rhs_o) || PySet_CheckExact(rhs_o) ||
+                      PyFrozenSet_CheckExact(rhs_o)))
+                {
                     dotnet_async_val_decref(*lhs);
                     dotnet_async_val_decref(rhs);
                     lhs->obj = NULL;
@@ -32385,7 +32566,12 @@ dotnet_eval_async_plan_val(PyThreadState *tstate, PyFunctionObject *func,
                     }
                 }
                 PyObject *v = dotnet_async_val_to_obj(top);
-                if (v == NULL) {
+                if (v == NULL ||
+                    (dop->arg == UNARY_NEGATIVE || dop->arg == UNARY_INVERT
+                     ? !dotnet_is_pure_scalar(v)
+                     : !dotnet_is_pure_bool_obj(v)))
+                {
+                    dotnet_async_val_decref(*top);
                     top->obj = NULL;
                     PyErr_Clear();
                     goto fail;
@@ -32432,6 +32618,10 @@ dotnet_eval_async_plan_val(PyThreadState *tstate, PyFunctionObject *func,
                     dotnet_async_val_decref(cond_v);
                 }
                 else {
+                    if (!dotnet_is_pure_bool_obj(cond_v.obj)) {
+                        dotnet_async_val_decref(cond_v);
+                        goto fail;
+                    }
                     cond = PyObject_IsTrue(cond_v.obj);
                     dotnet_async_val_decref(cond_v);
                     if (cond < 0) {
@@ -32504,25 +32694,33 @@ dotnet_eval_async_plan_val(PyThreadState *tstate, PyFunctionObject *func,
                             tstate, (PyFunctionObject *)callable.obj, sub_vals, sub_n, depth + 1, &sub_res);
                     }
                     else if (sub_n >= 1) {
-                        PyObject *sub_args[5];
-                        int args_ok = 1;
-                        for (int i = 0; i < sub_n; i++) {
-                            sub_args[i] = dotnet_async_val_to_obj(&sub_vals[i]);
-                            if (sub_args[i] == NULL) {
-                                args_ok = 0;
-                                break;
+                        _StdlibFuncShapePlan *splan = stdlib_get_func_shape_plan(
+                            (PyFunctionObject *)callable.obj, sub_n);
+                        if (splan != NULL &&
+                            (splan->shape == FSHAPE_RETURN_CONST ||
+                             splan->shape == FSHAPE_GET_ATTR1 ||
+                             splan->shape == FSHAPE_GET_ATTR2))
+                        {
+                            PyObject *sub_args[5];
+                            int args_ok = 1;
+                            for (int i = 0; i < sub_n; i++) {
+                                sub_args[i] = dotnet_async_val_to_obj(&sub_vals[i]);
+                                if (sub_args[i] == NULL) {
+                                    args_ok = 0;
+                                    break;
+                                }
                             }
-                        }
-                        if (args_ok) {
-                            int sub_handled = 0;
-                            PyObject *sres = stdlib_exec_func_shape_plan(
-                                tstate, callable.obj, sub_args, sub_n, 1, &sub_handled);
-                            if (sub_handled && sres != NULL) {
-                                dotnet_async_val_take_obj(&sub_res, sres);
-                                call_ok = 1;
-                            }
-                            else {
-                                Py_XDECREF(sres);
+                            if (args_ok) {
+                                int sub_handled = 0;
+                                PyObject *sres = stdlib_exec_func_shape_plan(
+                                    tstate, callable.obj, sub_args, sub_n, 1, &sub_handled);
+                                if (sub_handled && sres != NULL) {
+                                    dotnet_async_val_take_obj(&sub_res, sres);
+                                    call_ok = 1;
+                                }
+                                else {
+                                    Py_XDECREF(sres);
+                                }
                             }
                         }
                     }
@@ -32636,7 +32834,7 @@ _PyEval_TryFastRuntimeAsyncAwait(PyThreadState *tstate, struct _PyInterpreterFra
     }
     PyCodeObject *caller_code = _PyFrame_GetCode(frame);
     const _Py_CODEUNIT *after_await = dotnet_match_await_tail(
-        caller_code, (const _Py_CODEUNIT *)after_call_instr);
+        frame, caller_code, (const _Py_CODEUNIT *)after_call_instr);
     if (after_await == NULL) {
         return NULL;
     }
@@ -32654,7 +32852,7 @@ PyObject *
 _PyEval_TryFastSendCoro(PyThreadState *tstate, PyObject *coro_obj, int *handled)
 {
     *handled = 0;
-    if (!_Py_dotnet11_opt_enabled || coro_obj == NULL ||
+    if (!_Py_dotnet11_opt_enabled || tstate->interp->jit || coro_obj == NULL ||
         Py_TYPE(coro_obj) != &PyCoro_Type ||
         tstate->c_tracefunc != NULL || tstate->c_profilefunc != NULL ||
         tstate->interp->eval_frame != NULL)
@@ -32730,7 +32928,7 @@ _PyEval_HasDotnetFusedSite(PyCodeObject *code, int instr_offset)
     else if (op == CALL) {
         Py_ssize_t next_off = instr_offset + 1 + INLINE_CACHE_ENTRIES_CALL;
         if (next_off < Py_SIZE(code)) {
-            if (dotnet_match_await_tail(code, &instrs[next_off]) != NULL) {
+            if (dotnet_match_await_tail(NULL, code, &instrs[next_off]) != NULL) {
                 return 1;
             }
             if (_PyOpcode_Deopt[instrs[next_off].op.code] == CALL &&

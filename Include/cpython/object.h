@@ -370,6 +370,13 @@ typedef struct {
     uint32_t ge_func_version;
     uint32_t hash_func_version;
     PyObject *init_func;          /* borrowed ref, guarded by tp_version_tag + init_func_version */
+    PyObject *eq_func;            /* borrowed ref, guarded by tp_version_tag + eq_func_version */
+    PyObject *ne_func;            /* borrowed ref, guarded by tp_version_tag + ne_func_version */
+    PyObject *lt_func;            /* borrowed ref, guarded by tp_version_tag + lt_func_version */
+    PyObject *le_func;            /* borrowed ref, guarded by tp_version_tag + le_func_version */
+    PyObject *gt_func;            /* borrowed ref, guarded by tp_version_tag + gt_func_version */
+    PyObject *ge_func;            /* borrowed ref, guarded by tp_version_tag + ge_func_version */
+    PyObject *hash_func;          /* borrowed ref, guarded by tp_version_tag + hash_func_version */
     PyObject *defaults_tuple;     /* borrowed ref to init_func->func_defaults when compiled */
     PyObject *hash_salt;          /* borrowed ref to attrs salt int in __hash__, or NULL */
     void *cached_keys;            /* borrowed PyDictKeysObject* when STORAGE_INLINE */
@@ -378,6 +385,7 @@ typedef struct {
     uint8_t storage_kind;         /* _PY_DATAMODEL_STORAGE_SLOT or _PY_DATAMODEL_STORAGE_INLINE */
     uint8_t init_valid : 1;
     uint8_t eq_valid : 1;
+    uint8_t ne_valid : 1;
     uint8_t eq_self_is_other : 1;
     uint8_t order_valid : 1;
     uint8_t hash_valid : 1;
@@ -481,6 +489,29 @@ PyAPI_FUNC(int) _PyEval_TryFastSuperInit(PyTypeObject *tp, PyObject *init_func_o
 PyAPI_FUNC(int) _PyEval_TryFastContainsOp(PyObject *lhs_o, PyObject *rhs_o, int *out_res);
 PyAPI_FUNC(int) _PyEval_HasDotnetFusedSite(PyCodeObject *code, int instr_offset);
 
+#define _PY_TYPE_EXTRA_SPEC_CACHE_SIZE 256
+
+typedef struct _py_type_extra_spec_cache {
+    PyTypeObject *tp;
+    uint32_t tp_version_tag;
+    PyObject *binop[_Py_SPEC_CACHE_BINOP_COUNT];
+    uint32_t binop_version[_Py_SPEC_CACHE_BINOP_COUNT];
+    uint32_t binop_rhs_version[_Py_SPEC_CACHE_BINOP_COUNT];
+    uint8_t binop_rhs_flags[_Py_SPEC_CACHE_BINOP_COUNT];
+    _PyBinOpInlinePlan inline_plans[_Py_BINOP_PLAN_SLOTS];
+    _PyGetItemInlinePlan getitem_plan;
+    uint8_t iter_enabled;
+    int16_t iter_slot_idx;
+    PyObject *iter_attr_name;
+    PyObject *iter_func;
+    uint32_t iter_func_version;
+    uint32_t iter_type_version;
+    _PyDataModelPlan dm_plan;
+} _PyTypeExtraSpecCache;
+
+PyAPI_FUNC(_PyTypeExtraSpecCache *) _PyType_GetExtraSpecCache(PyTypeObject *tp, int create);
+PyAPI_FUNC(void) _PyType_InvalidateExtraSpecCache(PyTypeObject *tp);
+
 struct _specialization_cache {
     // In order to avoid bloating the bytecode with lots of inline caches, the
     // members of this structure have a somewhat unique contract. They are set
@@ -495,19 +526,6 @@ struct _specialization_cache {
     PyObject *getitem;
     uint32_t getitem_version;
     PyObject *init;
-    PyObject *binop[_Py_SPEC_CACHE_BINOP_COUNT];
-    uint32_t binop_version[_Py_SPEC_CACHE_BINOP_COUNT];
-    uint32_t binop_rhs_version[_Py_SPEC_CACHE_BINOP_COUNT];
-    uint8_t binop_rhs_flags[_Py_SPEC_CACHE_BINOP_COUNT];
-    _PyBinOpInlinePlan inline_plans[_Py_BINOP_PLAN_SLOTS];
-    _PyGetItemInlinePlan getitem_plan;
-    uint8_t iter_enabled;
-    int16_t iter_slot_idx;
-    PyObject *iter_attr_name;
-    PyObject *iter_func;
-    uint32_t iter_func_version;
-    uint32_t iter_type_version;
-    _PyDataModelPlan dm_plan;
 };
 
 /* The *real* layout of a type object when allocated on the heap */

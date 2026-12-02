@@ -320,10 +320,15 @@ def _try_enable_c_strict_sig(fn, sig, param_checks, has_ret_check, ret_expected)
                     ):
                         local_init_ok[arg] = True
                         local_all_ok.setdefault(arg, True)
-                    elif prev_op == bin_op and prev_arg not in (11, 26):
-                        local_all_ok.setdefault(arg, True)
                     else:
                         local_all_ok[arg] = False
+                elif op == store_fast_op and arg in typed_locals:
+                    if not (
+                        (prev_op == load_const_op and prev_arg < len(co.co_consts) and type(co.co_consts[prev_arg]) is ret_expected)
+                        or (ret_expected is int and prev_op == load_small_int_op)
+                        or (prev_op in load_fast_ops and prev_arg in typed_locals)
+                    ):
+                        typed_locals.discard(arg)
                 prev_op = op
                 prev_arg = arg
             for v, ok in local_all_ok.items():
@@ -346,7 +351,13 @@ def _try_enable_c_strict_sig(fn, sig, param_checks, has_ret_check, ret_expected)
                         if prev_arg not in typed_locals:
                             proven_ret = False
                             break
-                    elif not (prev_op == bin_op and prev_arg not in (11, 26)):
+                    elif prev_op == load_const_op:
+                        if prev_arg >= len(co.co_consts) or type(co.co_consts[prev_arg]) is not ret_expected:
+                            proven_ret = False
+                            break
+                    elif ret_expected is int and prev_op == load_small_int_op:
+                        pass
+                    else:
                         proven_ret = False
                         break
                 prev_op = op

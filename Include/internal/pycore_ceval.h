@@ -487,6 +487,19 @@ _Py_LoadAttr_StackRefSteal(
 // tail calling.
 PyAPI_FUNC(PyObject*) _PyMapping_GetOptionalItem2(PyObject* obj, PyObject* key, int* err);
 
+PyAPI_FUNC(_PyStackRef) _PyCompactLong_BitwiseInPlace_Stencil(
+    _PyStackRef *pleft, _PyStackRef *pright,
+    PyLongObject *a, PyLongObject *b, int oparg,
+    uint64_t operand0, _PyInterpreterFrame *frame);
+
+PyAPI_FUNC(_PyStackRef) _PyEval_BinaryOpExtendFast_Stencil(
+    void *d_v, _PyStackRef *pleft, _PyStackRef *pright,
+    PyObject *left_o, PyObject *right_o, int oparg);
+
+PyAPI_FUNC(_PyStackRef) _PyEval_BinaryOpInPlace_Stencil(
+    _PyStackRef *plhs, _PyStackRef *prhs,
+    PyObject *lhs_o, PyObject *rhs_o, int oparg);
+
 #ifdef __cplusplus
 }
 #endif

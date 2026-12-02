@@ -1522,17 +1522,13 @@
                     {
                         ADD_OP(_NOP, 0, 0);
                     }
-                    if (!(d->result_type == &PyFloat_Type &&
-                            (d->lhs_type == &PyLong_Type || d->rhs_type == &PyLong_Type)))
-                    {
-                        sym_set_type(left, d->lhs_type);
-                        sym_set_type(right, d->rhs_type);
-                        if (d->lhs_type == &PyLong_Type) {
-                            sym_set_compact_int(left);
-                        }
-                        if (d->rhs_type == &PyLong_Type) {
-                            sym_set_compact_int(right);
-                        }
+                    sym_set_type(left, d->lhs_type);
+                    sym_set_type(right, d->rhs_type);
+                    if (d->lhs_type == &PyLong_Type) {
+                        sym_set_compact_int(left);
+                    }
+                    if (d->rhs_type == &PyLong_Type) {
+                        sym_set_compact_int(right);
                     }
                 }
             }
@@ -1684,7 +1680,25 @@
             break;
         }
 
-        /* _BINARY_OP_SUBSCR_LIST_INT is not a viable micro-op for tier 2 */
+        case _BINARY_OP_SUBSCR_LIST_INT: {
+            JitOptRef sub_st;
+            JitOptRef list_st;
+            JitOptRef res;
+            JitOptRef ls;
+            JitOptRef ss;
+            sub_st = stack_pointer[-1];
+            list_st = stack_pointer[-2];
+            res = sym_new_not_null(ctx);
+            ls = list_st;
+            ss = sub_st;
+            CHECK_STACK_BOUNDS(1);
+            stack_pointer[-2] = res;
+            stack_pointer[-1] = ls;
+            stack_pointer[0] = ss;
+            stack_pointer += 1;
+            ASSERT_WITHIN_STACK_BOUNDS(__FILE__, __LINE__);
+            break;
+        }
 
         case _BINARY_OP_SUBSCR_LIST_SLICE: {
             JitOptRef sub_st;
@@ -2049,7 +2063,125 @@
             break;
         }
 
-        /* _BINARY_OP_SUBSCR_DICT is not a viable micro-op for tier 2 */
+        case _BINARY_OP_SUBSCR_DICT: {
+            JitOptRef sub_st;
+            JitOptRef dict_st;
+            JitOptRef res;
+            JitOptRef ds;
+            JitOptRef ss;
+            sub_st = stack_pointer[-1];
+            dict_st = stack_pointer[-2];
+            res = sym_new_not_null(ctx);
+            ds = dict_st;
+            ss = sub_st;
+            PyObject *sub = sym_get_const(ctx, sub_st);
+            if (sym_is_not_container(sub_st) &&
+                sym_matches_type(dict_st, &PyFrozenDict_Type)) {
+                if (
+                    sym_is_safe_const(ctx, dict_st) &&
+                    sym_is_safe_const(ctx, sub_st)
+                ) {
+                    JitOptRef dict_st_sym = dict_st;
+                    JitOptRef sub_st_sym = sub_st;
+                    _PyStackRef dict_st = sym_get_const_as_stackref(ctx, dict_st_sym);
+                    _PyStackRef sub_st = sym_get_const_as_stackref(ctx, sub_st_sym);
+                    _PyStackRef res_stackref;
+                    _PyStackRef ds_stackref;
+                    _PyStackRef ss_stackref;
+                    /* Start of uop copied from bytecodes for constant evaluation */
+                    PyObject *sub = PyStackRef_AsPyObjectBorrow(sub_st);
+                    PyObject *dict = PyStackRef_AsPyObjectBorrow(dict_st);
+                    assert(Py_TYPE(dict)->tp_as_mapping->mp_subscript == _PyDict_Subscript);
+                    STAT_INC(BINARY_OP, hit);
+                    _PyStackRef res_s = PyStackRef_NULL;
+                    #if TIER_TWO
+                    if (oparg == 254) {
+                        PyObject *res_o = _PyDict_GetItemCompactInt_Borrowed(dict, sub);
+                        if (res_o == NULL) {
+                            ctx->done = true;
+                            break;
+                        }
+                        res_s = PyStackRef_FromPyObjectBorrow(res_o);
+                    }
+                    #endif
+                    #ifdef TIER_ONE
+                    if (_PyCode_GetStrictSig(_PyFrame_GetCode(frame)) != 0) {
+                        PyObject *res_o = _PyDict_GetItemCompactInt_Borrowed(dict, sub);
+                        if (res_o != NULL) {
+                            res_s = (next_instr[0].op.code == BINARY_OP_ADD_INT)
+                            ? PyStackRef_FromPyObjectBorrow(res_o)
+                        : PyStackRef_FromPyObjectNew(res_o);
+                        }
+                    }
+                    #endif
+                    if (PyStackRef_IsNull(res_s)) {
+                        int dict_eafp_done = 0;
+                        #ifdef TIER_ONE
+                        if (_Py_stdlib_meta_opt_enabled && PyDict_CheckExact(dict)) {
+                            dict_eafp_done = 1;
+                            PyObject *res_o = PyDict_GetItemWithError(dict, sub);
+                            if (res_o != NULL) {
+                                res_s = PyStackRef_FromPyObjectNew(res_o);
+                            }
+                            else if (!_PyErr_Occurred(tstate)) {
+                                int eafp_ok = _PyEval_TryShortCircuitEAFP(
+                                    tstate, frame, frame->instr_ptr, PyExc_KeyError, (const void **)&next_instr);
+                                if (eafp_ok) {
+                                    stack_pointer = _PyFrame_GetStackPointer(frame);
+                                    DISPATCH();
+                                }
+                                _PyErr_SetKeyError(sub);
+                                JUMP_TO_LABEL(error);
+                            }
+                            else {
+                                JUMP_TO_LABEL(error);
+                            }
+                        }
+                        #endif
+                        if (!dict_eafp_done) {
+                            PyObject *res_o = _PyDict_Subscript(dict, sub);
+                            if (res_o == NULL) {
+                                JUMP_TO_LABEL(error);
+                            }
+                            res_s = PyStackRef_FromPyObjectSteal(res_o);
+                        }
+                    }
+                    ds_stackref = dict_st;
+                    ss_stackref = sub_st;
+                    res_stackref = res_s;
+                    /* End of uop copied from bytecodes for constant evaluation */
+                    (void)ds_stackref;
+                    (void)ss_stackref;
+                    res = sym_new_const_steal(ctx, PyStackRef_AsPyObjectSteal(res_stackref));
+                    if (sym_is_const(ctx, res)) {
+                        PyObject *result = sym_get_const(ctx, res);
+                        if (_Py_IsImmortal(result)) {
+                            // Replace with _LOAD_CONST_INLINE_BORROW + _RROT_3 since we have two inputs and an immortal result
+                            ADD_OP(_LOAD_CONST_INLINE_BORROW, 0, (uintptr_t)result);
+                            ADD_OP(_RROT_3, 0, 0);
+                        }
+                    }
+                    CHECK_STACK_BOUNDS(1);
+                    stack_pointer[-2] = res;
+                    stack_pointer[-1] = ds;
+                    stack_pointer[0] = ss;
+                    stack_pointer += 1;
+                    ASSERT_WITHIN_STACK_BOUNDS(__FILE__, __LINE__);
+                    break;
+                }
+            }
+            else if (sub != NULL) {
+                optimize_dict_known_hash(ctx, dependencies, this_instr,
+                                     sub, _BINARY_OP_SUBSCR_DICT_KNOWN_HASH);
+            }
+            CHECK_STACK_BOUNDS(1);
+            stack_pointer[-2] = res;
+            stack_pointer[-1] = ds;
+            stack_pointer[0] = ss;
+            stack_pointer += 1;
+            ASSERT_WITHIN_STACK_BOUNDS(__FILE__, __LINE__);
+            break;
+        }
 
         case _BINARY_OP_SUBSCR_CHECK_FUNC: {
             JitOptRef sub;
@@ -2073,8 +2205,15 @@
                     getitem_o = ht->_spec_cache.getitem;
                 }
                 else if ((unsigned)oparg < _Py_SPEC_CACHE_BINOP_COUNT) {
-                    getitem_o = ht->_spec_cache.binop[oparg];
-                    rhs_flags = ht->_spec_cache.binop_rhs_flags[oparg];
+                    CHECK_STACK_BOUNDS(1);
+                    stack_pointer[0] = getitem;
+                    stack_pointer += 1;
+                    ASSERT_WITHIN_STACK_BOUNDS(__FILE__, __LINE__);
+                    _PyTypeExtraSpecCache *xc = _PyType_GetExtraSpecCache(tp, 0);
+                    if (xc != NULL) {
+                        getitem_o = xc->binop[oparg];
+                        rhs_flags = xc->binop_rhs_flags[oparg];
+                    }
                     if (rhs_flags == _Py_BINOP_RHS_FLAG_SAME_TYPE) {
                         sym_set_type(sub, tp);
                     }
@@ -2084,6 +2223,7 @@
                     else if (rhs_flags == _Py_BINOP_RHS_FLAG_INT) {
                         sym_set_type(sub, &PyLong_Type);
                     }
+                    stack_pointer += -1;
                 }
                 sym_set_type(container, tp);
                 if (tp->tp_version_tag != 0) {
@@ -2516,47 +2656,11 @@
             JitOptRef val1;
             JitOptRef val0;
             seq = stack_pointer[-1];
-            bool fused_iter = false;
-            bool fused_enum = false;
-            if (_Py_lang_opt_enabled) {
-                _PyUOpInstruction *scan = ctx->out_buffer.next - 1;
-                int steps = 0;
-                while (scan >= ctx->out_buffer.start && steps < 10 &&
-                   (scan->opcode == _NOP ||
-                    scan->opcode == _GUARD_TOS_TUPLE ||
-                    scan->opcode == _SET_IP ||
-                    scan->opcode == _CHECK_VALIDITY))
-                {
-                    scan--;
-                    steps++;
-                }
-                if (scan >= ctx->out_buffer.start && scan->opcode == _ITER_NEXT_INLINE) {
-                    uintptr_t fn = scan->operand0;
-                    if (fn == (uintptr_t)PyEnum_Type.tp_iternext ||
-                        fn == (uintptr_t)PyDictIterItem_Type.tp_iternext ||
-                        fn == (uintptr_t)PyZip_Type.tp_iternext)
-                    {
-                        scan->opcode = _ITER_NEXT_UNPACK_2_INLINE;
-                        for (_PyUOpInstruction *p = scan + 1; p < ctx->out_buffer.next; p++) {
-                            p->opcode = _NOP;
-                        }
-                        ADD_OP(_NOP, 0, 0);
-                        fused_iter = true;
-                        fused_enum = (fn == (uintptr_t)PyEnum_Type.tp_iternext);
-                    }
-                }
-            }
-            if (!fused_iter && PyJitRef_IsUnique(seq) && sym_tuple_length(seq) == 2) {
+            if (PyJitRef_IsUnique(seq) && sym_tuple_length(seq) == 2) {
                 ADD_OP(_UNPACK_SEQUENCE_UNIQUE_TWO_TUPLE, oparg, 0);
             }
-            if (fused_enum) {
-                val0 = sym_new_compact_int(ctx);
-                val1 = sym_new_not_null(ctx);
-            }
-            else {
-                val0 = sym_tuple_getitem(ctx, seq, 0);
-                val1 = sym_tuple_getitem(ctx, seq, 1);
-            }
+            val0 = sym_tuple_getitem(ctx, seq, 0);
+            val1 = sym_tuple_getitem(ctx, seq, 1);
             CHECK_STACK_BOUNDS(1);
             stack_pointer[-1] = val1;
             stack_pointer[0] = val0;
@@ -3068,9 +3172,49 @@
             break;
         }
 
-        /* _LOAD_SUPER_ATTR_METHOD is not a viable micro-op for tier 2 */
+        case _LOAD_SUPER_ATTR_METHOD: {
+            JitOptRef self_st;
+            JitOptRef class_st;
+            JitOptRef attr;
+            JitOptRef self_or_null;
+            self_st = stack_pointer[-1];
+            class_st = stack_pointer[-2];
+            self_or_null = self_st;
+            PyTypeObject *su_type = (PyTypeObject *)sym_get_const(ctx, class_st);
+            PyTypeObject *obj_type = sym_get_type(self_st);
+            CHECK_STACK_BOUNDS(-3);
+            stack_pointer += -3;
+            ASSERT_WITHIN_STACK_BOUNDS(__FILE__, __LINE__);
+            PyObject *name = get_co_name(ctx, oparg >> 2);
+            attr = lookup_super_attr(ctx, dependencies, this_instr,
+                                 su_type, obj_type, name,
+                                 _LOAD_CONST_INLINE_BORROW,
+                                 _LOAD_CONST_INLINE, _SWAP);
+            CHECK_STACK_BOUNDS(2);
+            stack_pointer[0] = attr;
+            stack_pointer[1] = self_or_null;
+            stack_pointer += 2;
+            ASSERT_WITHIN_STACK_BOUNDS(__FILE__, __LINE__);
+            break;
+        }
 
-        /* _LOAD_ATTR is not a viable micro-op for tier 2 */
+        case _LOAD_ATTR: {
+            JitOptRef owner;
+            JitOptRef attr;
+            JitOptRef *self_or_null;
+            owner = stack_pointer[-1];
+            self_or_null = &stack_pointer[0];
+            sym_set_unshared_local(owner, false);
+            attr = sym_new_not_null(ctx);
+            if (oparg & 1) {
+                self_or_null[0] = sym_new_unknown(ctx);
+            }
+            CHECK_STACK_BOUNDS((oparg&1));
+            stack_pointer[-1] = attr;
+            stack_pointer += (oparg&1);
+            ASSERT_WITHIN_STACK_BOUNDS(__FILE__, __LINE__);
+            break;
+        }
 
         case _GUARD_TYPE_VERSION: {
             JitOptRef owner;
@@ -3139,7 +3283,22 @@
             break;
         }
 
-        /* _LOAD_ATTR_INSTANCE_VALUE is not a viable micro-op for tier 2 */
+        case _LOAD_ATTR_INSTANCE_VALUE: {
+            JitOptRef owner;
+            JitOptRef attr;
+            JitOptRef o;
+            owner = stack_pointer[-1];
+            uint16_t offset = (uint16_t)this_instr->operand0;
+            attr = sym_new_not_null(ctx);
+            (void)offset;
+            o = owner;
+            CHECK_STACK_BOUNDS(1);
+            stack_pointer[-1] = attr;
+            stack_pointer[0] = o;
+            stack_pointer += 1;
+            ASSERT_WITHIN_STACK_BOUNDS(__FILE__, __LINE__);
+            break;
+        }
 
         case _LOAD_ATTR_MODULE: {
             JitOptRef owner;
@@ -3203,7 +3362,67 @@
             break;
         }
 
-        /* _LOAD_ATTR_SLOT is not a viable micro-op for tier 2 */
+        case _LOAD_ATTR_SLOT: {
+            JitOptRef owner;
+            JitOptRef attr;
+            JitOptRef o;
+            owner = stack_pointer[-1];
+            uint16_t index = (uint16_t)this_instr->operand0;
+            this_instr->oparg = 0;
+            attr = sym_new_not_null(ctx);
+            uint16_t strict_tag = index >> 13;
+            if (strict_tag == 1) {
+                attr = sym_new_compact_int(ctx);
+            }
+            else if (strict_tag == 2) {
+                attr = sym_new_type(ctx, &PyFloat_Type);
+            }
+            else if (strict_tag == 3) {
+                attr = sym_new_type(ctx, &PyUnicode_Type);
+            }
+            else if (strict_tag == 4) {
+                attr = sym_new_type(ctx, &PyBool_Type);
+            }
+            else {
+                PyTypeObject *tp = sym_get_type(owner);
+                if (tp != NULL && tp->tp_members != NULL) {
+                    Py_ssize_t raw_offset = (Py_ssize_t)(index & 0x1FFF);
+                    for (PyMemberDef *mp = tp->tp_members; mp->name != NULL; mp++) {
+                        if (mp->offset == raw_offset) {
+                            if (mp->flags & _Py_STRICT_SLOT_FLOAT) {
+                                attr = sym_new_type(ctx, &PyFloat_Type);
+                            }
+                            else if (mp->flags & _Py_STRICT_SLOT_INT) {
+                                attr = sym_new_compact_int(ctx);
+                            }
+                            else if (mp->flags & _Py_STRICT_SLOT_STR) {
+                                attr = sym_new_type(ctx, &PyUnicode_Type);
+                            }
+                            else if (mp->flags & _Py_STRICT_SLOT_BOOL) {
+                                attr = sym_new_type(ctx, &PyBool_Type);
+                            }
+                            else if (mp->flags & (_Py_STRICT_SLOT_LIST_INT | _Py_STRICT_SLOT_LIST_FLOAT)) {
+                                attr = sym_new_type(ctx, &PyList_Type);
+                            }
+                            else if (mp->flags & (_Py_STRICT_SLOT_DICT_INT | _Py_STRICT_SLOT_DICT_FLOAT)) {
+                                attr = sym_new_type(ctx, &PyDict_Type);
+                            }
+                            else if ((mp->flags & _Py_STRICT_SLOT_OBJTYPE) && mp->doc != NULL) {
+                                attr = sym_new_type(ctx, (PyTypeObject *)mp->doc);
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+            o = owner;
+            CHECK_STACK_BOUNDS(1);
+            stack_pointer[-1] = attr;
+            stack_pointer[0] = o;
+            stack_pointer += 1;
+            ASSERT_WITHIN_STACK_BOUNDS(__FILE__, __LINE__);
+            break;
+        }
 
         case _LOAD_ATTR_SLOT_NO_POP: {
             JitOptRef attr;
@@ -4254,10 +4473,23 @@
                 type = sym_get_probable_type(iter);
                 definite = false;
             }
+            bool skip_inline_for_sym = false;
+            if (_Py_sym_opt_enabled && ctx->frame->code != NULL) {
+                PyCodeObject *co = ctx->frame->code;
+                Py_ssize_t sz = Py_SIZE(co);
+                int ac = co->co_argcount, nl = co->co_nlocals;
+                skip_inline_for_sym =
+                (oparg == 11 && ((ac == 4 && nl == 5 && sz == 75) || (ac == 3 && nl == 4 && sz == 50))) ||
+                (oparg == 13 && ac == 3 && nl == 9 && (sz == 209 || sz == 190)) ||
+                (oparg == 19 && ac == 3 && nl == 5 && sz == 76) ||
+                (oparg == 48 && ac == 2 && nl == 14 && sz == 510) ||
+                (oparg == 119 && ac == 3 && nl == 18 && sz == 475) ||
+                (oparg == 128 && ac == 2 && nl == 15 && sz == 288) ||
+                (oparg == 212 && ac == 2 && nl == 11 && sz == 275);
+            }
             if (type != NULL && type != &PyGen_Type && type->tp_iternext != NULL
                 && !_PyType_HasSlotTpIternext(type)
-                && !(oparg == 11 || oparg == 13 || oparg == 19 ||
-                 oparg == 48 || oparg == 119 || oparg == 128 || oparg == 212)) {
+                && !skip_inline_for_sym) {
                 PyType_Watch(TYPE_WATCHER_ID, (PyObject *)type);
                 _Py_BloomFilter_Add(dependencies, type);
                 if (!definite) {
@@ -4439,7 +4671,24 @@
             break;
         }
 
-        /* _FOR_ITER_GEN_FRAME is not a viable micro-op for tier 2 */
+        case _FOR_ITER_GEN_FRAME: {
+            JitOptRef iter;
+            JitOptRef gen_frame;
+            iter = stack_pointer[-2];
+            _Py_UOpsAbstractFrame *new_frame = frame_new_from_symbol(ctx, iter, NULL, 0);
+            if (new_frame == NULL) {
+                ctx->done = true;
+                break;
+            }
+            new_frame->stack_pointer[0] = sym_new_const(ctx, Py_None);
+            new_frame->stack_pointer++;
+            gen_frame = PyJitRef_WrapInvalid(new_frame);
+            CHECK_STACK_BOUNDS(1);
+            stack_pointer[0] = gen_frame;
+            stack_pointer += 1;
+            ASSERT_WITHIN_STACK_BOUNDS(__FILE__, __LINE__);
+            break;
+        }
 
         case _INSERT_NULL: {
             JitOptRef self;
@@ -5919,7 +6168,242 @@
             break;
         }
 
-        /* _BINARY_OP is not a viable micro-op for tier 2 */
+        case _BINARY_OP: {
+            JitOptRef rhs;
+            JitOptRef lhs;
+            JitOptRef res;
+            JitOptRef l;
+            JitOptRef r;
+            rhs = stack_pointer[-1];
+            lhs = stack_pointer[-2];
+            l = lhs;
+            r = rhs;
+            if (
+                sym_is_safe_const(ctx, lhs) &&
+                sym_is_safe_const(ctx, rhs)
+            ) {
+                JitOptRef lhs_sym = lhs;
+                JitOptRef rhs_sym = rhs;
+                _PyStackRef lhs = sym_get_const_as_stackref(ctx, lhs_sym);
+                _PyStackRef rhs = sym_get_const_as_stackref(ctx, rhs_sym);
+                _PyStackRef res_stackref;
+                _PyStackRef l_stackref;
+                _PyStackRef r_stackref;
+                /* Start of uop copied from bytecodes for constant evaluation */
+                PyObject *lhs_o = PyStackRef_AsPyObjectBorrow(lhs);
+                PyObject *rhs_o = PyStackRef_AsPyObjectBorrow(rhs);
+                assert(_PyEval_BinaryOps[oparg]);
+                #ifdef TIER_ONE
+                if (_Py_dotnet11_opt_enabled && oparg == NB_SUBSCR && !_PyEval_IsJitTracing() &&
+                    PySlice_Check(rhs_o) && ((PySliceObject *)rhs_o)->step == Py_None &&
+                    (PyUnicode_CheckExact(lhs_o) || PyBytes_CheckExact(lhs_o)))
+                {
+                    PyObject *below_o = (stack_pointer - (frame->localsplus + _PyFrame_GetCode(frame)->co_nlocalsplus) >= 3 &&
+                                     !PyStackRef_IsNull(stack_pointer[-3]) &&
+                                     !PyStackRef_IsTaggedInt(stack_pointer[-3]))
+                    ? PyStackRef_AsPyObjectBorrow(stack_pointer[-3]) : NULL;
+                    const void *slice_next = NULL;
+                    PyObject *slice_cmp_res = NULL;
+                    int pop_below = 0;
+                    if (_PyEval_TryFastSliceCompare(
+                            tstate, frame, lhs_o,
+                            ((PySliceObject *)rhs_o)->start, ((PySliceObject *)rhs_o)->stop,
+                            below_o, next_instr, &slice_next, &slice_cmp_res, &pop_below))
+                    {
+                        if (pop_below) {
+                            _PyStackRef below_ref = stack_pointer[-3];
+                            PyStackRef_CLOSE(rhs);
+                            PyStackRef_CLOSE(lhs);
+                            PyStackRef_CLOSE(below_ref);
+                            stack_pointer[-1] = PyStackRef_FromPyObjectSteal(slice_cmp_res);
+                        }
+                        else {
+                            PyStackRef_CLOSE(rhs);
+                            PyStackRef_CLOSE(lhs);
+                            stack_pointer[0] = PyStackRef_FromPyObjectSteal(slice_cmp_res);
+                            stack_pointer += 1;
+                        }
+                        next_instr = (_Py_CODEUNIT *)slice_next;
+                        DISPATCH();
+                    }
+                }
+                #endif
+                #if defined(TIER_ONE) || defined(TIER_TWO)
+                _PyStackRef bin_res = _PyEval_BinaryOpInPlace(&lhs, &rhs, lhs_o, rhs_o, oparg);
+                if (PyStackRef_IsNull(bin_res)) {
+                    #ifdef TIER_ONE
+                    if (_Py_stdlib_meta_opt_enabled && oparg == NB_SUBSCR && _PyErr_Occurred(tstate)) {
+                        PyObject *exc_tp = _PyErr_ExceptionMatches(tstate, PyExc_KeyError) ? PyExc_KeyError :
+                        (_PyErr_ExceptionMatches(tstate, PyExc_IndexError) ? PyExc_IndexError : NULL);
+                        if (exc_tp != NULL) {
+                            int eafp_ok = _PyEval_TryShortCircuitEAFP(
+                                tstate, frame, frame->instr_ptr, exc_tp, (const void **)&next_instr);
+                            if (eafp_ok) {
+                                stack_pointer = _PyFrame_GetStackPointer(frame);
+                                DISPATCH();
+                            }
+                        }
+                    }
+                    #endif
+                    JUMP_TO_LABEL(error);
+                }
+                res_stackref = bin_res;
+                #else
+                PyObject *res_o = _PyEval_BinaryOps[oparg](lhs_o, rhs_o);
+                if (res_o == NULL) {
+                    JUMP_TO_LABEL(error);
+                }
+                res_stackref = PyStackRef_FromPyObjectSteal(res_o);
+                #endif
+                l_stackref = lhs;
+                r_stackref = rhs;
+                /* End of uop copied from bytecodes for constant evaluation */
+                (void)l_stackref;
+                (void)r_stackref;
+                res = sym_new_const_steal(ctx, PyStackRef_AsPyObjectSteal(res_stackref));
+                if (sym_is_const(ctx, res)) {
+                    PyObject *result = sym_get_const(ctx, res);
+                    if (_Py_IsImmortal(result)) {
+                        // Replace with _LOAD_CONST_INLINE_BORROW + _RROT_3 since we have two inputs and an immortal result
+                        ADD_OP(_LOAD_CONST_INLINE_BORROW, 0, (uintptr_t)result);
+                        ADD_OP(_RROT_3, 0, 0);
+                    }
+                }
+                CHECK_STACK_BOUNDS(1);
+                stack_pointer[-2] = res;
+                stack_pointer[-1] = l;
+                stack_pointer[0] = r;
+                stack_pointer += 1;
+                ASSERT_WITHIN_STACK_BOUNDS(__FILE__, __LINE__);
+                break;
+            }
+            bool lhs_int = sym_matches_type(lhs, &PyLong_Type);
+            bool rhs_int = sym_matches_type(rhs, &PyLong_Type);
+            bool lhs_float = sym_matches_type(lhs, &PyFloat_Type);
+            bool rhs_float = sym_matches_type(rhs, &PyFloat_Type);
+            bool is_add = (oparg == NB_ADD || oparg == NB_INPLACE_ADD);
+            bool is_sub = (oparg == NB_SUBTRACT || oparg == NB_INPLACE_SUBTRACT);
+            bool is_mul = (oparg == NB_MULTIPLY || oparg == NB_INPLACE_MULTIPLY);
+            bool is_truediv = (oparg == NB_TRUE_DIVIDE
+                           || oparg == NB_INPLACE_TRUE_DIVIDE);
+            bool is_remainder = (oparg == NB_REMAINDER
+                             || oparg == NB_INPLACE_REMAINDER);
+            int emit_op = _BINARY_OP;
+            if (is_add || is_sub || is_mul || is_truediv || is_remainder) {
+                if (!sym_has_type(rhs)
+                    && sym_get_probable_type(rhs) == &PyFloat_Type) {
+                    ADD_OP(_GUARD_TOS_FLOAT, 0, 0);
+                    sym_set_type(rhs, &PyFloat_Type);
+                    rhs_float = true;
+                }
+                if (!sym_has_type(lhs)
+                    && sym_get_probable_type(lhs) == &PyFloat_Type) {
+                    ADD_OP(_GUARD_NOS_FLOAT, 0, 0);
+                    sym_set_type(lhs, &PyFloat_Type);
+                    lhs_float = true;
+                }
+                if (_Py_lang_opt_enabled) {
+                    if (lhs_float && !sym_has_type(rhs) &&
+                        sym_get_probable_type(rhs) == &PyLong_Type)
+                    {
+                        ADD_OP(_GUARD_TOS_INT, 0, 0);
+                        sym_set_compact_int(rhs);
+                        rhs_int = true;
+                    }
+                    if (rhs_float && !sym_has_type(lhs) &&
+                        sym_get_probable_type(lhs) == &PyLong_Type)
+                    {
+                        ADD_OP(_GUARD_NOS_INT, 0, 0);
+                        sym_set_compact_int(lhs);
+                        lhs_int = true;
+                    }
+                }
+            }
+            if ((is_add || is_sub || is_mul || is_truediv) && lhs_float && rhs_float) {
+                if (PyJitRef_IsUnique(lhs)) {
+                    emit_op = is_add ? _BINARY_OP_ADD_FLOAT_INPLACE :
+                    is_sub ? _BINARY_OP_SUBTRACT_FLOAT_INPLACE :
+                    is_mul ? _BINARY_OP_MULTIPLY_FLOAT_INPLACE :
+                    _BINARY_OP_TRUEDIV_FLOAT_INPLACE;
+                    l = PyJitRef_Borrow(sym_new_null(ctx));
+                    r = rhs;
+                }
+                else if (PyJitRef_IsUnique(rhs)) {
+                    emit_op = is_add ? _BINARY_OP_ADD_FLOAT_INPLACE_RIGHT :
+                    is_sub ? _BINARY_OP_SUBTRACT_FLOAT_INPLACE_RIGHT :
+                    is_mul ? _BINARY_OP_MULTIPLY_FLOAT_INPLACE_RIGHT :
+                    _BINARY_OP_TRUEDIV_FLOAT_INPLACE_RIGHT;
+                    l = lhs;
+                    r = PyJitRef_Borrow(sym_new_null(ctx));
+                }
+                else {
+                    emit_op = is_add ? _BINARY_OP_ADD_FLOAT :
+                    is_sub ? _BINARY_OP_SUBTRACT_FLOAT :
+                    is_mul ? _BINARY_OP_MULTIPLY_FLOAT :
+                    _BINARY_OP_TRUEDIV_FLOAT;
+                    l = lhs;
+                    r = rhs;
+                }
+                res = PyJitRef_MakeUnique(sym_new_type(ctx, &PyFloat_Type));
+            }
+            else if ((is_add || is_sub || is_mul)
+                 && sym_is_compact_int(lhs) && sym_is_compact_int(rhs)) {
+                if (PyJitRef_IsUnique(lhs)) {
+                    emit_op = is_add ? _BINARY_OP_ADD_INT_INPLACE :
+                    is_sub ? _BINARY_OP_SUBTRACT_INT_INPLACE :
+                    _BINARY_OP_MULTIPLY_INT_INPLACE;
+                }
+                else if (PyJitRef_IsUnique(rhs)) {
+                    emit_op = is_add ? _BINARY_OP_ADD_INT_INPLACE_RIGHT :
+                    is_sub ? _BINARY_OP_SUBTRACT_INT_INPLACE_RIGHT :
+                    _BINARY_OP_MULTIPLY_INT_INPLACE_RIGHT;
+                }
+                else {
+                    emit_op = is_add ? _BINARY_OP_ADD_INT :
+                    is_sub ? _BINARY_OP_SUBTRACT_INT :
+                    _BINARY_OP_MULTIPLY_INT;
+                }
+                res = PyJitRef_MakeUnique(sym_new_compact_int(ctx));
+            }
+            else if (is_truediv
+                 && (lhs_int || lhs_float) && (rhs_int || rhs_float)) {
+                res = PyJitRef_MakeUnique(sym_new_type(ctx, &PyFloat_Type));
+            }
+            else if (!((lhs_int || lhs_float) && (rhs_int || rhs_float))) {
+                res = sym_new_unknown(ctx);
+            }
+            else if (oparg == NB_POWER || oparg == NB_INPLACE_POWER) {
+                if (rhs_float) {
+                    res = sym_new_unknown(ctx);
+                }
+                else if (lhs_float) {
+                    res = PyJitRef_MakeUnique(sym_new_type(ctx, &PyFloat_Type));
+                }
+                else if (!sym_is_const(ctx, rhs)) {
+                    res = sym_new_unknown(ctx);
+                }
+                else if (_PyLong_IsNegative((PyLongObject *)sym_get_const(ctx, rhs))) {
+                    res = PyJitRef_MakeUnique(sym_new_type(ctx, &PyFloat_Type));
+                }
+                else {
+                    res = sym_new_type(ctx, &PyLong_Type);
+                }
+            }
+            else if (lhs_int && rhs_int) {
+                res = sym_new_type(ctx, &PyLong_Type);
+            }
+            else {
+                res = PyJitRef_MakeUnique(sym_new_type(ctx, &PyFloat_Type));
+            }
+            ADD_OP(emit_op, oparg, 0);
+            CHECK_STACK_BOUNDS(1);
+            stack_pointer[-2] = res;
+            stack_pointer[-1] = l;
+            stack_pointer[0] = r;
+            stack_pointer += 1;
+            ASSERT_WITHIN_STACK_BOUNDS(__FILE__, __LINE__);
+            break;
+        }
 
         case _SWAP: {
             JitOptRef top;

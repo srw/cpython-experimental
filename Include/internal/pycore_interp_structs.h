@@ -1001,6 +1001,7 @@ struct _is {
 
     struct ast_state ast;
     struct types_state types;
+    struct _py_type_extra_spec_cache *extra_spec_cache;
     struct callable_cache callable_cache;
     _PyStackRef common_consts[NUM_COMMON_CONSTANTS];
     bool jit;

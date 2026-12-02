@@ -387,7 +387,7 @@ seq_can_read_items_fast(PyObject *seq)
     }
     if (PyList_CheckExact(seq)) {
 #ifdef Py_GIL_DISABLED
-        return _Py_IsOwnedByCurrentThread(seq) || !_PyObject_GC_IS_SHARED(seq);
+        return _PyObject_IsUnsharedLocal(seq);
 #else
         return 1;
 #endif
@@ -926,12 +926,13 @@ _PyFilter_MaterializeList(PyObject *filter_obj)
                     if (idx >= 0 && idx < n) {
                         PyObject *res = _PyEval_EvalFilterArray(
                             lz->func, _PyList_ITEMS(seq) + idx, n - idx);
-                        if (res != NULL || PyErr_Occurred()) {
+                        if (res != NULL) {
                             lit->it_seq = NULL;
                             lit->it_index = -1;
                             Py_DECREF(seq);
                             return res;
                         }
+                        PyErr_Clear();
                     }
                 }
             }
@@ -944,12 +945,13 @@ _PyFilter_MaterializeList(PyObject *filter_obj)
                     if (idx >= 0 && idx < n) {
                         PyObject *res = _PyEval_EvalFilterArray(
                             lz->func, _PyTuple_ITEMS(seq) + idx, n - idx);
-                        if (res != NULL || PyErr_Occurred()) {
+                        if (res != NULL) {
                             tit->it_seq = NULL;
                             tit->it_index = -1;
                             Py_DECREF(seq);
                             return res;
                         }
+                        PyErr_Clear();
                     }
                 }
             }
@@ -958,139 +960,16 @@ _PyFilter_MaterializeList(PyObject *filter_obj)
                 if (rit->len > 0) {
                     PyObject *res = _PyEval_EvalFilterRange(
                         lz->func, rit->start, rit->step, rit->len);
-                    if (res != NULL || PyErr_Occurred()) {
+                    if (res != NULL) {
                         rit->start += rit->len * rit->step;
                         rit->len = 0;
                         return res;
                     }
+                    PyErr_Clear();
                 }
             }
         }
     }
-#ifdef Py_GIL_DISABLED
-    assert(Py_IS_TYPE(filter_obj, &PyFilter_Type));
-    filterobject *lz = _filterobject_CAST(filter_obj);
-    if (lz->func == Py_None || lz->func == (PyObject *)&PyBool_Type) {
-        return NULL;
-    }
-    if (!PyFunction_Check(lz->func) &&
-        !(PyMethod_Check(lz->func) && PyFunction_Check(PyMethod_GET_FUNCTION(lz->func))))
-    {
-        return NULL;
-    }
-    PyObject *it = lz->it;
-    if (Py_IS_TYPE(it, &PyListIter_Type)) {
-        _PyListIterObject *lit = (_PyListIterObject *)it;
-        PyListObject *seq = lit->it_seq;
-        if (seq == NULL) {
-            return PyList_New(0);
-        }
-        Py_ssize_t idx = lit->it_index;
-        Py_ssize_t n = PyList_GET_SIZE(seq);
-        if (idx < 0 || idx >= n) {
-            lit->it_seq = NULL;
-            Py_DECREF(seq);
-            return PyList_New(0);
-        }
-        if (n - idx < 2) {
-            return NULL;
-        }
-        Py_ssize_t count = n - idx;
-        PyObject **items = PyMem_Malloc(count * sizeof(PyObject *));
-        if (items == NULL) {
-            return PyErr_NoMemory();
-        }
-        Py_BEGIN_CRITICAL_SECTION(seq);
-        Py_ssize_t cur_n = PyList_GET_SIZE(seq);
-        if (cur_n < n) {
-            count = (cur_n > idx) ? (cur_n - idx) : 0;
-        }
-        for (Py_ssize_t i = 0; i < count; i++) {
-            items[i] = Py_NewRef(PyList_GET_ITEM(seq, idx + i));
-        }
-        Py_END_CRITICAL_SECTION();
-        lit->it_seq = NULL;
-        lit->it_index = -1;
-        Py_DECREF(seq);
-        PyObject *preds = _PySys_DispatchMapArray(lz->func, items, count, 0, 0);
-        if (preds == NULL) {
-            for (Py_ssize_t i = 0; i < count; i++) {
-                Py_DECREF(items[i]);
-            }
-            PyMem_Free(items);
-            return NULL;
-        }
-        PyObject *res = PyList_New(0);
-        if (res != NULL) {
-            for (Py_ssize_t i = 0; i < count; i++) {
-                int ok = PyObject_IsTrue(PyList_GET_ITEM(preds, i));
-                if (ok < 0) {
-                    Py_CLEAR(res);
-                    break;
-                }
-                if (ok > 0) {
-                    if (PyList_Append(res, items[i]) < 0) {
-                        Py_CLEAR(res);
-                        break;
-                    }
-                }
-            }
-        }
-        Py_DECREF(preds);
-        for (Py_ssize_t i = 0; i < count; i++) {
-            Py_DECREF(items[i]);
-        }
-        PyMem_Free(items);
-        return res;
-    }
-    if (Py_IS_TYPE(it, &PyTupleIter_Type)) {
-        _PyTupleIterObject *tit = (_PyTupleIterObject *)it;
-        PyTupleObject *seq = tit->it_seq;
-        if (seq == NULL) {
-            return PyList_New(0);
-        }
-        Py_ssize_t idx = tit->it_index;
-        Py_ssize_t n = PyTuple_GET_SIZE(seq);
-        if (idx < 0 || idx >= n) {
-            tit->it_seq = NULL;
-            Py_DECREF(seq);
-            return PyList_New(0);
-        }
-        if (n - idx < 2) {
-            return NULL;
-        }
-        Py_ssize_t count = n - idx;
-        PyObject *const *items = _PyTuple_ITEMS(seq) + idx;
-        tit->it_seq = NULL;
-        tit->it_index = -1;
-        PyObject *preds = _PySys_DispatchMapArray(lz->func, items, count, 0, 0);
-        if (preds == NULL) {
-            Py_DECREF(seq);
-            return NULL;
-        }
-        PyObject *res = PyList_New(0);
-        if (res != NULL) {
-            for (Py_ssize_t i = 0; i < count; i++) {
-                int ok = PyObject_IsTrue(PyList_GET_ITEM(preds, i));
-                if (ok < 0) {
-                    Py_CLEAR(res);
-                    break;
-                }
-                if (ok > 0) {
-                    if (PyList_Append(res, items[i]) < 0) {
-                        Py_CLEAR(res);
-                        break;
-                    }
-                }
-            }
-        }
-        Py_DECREF(preds);
-        Py_DECREF(seq);
-        return res;
-    }
-#else
-    (void)filter_obj;
-#endif
     return NULL;
 }
 
@@ -1966,17 +1845,13 @@ _PyMap_MaterializeList(PyObject *map_obj)
                     }
                     int rc = _PyEval_EvalLambdaArray(
                         lz->func, _PyList_ITEMS(seq) + idx, n - idx, _PyList_ITEMS(res_list));
-                    if (rc != 0) {
+                    if (rc > 0) {
                         lit->it_seq = NULL;
                         lit->it_index = -1;
                         Py_DECREF(seq);
-                        if (rc < 0) {
-                            Py_SET_SIZE(res_list, 0);
-                            Py_DECREF(res_list);
-                            return NULL;
-                        }
                         return res_list;
                     }
+                    PyErr_Clear();
                     Py_SET_SIZE(res_list, 0);
                     Py_DECREF(res_list);
                 }
@@ -1995,17 +1870,13 @@ _PyMap_MaterializeList(PyObject *map_obj)
                     }
                     int rc = _PyEval_EvalLambdaArray(
                         lz->func, _PyTuple_ITEMS(seq) + idx, n - idx, _PyList_ITEMS(res_list));
-                    if (rc != 0) {
+                    if (rc > 0) {
                         tit->it_seq = NULL;
                         tit->it_index = -1;
                         Py_DECREF(seq);
-                        if (rc < 0) {
-                            Py_SET_SIZE(res_list, 0);
-                            Py_DECREF(res_list);
-                            return NULL;
-                        }
                         return res_list;
                     }
+                    PyErr_Clear();
                     Py_SET_SIZE(res_list, 0);
                     Py_DECREF(res_list);
                 }
@@ -2016,53 +1887,14 @@ _PyMap_MaterializeList(PyObject *map_obj)
             if (rit->len > 0) {
                 PyObject *res_list = _PyEval_EvalMapRange(
                     lz->func, rit->start, rit->step, rit->len);
-                if (res_list != NULL || PyErr_Occurred()) {
+                if (res_list != NULL) {
                     rit->start += rit->len * rit->step;
                     rit->len = 0;
                     return res_list;
                 }
+                PyErr_Clear();
             }
         }
-    }
-    if (Py_IS_TYPE(it, &PyListIter_Type)) {
-        _PyListIterObject *lit = (_PyListIterObject *)it;
-        PyListObject *seq = lit->it_seq;
-        Py_ssize_t idx = lit->it_index;
-        if (seq == NULL) {
-            return PyList_New(0);
-        }
-        Py_ssize_t n = PyList_GET_SIZE(seq);
-        if (idx < 0 || idx >= n) {
-            lit->it_seq = NULL;
-            Py_DECREF(seq);
-            return PyList_New(0);
-        }
-        lit->it_seq = NULL;
-        lit->it_index = -1;
-        PyObject *res = _PySys_DispatchMapArray(
-            lz->func, _PyList_ITEMS(seq) + idx, n - idx, 0, 0);
-        Py_DECREF(seq);
-        return res;
-    }
-    if (Py_IS_TYPE(it, &PyTupleIter_Type)) {
-        _PyTupleIterObject *tit = (_PyTupleIterObject *)it;
-        PyTupleObject *seq = tit->it_seq;
-        Py_ssize_t idx = tit->it_index;
-        if (seq == NULL) {
-            return PyList_New(0);
-        }
-        Py_ssize_t n = PyTuple_GET_SIZE(seq);
-        if (idx < 0 || idx >= n) {
-            tit->it_seq = NULL;
-            Py_DECREF(seq);
-            return PyList_New(0);
-        }
-        tit->it_seq = NULL;
-        tit->it_index = -1;
-        PyObject *res = _PySys_DispatchMapArray(
-            lz->func, _PyTuple_ITEMS(seq) + idx, n - idx, 0, 0);
-        Py_DECREF(seq);
-        return res;
     }
     return NULL;
 }
@@ -2071,154 +1903,9 @@ _PyMap_MaterializeList(PyObject *map_obj)
 static int
 _py_map_try_any_all(PyObject *iterable, int is_any, PyObject **out_res)
 {
-    mapobject *lz = _mapobject_CAST(iterable);
-    if (lz->strict || lz->iters == NULL || PyTuple_GET_SIZE(lz->iters) != 1) {
-        return 0;
-    }
-    if (!_py_map_is_parallelizable_callable(lz->func)) {
-        return 0;
-    }
-    PyObject *it = PyTuple_GET_ITEM(lz->iters, 0);
-    if (Py_IS_TYPE(it, &PyListIter_Type)) {
-        _PyListIterObject *lit = (_PyListIterObject *)it;
-        PyListObject *seq = lit->it_seq;
-        Py_ssize_t idx = lit->it_index;
-        if (seq == NULL) {
-            return 0;
-        }
-        Py_ssize_t n = PyList_GET_SIZE(seq);
-        if (idx < 0 || n - idx < 3) {
-            return 0;
-        }
-        PyObject *item0 = Py_NewRef(PyList_GET_ITEM(seq, idx));
-        lit->it_index = idx + 1;
-        PyTime_t t0 = 0, t1 = 0;
-        (void)PyTime_PerfCounterRaw(&t0);
-        PyObject *val0 = PyObject_CallOneArg(lz->func, item0);
-        (void)PyTime_PerfCounterRaw(&t1);
-        Py_DECREF(item0);
-        if (val0 == NULL) {
-            *out_res = NULL;
-            return 1;
-        }
-        int cmp0 = PyObject_IsTrue(val0);
-        Py_DECREF(val0);
-        if (cmp0 < 0) {
-            *out_res = NULL;
-            return 1;
-        }
-        if (is_any ? (cmp0 > 0) : (cmp0 == 0)) {
-            *out_res = Py_NewRef(is_any ? Py_True : Py_False);
-            return 1;
-        }
-        if (lit->it_seq != seq || lit->it_index != idx + 1 || PyList_GET_SIZE(seq) != n) {
-            return 0;
-        }
-        int64_t sample_ns = (int64_t)(t1 - t0);
-        if (sample_ns <= 0) {
-            sample_ns = 1;
-        }
-        Py_ssize_t rem = n - (idx + 1);
-        if (!_PySys_ShouldDispatch(lz->func, rem, sample_ns)) {
-            return 0;
-        }
-        lit->it_seq = NULL;
-        lit->it_index = -1;
-        PyObject *mapped = _PySys_DispatchMapArray(
-            lz->func, _PyList_ITEMS(seq) + idx + 1, rem, 0, 0);
-        Py_DECREF(seq);
-        if (mapped == NULL) {
-            *out_res = NULL;
-            return 1;
-        }
-        Py_ssize_t mlen = PyList_GET_SIZE(mapped);
-        for (Py_ssize_t i = 0; i < mlen; i++) {
-            int c = PyObject_IsTrue(PyList_GET_ITEM(mapped, i));
-            if (c < 0) {
-                Py_DECREF(mapped);
-                *out_res = NULL;
-                return 1;
-            }
-            if (is_any ? (c > 0) : (c == 0)) {
-                Py_DECREF(mapped);
-                *out_res = Py_NewRef(is_any ? Py_True : Py_False);
-                return 1;
-            }
-        }
-        Py_DECREF(mapped);
-        *out_res = Py_NewRef(is_any ? Py_False : Py_True);
-        return 1;
-    }
-    if (Py_IS_TYPE(it, &PyTupleIter_Type)) {
-        _PyTupleIterObject *tit = (_PyTupleIterObject *)it;
-        PyTupleObject *seq = tit->it_seq;
-        Py_ssize_t idx = tit->it_index;
-        if (seq == NULL) {
-            return 0;
-        }
-        Py_ssize_t n = PyTuple_GET_SIZE(seq);
-        if (idx < 0 || n - idx < 3) {
-            return 0;
-        }
-        PyObject *item0 = Py_NewRef(PyTuple_GET_ITEM(seq, idx));
-        tit->it_index = idx + 1;
-        PyTime_t t0 = 0, t1 = 0;
-        (void)PyTime_PerfCounterRaw(&t0);
-        PyObject *val0 = PyObject_CallOneArg(lz->func, item0);
-        (void)PyTime_PerfCounterRaw(&t1);
-        Py_DECREF(item0);
-        if (val0 == NULL) {
-            *out_res = NULL;
-            return 1;
-        }
-        int cmp0 = PyObject_IsTrue(val0);
-        Py_DECREF(val0);
-        if (cmp0 < 0) {
-            *out_res = NULL;
-            return 1;
-        }
-        if (is_any ? (cmp0 > 0) : (cmp0 == 0)) {
-            *out_res = Py_NewRef(is_any ? Py_True : Py_False);
-            return 1;
-        }
-        if (tit->it_seq != seq || tit->it_index != idx + 1) {
-            return 0;
-        }
-        int64_t sample_ns = (int64_t)(t1 - t0);
-        if (sample_ns <= 0) {
-            sample_ns = 1;
-        }
-        Py_ssize_t rem = n - (idx + 1);
-        if (!_PySys_ShouldDispatch(lz->func, rem, sample_ns)) {
-            return 0;
-        }
-        tit->it_seq = NULL;
-        tit->it_index = -1;
-        PyObject *mapped = _PySys_DispatchMapArray(
-            lz->func, _PyTuple_ITEMS(seq) + idx + 1, rem, 0, 0);
-        Py_DECREF(seq);
-        if (mapped == NULL) {
-            *out_res = NULL;
-            return 1;
-        }
-        Py_ssize_t mlen = PyList_GET_SIZE(mapped);
-        for (Py_ssize_t i = 0; i < mlen; i++) {
-            int c = PyObject_IsTrue(PyList_GET_ITEM(mapped, i));
-            if (c < 0) {
-                Py_DECREF(mapped);
-                *out_res = NULL;
-                return 1;
-            }
-            if (is_any ? (c > 0) : (c == 0)) {
-                Py_DECREF(mapped);
-                *out_res = Py_NewRef(is_any ? Py_True : Py_False);
-                return 1;
-            }
-        }
-        Py_DECREF(mapped);
-        *out_res = Py_NewRef(is_any ? Py_False : Py_True);
-        return 1;
-    }
+    (void)iterable;
+    (void)is_any;
+    (void)out_res;
     return 0;
 }
 #endif
@@ -2834,101 +2521,8 @@ min_max(PyObject *const *args, Py_ssize_t nargs, PyObject *kwnames, int op)
         }
     }
 
-#ifdef Py_GIL_DISABLED
-    if (keyfunc != NULL && _py_map_is_parallelizable_callable(keyfunc)) {
-        PyObject *const *seq_items = NULL;
-        Py_ssize_t seq_n = 0;
-        PyObject *seq_holder = NULL;
-        if (positional && nargs >= 3) {
-            seq_items = args;
-            seq_n = nargs;
-        }
-        else if (!positional && PyTuple_CheckExact(args[0]) && PyTuple_GET_SIZE(args[0]) >= 3) {
-            seq_items = _PyTuple_ITEMS(args[0]);
-            seq_n = PyTuple_GET_SIZE(args[0]);
-        }
-        else if (!positional && PyList_CheckExact(args[0]) && PyList_GET_SIZE(args[0]) >= 3) {
-            seq_holder = PyList_AsTuple(args[0]);
-            if (seq_holder == NULL) {
-                Py_XDECREF(it);
-                return NULL;
-            }
-            seq_items = _PyTuple_ITEMS(seq_holder);
-            seq_n = PyTuple_GET_SIZE(seq_holder);
-        }
-        if (seq_items != NULL && seq_n >= 3) {
-            PyTime_t t0 = 0, t1 = 0;
-            (void)PyTime_PerfCounterRaw(&t0);
-            PyObject *val0 = PyObject_CallOneArg(keyfunc, seq_items[0]);
-            (void)PyTime_PerfCounterRaw(&t1);
-            if (val0 == NULL) {
-                Py_XDECREF(seq_holder);
-                Py_XDECREF(it);
-                return NULL;
-            }
-            int64_t sample_ns = (int64_t)(t1 - t0);
-            if (sample_ns <= 0) {
-                sample_ns = 1;
-            }
-            if (_PySys_ShouldDispatch(keyfunc, seq_n - 1, sample_ns)) {
-                PyObject *keys = _PySys_DispatchMapArray(
-                    keyfunc, seq_items + 1, seq_n - 1, 0, 0);
-                if (keys == NULL) {
-                    Py_DECREF(val0);
-                    Py_XDECREF(seq_holder);
-                    Py_XDECREF(it);
-                    return NULL;
-                }
-                maxitem = Py_NewRef(seq_items[0]);
-                maxval = val0;
-                for (Py_ssize_t i = 0; i < seq_n - 1; i++) {
-                    PyObject *val_i = PyList_GET_ITEM(keys, i);
-                    int cmp = PyObject_RichCompareBool(val_i, maxval, op);
-                    if (cmp < 0) {
-                        Py_DECREF(keys);
-                        Py_DECREF(maxval);
-                        Py_DECREF(maxitem);
-                        Py_XDECREF(seq_holder);
-                        Py_XDECREF(it);
-                        return NULL;
-                    }
-                    if (cmp > 0) {
-                        Py_SETREF(maxval, Py_NewRef(val_i));
-                        Py_SETREF(maxitem, Py_NewRef(seq_items[i + 1]));
-                    }
-                }
-                Py_DECREF(keys);
-                Py_DECREF(maxval);
-                Py_XDECREF(seq_holder);
-                Py_XDECREF(it);
-                return maxitem;
-            }
-            /* Fall through to sequential loop starting after item 0 */
-            Py_XDECREF(seq_holder);
-            maxitem = Py_NewRef(seq_items[0]);
-            maxval = val0;
-            if (it == NULL) {
-                args++;
-                nargs--;
-            }
-            else {
-                PyObject *consumed0 = PyIter_Next(it);
-                Py_XDECREF(consumed0);
-                if (consumed0 == NULL && PyErr_Occurred()) {
-                    goto Fail_it;
-                }
-            }
-            goto loop_start;
-        }
-        Py_XDECREF(seq_holder);
-    }
-#endif
-
     maxitem = NULL; /* the result */
     maxval = NULL;  /* the value associated with the result */
-#ifdef Py_GIL_DISABLED
-loop_start:
-#endif
     while (1) {
         if (it == NULL) {
             if (nargs-- <= 0) {
