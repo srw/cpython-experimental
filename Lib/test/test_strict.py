@@ -391,6 +391,24 @@ class StrictTests(unittest.TestCase):
         with self.assertRaises(TypeError):
             reassign_local(1)
 
+        # dict[str, int] and dict[int, float] validate both keys and values on assignment
+        @struct
+        class DictBox:
+            str_to_int: dict[str, int]
+            int_to_float: dict[int, float]
+
+        box = DictBox({"a": 1}, {1: 2.5})
+        self.assertEqual(box.str_to_int, {"a": 1})
+        self.assertEqual(box.int_to_float, {1: 2.5})
+        with self.assertRaises(TypeError):
+            DictBox({3: 4}, {1: 2.5})
+        with self.assertRaises(TypeError):
+            box.str_to_int = {3: 4}
+        with self.assertRaises(TypeError):
+            box.int_to_float = {"bad": 2.5}
+        with self.assertRaises(TypeError):
+            box.int_to_float = {True: 2.5}
+
     def test_strict_shared_code_isolation(self):
         def make_fn():
             def f(x: int) -> int:

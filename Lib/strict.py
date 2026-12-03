@@ -101,8 +101,16 @@ def _encode_base_slot_type(tp):
         return list
     if origin is dict and len(args) == 2:
         if args[1] is int:
+            if args[0] is str:
+                return "__dict_str_int__"
+            if args[0] is int:
+                return "__dict_int_int__"
             return "__dict_int__"
         if args[1] is float:
+            if args[0] is str:
+                return "__dict_str_float__"
+            if args[0] is int:
+                return "__dict_int_float__"
             return "__dict_float__"
         return dict
     if origin is tuple:
@@ -129,7 +137,10 @@ def struct(cls=None, /, *, freeze=True, auto_init=True):
     - Supports single inheritance of `@struct` classes, merging parent and child slot layouts.
     - Sets C-level `_Py_STRICT_SLOT_*` descriptor flags on `PyMemberDef` so any attribute
       store (even from uninstrumented third-party or legacy libraries) is type-checked in C
-      and raises `TypeError` on mismatch.
+      and raises `TypeError` on mismatch. For mutable container slots (`list[T]`, `dict[K, V]`,
+      `set[T]`), elements and keys are validated on slot assignment; subsequent in-place
+      mutations through an aliased reference are not intercepted, and the optimizer does not
+      assume element types from mutable container slots.
     - Propagates static slot types directly into the Tier 2 / JIT abstract interpreter
       (`_LOAD_ATTR_SLOT`), eliminating runtime type guards in hot loops.
     - Seals the class with `Py_TPFLAGS_IMMUTABLETYPE` (`__strict_freeze__ = True`) so neither

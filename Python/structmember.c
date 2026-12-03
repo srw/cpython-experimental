@@ -402,6 +402,18 @@ PyMember_SetOne(char *addr, PyMemberDef *l, PyObject *v)
                     Py_ssize_t pos = 0;
                     PyObject *dk, *dv;
                     while (PyDict_Next(v, &pos, &dk, &dv)) {
+                        if ((l->flags & _Py_STRICT_SLOT_DICT_KEY_STR) && !PyUnicode_CheckExact(dk)) {
+                            PyErr_Format(PyExc_TypeError,
+                                         "strict slot '%s' requires dict with exact str keys, got %T",
+                                         l->name, dk);
+                            return -1;
+                        }
+                        if ((l->flags & _Py_STRICT_SLOT_DICT_KEY_INT) && !PyLong_CheckExact(dk)) {
+                            PyErr_Format(PyExc_TypeError,
+                                         "strict slot '%s' requires dict with exact int keys, got %T",
+                                         l->name, dk);
+                            return -1;
+                        }
                         if (!PyLong_CheckExact(dv)) {
                             PyErr_Format(PyExc_TypeError,
                                          "strict slot '%s' requires dict with exact int values, got %T",
@@ -420,6 +432,18 @@ PyMember_SetOne(char *addr, PyMemberDef *l, PyObject *v)
                     Py_ssize_t pos = 0;
                     PyObject *dk, *dv;
                     while (PyDict_Next(v, &pos, &dk, &dv)) {
+                        if ((l->flags & _Py_STRICT_SLOT_DICT_KEY_STR) && !PyUnicode_CheckExact(dk)) {
+                            PyErr_Format(PyExc_TypeError,
+                                         "strict slot '%s' requires dict with exact str keys, got %T",
+                                         l->name, dk);
+                            return -1;
+                        }
+                        if ((l->flags & _Py_STRICT_SLOT_DICT_KEY_INT) && !PyLong_CheckExact(dk)) {
+                            PyErr_Format(PyExc_TypeError,
+                                         "strict slot '%s' requires dict with exact int keys, got %T",
+                                         l->name, dk);
+                            return -1;
+                        }
                         if (!PyFloat_CheckExact(dv)) {
                             PyErr_Format(PyExc_TypeError,
                                          "strict slot '%s' requires dict with exact float values, got %T",

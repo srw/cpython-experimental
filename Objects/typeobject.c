@@ -4921,8 +4921,20 @@ type_new_descriptors(const type_new_ctx *ctx, PyTypeObject *type, PyObject *dict
                     else if (PyUnicode_CompareWithASCIIString(st, "__list_float__") == 0) {
                         mp->flags |= _Py_STRICT_SLOT_LIST_FLOAT;
                     }
+                    else if (PyUnicode_CompareWithASCIIString(st, "__dict_str_int__") == 0) {
+                        mp->flags |= (_Py_STRICT_SLOT_DICT_INT | _Py_STRICT_SLOT_DICT_KEY_STR);
+                    }
+                    else if (PyUnicode_CompareWithASCIIString(st, "__dict_int_int__") == 0) {
+                        mp->flags |= (_Py_STRICT_SLOT_DICT_INT | _Py_STRICT_SLOT_DICT_KEY_INT);
+                    }
                     else if (PyUnicode_CompareWithASCIIString(st, "__dict_int__") == 0) {
                         mp->flags |= _Py_STRICT_SLOT_DICT_INT;
+                    }
+                    else if (PyUnicode_CompareWithASCIIString(st, "__dict_str_float__") == 0) {
+                        mp->flags |= (_Py_STRICT_SLOT_DICT_FLOAT | _Py_STRICT_SLOT_DICT_KEY_STR);
+                    }
+                    else if (PyUnicode_CompareWithASCIIString(st, "__dict_int_float__") == 0) {
+                        mp->flags |= (_Py_STRICT_SLOT_DICT_FLOAT | _Py_STRICT_SLOT_DICT_KEY_INT);
                     }
                     else if (PyUnicode_CompareWithASCIIString(st, "__dict_float__") == 0) {
                         mp->flags |= _Py_STRICT_SLOT_DICT_FLOAT;

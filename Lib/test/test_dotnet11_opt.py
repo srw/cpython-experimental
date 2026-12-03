@@ -406,6 +406,29 @@ class TestDotnet11RuntimeOptimizations(unittest.TestCase):
         with self.assertRaises(ValueError):
             sum_pairs(zip([1, 2], [3, 4], [5, 6]))
 
+        # Dataclass equality must observe mutations to later fields by earlier __eq__ callbacks
+        @dataclasses.dataclass
+        class CallbackPair:
+            x: object
+            y: int
+
+        class Mutator:
+            def __init__(self, target):
+                self.target = target
+
+            def __eq__(self, other):
+                self.target.y = 0
+                return True
+
+        # Warm on primitives first, then compare with a mutating callback field
+        w1, w2 = CallbackPair(1, 0), CallbackPair(1, 0)
+        for _ in range(250):
+            self.assertTrue(w1 == w2)
+        right = CallbackPair(0, 1)
+        left = CallbackPair(Mutator(right), 0)
+        self.assertTrue(left == right)
+        self.assertEqual(right.y, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

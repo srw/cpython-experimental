@@ -7030,7 +7030,8 @@ _PyEval_TryFastDataModelRichCompare(PyObject *left, PyObject *right, int op)
         return NULL;
     }
 
-    /* Verify all compared fields are non-NULL (not deleted) before running comparisons */
+    /* Verify all compared fields are non-NULL and exact built-in primitives
+     * so no user __eq__/__lt__ callback can mutate later fields mid-comparison. */
     int n_cmp = plan->n_cmp_fields;
     PyObject *l_vals[_PY_DATAMODEL_MAX_FIELDS];
     PyObject *r_vals[_PY_DATAMODEL_MAX_FIELDS];
@@ -7039,6 +7040,15 @@ _PyEval_TryFastDataModelRichCompare(PyObject *left, PyObject *right, int op)
         PyObject *lv = *(PyObject **)((char *)left + off);
         PyObject *rv = *(PyObject **)((char *)right + off);
         if (lv == NULL || rv == NULL) {
+            return NULL;
+        }
+        int l_prim = (PyLong_CheckExact(lv) || PyFloat_CheckExact(lv) ||
+                      PyUnicode_CheckExact(lv) || PyBool_Check(lv) ||
+                      PyBytes_CheckExact(lv) || lv == Py_None);
+        int r_prim = (PyLong_CheckExact(rv) || PyFloat_CheckExact(rv) ||
+                      PyUnicode_CheckExact(rv) || PyBool_Check(rv) ||
+                      PyBytes_CheckExact(rv) || rv == Py_None);
+        if (!l_prim || !r_prim) {
             return NULL;
         }
         l_vals[i] = lv;
